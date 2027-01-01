@@ -9,6 +9,7 @@ export interface PersonalAgentState {
   personalAgentStatus: PersonalAgentStatus;
   personalAgentError: string;
   personalAgentRevision: number;
+  personalAgentSettingsJump: number;
 }
 
 export const initialPersonalAgentState = (): PersonalAgentState => ({
@@ -17,6 +18,7 @@ export const initialPersonalAgentState = (): PersonalAgentState => ({
   personalAgentStatus: "idle",
   personalAgentError: "",
   personalAgentRevision: 0,
+  personalAgentSettingsJump: 0,
 });
 
 export function createPersonalAgentSlice<S extends PersonalAgentState>(): StateCreator<

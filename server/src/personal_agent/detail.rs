@@ -1396,16 +1396,80 @@ async fn compute_message_statuses_for_ids(
     by_msg
 }
 
-/// 批量为个人 Agent 私聊的未撤回消息水合轻量 `personal_agent_task` 状态徽标。
+/// 批量查询可重试失败提示消息对应的输入 ID（仅主人唯一 DM、未撤回、未禁用、非显式 retryable=false 且源消息/批次项均未撤回）。
+async fn compute_retry_inputs_for_notices(
+    pool: &PgPool,
+    owner_id: Uuid,
+    dm_id: Uuid,
+    notice_ids: &[Uuid],
+) -> HashMap<Uuid, Uuid> {
+    if notice_ids.is_empty() {
+        return HashMap::new();
+    }
+    let notice_strs: Vec<String> = notice_ids.iter().map(Uuid::to_string).collect();
+    let Ok(rows) = sqlx::query_as::<_, (String, Uuid)>(
+        "SELECT i.result_summary->>'notice_message_id' AS notice_id,
+                i.id AS input_id
+           FROM agent_inputs i
+          WHERE i.owner_id = $1
+            AND i.dm_id = $2
+            AND i.status = 'failed'
+            AND i.reply_message_id IS NULL
+            AND i.last_error IS DISTINCT FROM 'personal_agent_disabled'
+            AND COALESCE(i.result_summary->'retryable', 'true'::jsonb) IS DISTINCT FROM 'false'::jsonb
+            AND i.result_summary->>'notice_message_id' = ANY($3)
+            AND (
+                i.message_id IS NULL
+                OR EXISTS(
+                    SELECT 1 FROM messages sm
+                     WHERE sm.id = i.message_id AND sm.deleted_at IS NULL
+                )
+            )
+            AND (
+                i.batch_id IS NULL
+                OR (
+                    EXISTS(
+                        SELECT 1 FROM agent_input_batch_items bi
+                         WHERE bi.batch_id = i.batch_id
+                    )
+                    AND NOT EXISTS(
+                        SELECT 1
+                          FROM agent_input_batch_items bi
+                          JOIN messages bm ON bm.id = bi.message_id
+                         WHERE bi.batch_id = i.batch_id
+                           AND bm.deleted_at IS NOT NULL
+                    )
+                )
+            )
+          ORDER BY i.updated_at DESC",
+    )
+    .bind(owner_id)
+    .bind(dm_id)
+    .bind(&notice_strs)
+    .fetch_all(pool)
+    .await
+    else {
+        return HashMap::new();
+    };
+    let mut by_notice = HashMap::with_capacity(rows.len());
+    for (raw_notice_id, input_id) in rows {
+        if let Ok(nid) = Uuid::parse_str(raw_notice_id.trim()) {
+            by_notice.entry(nid).or_insert(input_id);
+        }
+    }
+    by_notice
+}
+
+/// 批量为个人 Agent 私聊的未撤回消息水合轻量 `personal_agent_task` 状态徽标与可重试输入 ID。
 /// 非个人 Agent 私聊或非主人视角直接零开销跳过；不携带长正文/长指令/本机路径。
 pub async fn hydrate_message_statuses(pool: &PgPool, viewer: Uuid, messages: &mut [MessageView]) {
     if messages.is_empty() {
         return;
     }
 
-    let Ok(Some((dm_id, pa_enabled, owner_disabled, agent_disabled))) =
-        sqlx::query_as::<_, (Uuid, bool, bool, bool)>(
-            "SELECT pa.dm_id, pa.enabled,
+    let Ok(Some((dm_id, agent_user_id, pa_enabled, owner_disabled, agent_disabled))) =
+        sqlx::query_as::<_, (Uuid, Uuid, bool, bool, bool)>(
+            "SELECT pa.dm_id, pa.agent_user_id, pa.enabled,
                     (ou.disabled_at IS NOT NULL), (au.disabled_at IS NOT NULL)
                FROM personal_agents pa
                JOIN users ou ON ou.id = pa.owner_id
@@ -1431,12 +1495,61 @@ pub async fn hydrate_message_statuses(pool: &PgPool, viewer: Uuid, messages: &mu
     let pa_active = pa_enabled && !owner_disabled && !agent_disabled;
     let mut by_msg =
         compute_message_statuses_for_ids(pool, viewer, pa_active, &candidate_ids).await;
+    let mut retry_by_notice = if pa_active {
+        let notice_ids: Vec<Uuid> = messages
+            .iter()
+            .filter(|m| {
+                m.conversation_id == dm_id
+                    && m.deleted_at.is_none()
+                    && m.sender_id == agent_user_id
+            })
+            .map(|m| m.id)
+            .collect();
+        compute_retry_inputs_for_notices(pool, viewer, dm_id, &notice_ids).await
+    } else {
+        HashMap::new()
+    };
 
     for msg in messages.iter_mut() {
         if msg.deleted_at.is_none() {
             if let Some(status) = by_msg.remove(&msg.id) {
                 msg.personal_agent_task = Some(status);
             }
+            if let Some(input_id) = retry_by_notice.remove(&msg.id) {
+                msg.personal_agent_retry_input_id = Some(input_id);
+            }
+        }
+    }
+}
+
+/// 失败输入重试、停用或源消息撤回后，向在线主人全端推送对应提示消息的最新视图以同步撤下重试入口。
+pub(crate) async fn emit_retry_notice_updates(
+    st: &SharedState,
+    owner_id: Uuid,
+    dm_id: Uuid,
+    notice_ids: &[Uuid],
+) {
+    if notice_ids.is_empty() || !st.is_online(owner_id) {
+        return;
+    }
+    let mut seen = HashSet::new();
+    let deduped: Vec<Uuid> = notice_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let Ok(msgs) = crate::domain::messages_by_ids(&st.pool, dm_id, owner_id, &deduped).await
+    else {
+        return;
+    };
+    for msg in msgs {
+        let edit_version = msg.edit_version;
+        if let Ok(text) = serde_json::to_string(&WsOut::MessageUpdated {
+            conversation_id: dm_id,
+            message: msg,
+            edit_version,
+        }) {
+            st.send_to_user(owner_id, &text);
         }
     }
 }
@@ -1606,6 +1719,37 @@ pub async fn emit_task_updates_for_recalled_message(
     };
     if dm_id != conversation_id {
         return;
+    }
+
+    if let Ok(raw_notice_ids) = sqlx::query_scalar::<_, String>(
+        "SELECT i.result_summary->>'notice_message_id'
+           FROM agent_inputs i
+          WHERE i.owner_id = $1
+            AND i.dm_id = $2
+            AND i.status = 'failed'
+            AND i.result_summary->>'notice_message_id' IS NOT NULL
+            AND (
+                i.message_id = $3
+                OR (
+                    i.batch_id IS NOT NULL
+                    AND EXISTS(
+                        SELECT 1 FROM agent_input_batch_items bi
+                         WHERE bi.batch_id = i.batch_id AND bi.message_id = $3
+                    )
+                )
+            )",
+    )
+    .bind(user_id)
+    .bind(dm_id)
+    .bind(recalled_message_id)
+    .fetch_all(&st.pool)
+    .await
+    {
+        let retry_notice_ids: Vec<Uuid> = raw_notice_ids
+            .iter()
+            .filter_map(|raw| Uuid::parse_str(raw.trim()).ok())
+            .collect();
+        emit_retry_notice_updates(st, user_id, dm_id, &retry_notice_ids).await;
     }
 
     let Ok(task_ids) = sqlx::query_scalar::<_, Uuid>(

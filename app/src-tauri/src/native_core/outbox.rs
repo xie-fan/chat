@@ -135,6 +135,16 @@ pub fn handle_error(
         "attachment_expired" => "附件已过期",
         "not_found" => "会话不存在",
         "bad_frame" => "客户端版本过旧",
+        "conflict" => match text(&frame["message"]) {
+            "batch already cancelled" => "本批已取消",
+            "batch already completed" => "本批已处理",
+            "personal agent is disabled" => "个人 Agent 已停用",
+            "duplicate batch index" => "批次项重复",
+            "batch count mismatch" => "批次数量不匹配",
+            "batch belongs to another conversation" => "批次不属于当前会话",
+            msg if !msg.is_empty() => msg,
+            _ => "发送冲突",
+        },
         _ if item["attemptCount"].as_u64().unwrap_or_default() >= MAX_ATTEMPTS => {
             frame["message"].as_str().unwrap_or("发送失败，请重试")
         }
@@ -193,5 +203,73 @@ mod tests {
         error["request_id"] = retry["request_id"].clone();
         assert!(handle_error(&store, &account, &error).unwrap().is_some());
         assert!(due(&store, &account, 15, 16).unwrap().frames.is_empty());
+    }
+
+    #[test]
+    fn preserves_batch_metadata_across_replay_and_fails_conflict_immediately() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let account = Account {
+            server: "http://localhost".into(),
+            user_id: "a".into(),
+        };
+        let batch_a_last = json!({
+            "clientMsgId": "cm-a2",
+            "convId": "dm-pa",
+            "content": "核对这两张图",
+            "replyToId": "msg-prev",
+            "attachment": {"id": "att-a2"},
+            "aiContext": {"batch": {"id": "batch-a", "index": 1, "count": 2}},
+            "optimistic": {"id": "client:cm-a2"}
+        });
+        let batch_b_first = json!({
+            "clientMsgId": "cm-b1",
+            "convId": "dm-pa",
+            "content": "",
+            "attachment": {"id": "att-b1"},
+            "aiContext": {"batch": {"id": "batch-b", "index": 0, "count": 2}},
+            "optimistic": {"id": "client:cm-b1"}
+        });
+        store.save_item(&account, "cm-a2", &batch_a_last).unwrap();
+        store.save_item(&account, "cm-b1", &batch_b_first).unwrap();
+
+        let first = due(&store, &account, 10, 11).unwrap().frames;
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0]["client_msg_id"], "cm-a2");
+        assert_eq!(first[0]["reply_to_id"], "msg-prev");
+        assert_eq!(first[0]["attachment_id"], "att-a2");
+        assert_eq!(
+            first[0]["ai_context"]["batch"],
+            json!({"id": "batch-a", "index": 1, "count": 2})
+        );
+
+        // 断线重连后立即原样重放（client_msg_id 与 ai_context.batch 均不变）
+        let replayed = due(&store, &account, 20, 21).unwrap().frames;
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0]["client_msg_id"], "cm-a2");
+        assert_eq!(
+            replayed[0]["ai_context"]["batch"],
+            json!({"id": "batch-a", "index": 1, "count": 2})
+        );
+
+        // batch-a 收到服务端 conflict(batch already cancelled) 应立即进入 failed，且不影响 batch-b
+        let ev = handle_error(
+            &store,
+            &account,
+            &json!({
+                "code": "conflict",
+                "message": "batch already cancelled",
+                "request_id": replayed[0]["request_id"],
+                "client_msg_id": "cm-a2"
+            }),
+        )
+        .unwrap()
+        .expect("conflict must fail immediately");
+        assert_eq!(ev["id"], "cm-a2");
+        assert_eq!(ev["message"], "本批已取消");
+        let remaining = store.pending(&account).unwrap();
+        let a_row = remaining.iter().find(|r| r["clientMsgId"] == "cm-a2").unwrap();
+        let b_row = remaining.iter().find(|r| r["clientMsgId"] == "cm-b1").unwrap();
+        assert_eq!(a_row["status"], "failed");
+        assert_eq!(b_row["status"], "sending");
     }
 }

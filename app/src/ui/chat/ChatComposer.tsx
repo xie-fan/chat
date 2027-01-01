@@ -8,7 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { files, msgs as msgsApi, serverScope, session } from "../../api";
+import { files, getServer, msgs as msgsApi, serverScope, session } from "../../api";
 import { newClientId } from "../../clientId";
 import { hostBridge, type StagedAttachmentPayload } from "../../hostBridge";
 import {
@@ -29,7 +29,10 @@ import {
   commitDraft,
   getDraft,
   getState,
+  isPersonalAgentActiveDm,
   patchDraftAi,
+  personalAgentAccountKeyOf,
+  selectPersonalAgent,
   setDraft,
   setDraftReuse,
   setState,
@@ -97,6 +100,7 @@ import {
 } from "./aiComposer";
 
 import { msgDeletedText } from "./msgMenu";
+import { planComposeSend } from "./personalAgentChat";
 import { bindStyles } from "../../styles/cx";
 import styles from "./ChatView.module.css";
 
@@ -189,6 +193,9 @@ const ChatComposer = memo(
     ref,
   ) {
     const meId = useAppSelector((s) => s.me?.id);
+    const paAccountKey = personalAgentAccountKeyOf(getServer(), meId);
+    const personalAgent = useAppSelector((s) => selectPersonalAgent(s, paAccountKey));
+    const isPaActiveDm = isPersonalAgentActiveDm(personalAgent, conv.id);
     const allSupervisors = useAppSelector((s) => s.supervisors);
     const modelProfiles = useAppSelector((s) => s.modelProfiles);
     const localAgents = useAppSelector((s) => s.localAgents);
@@ -1064,20 +1071,33 @@ const ChatComposer = memo(
         setSendErr("复用撤回附件需联网后发送");
         return;
       }
+      const rt0 = replyingTo;
+      const aiCtx = buildCurrentAiContext();
+      const sendPlan = chip
+        ? null
+        : planComposeSend({
+            isPersonalAgentActiveDm: isPaActiveDm,
+            fileCount: pendingFiles.length,
+            text: t,
+            replyTo: rt0 ?? undefined,
+            aiContext: aiCtx,
+          });
+      if (sendPlan && !sendPlan.ok) {
+        setSendErr(sendPlan.error);
+        return;
+      }
       const attempt = {};
       sendInFlight.current = attempt;
       setSending(true);
       setSendErr(null);
       const sentText = text;
       const sentFiles = pendingFiles;
-      const rt0 = replyingTo;
       const sentRefIds = aiRefMsgs.map((m) => m.id);
       const savedReplyAtSend = getDraft(conv.id)?.ai?.reply_to;
       const sentReply: SentAiReplyRef | undefined =
         rt0 && savedReplyAtSend && savedReplyAtSend.id === rt0.id
           ? { id: savedReplyAtSend.id, selection_id: savedReplyAtSend.selection_id }
           : undefined;
-      const aiCtx = buildCurrentAiContext();
       const clearSentComposerContext = () => {
         const clearReply = shouldClearReplyAfterSend({
           convId: conv.id,
@@ -1162,11 +1182,15 @@ const ChatComposer = memo(
         }
         assertCurrent();
         const rt = rt0 ?? undefined;
+        const planItems = sendPlan?.ok ? sendPlan.items : [];
         entries.forEach(({ att, local }, i) => {
-          const last = i === entries.length - 1;
-          const options = last ? { ...local, aiContext: aiCtx } : local;
-          if (options) sendChat(conv.id, last ? t : "", att, last ? rt : undefined, false, options);
-          else sendChat(conv.id, "", att);
+          const planned = planItems[i];
+          const itemContent = planned ? planned.content : i === entries.length - 1 ? t : "";
+          const itemReply = planned ? planned.replyTo : i === entries.length - 1 ? rt : undefined;
+          const itemAiCtx = planned ? planned.aiContext : i === entries.length - 1 ? aiCtx : undefined;
+          const options = itemAiCtx !== undefined ? { ...local, aiContext: itemAiCtx } : local;
+          if (options) sendChat(conv.id, itemContent, att, itemReply, false, options);
+          else sendChat(conv.id, itemContent, att, itemReply);
         });
         for (const file of sentFiles) {
           uploaded.delete(file);
@@ -1489,6 +1513,11 @@ const ChatComposer = memo(
             )}
             {pendingFiles.length > 0 && (
               <div className={cx("pending-files")}>
+                {isPaActiveDm && pendingFiles.length > 1 && (
+                  <span className={cx("pf-batch-tag")} data-testid="pa-batch-tag">
+                    同组 {pendingFiles.length} 项
+                  </span>
+                )}
                 {pendingFiles.map((f, i) => (
                   <span
                     key={i}
@@ -2121,6 +2150,26 @@ const ChatComposer = memo(
                 <VoiceRecorder
                   convId={conv.id}
                   disabled={sending || mutBusy}
+                  replyTo={editingMessage ? null : replyingTo}
+                  onSent={(sentConvId, sentReplyMsg) => {
+                    if (sentReplyMsg) {
+                      const savedReply = getDraft(sentConvId)?.ai?.reply_to;
+                      const sentRef =
+                        savedReply && savedReply.id === sentReplyMsg.id
+                          ? { id: savedReply.id, selection_id: savedReply.selection_id }
+                          : undefined;
+                      const clearReply = shouldClearReplyAfterSend({
+                        convId: sentConvId,
+                        sentReplyingTo: sentReplyMsg,
+                        sentReply: sentRef,
+                        curReplyingTo: getState().replyingTo,
+                        curSavedReply: savedReply,
+                      });
+                      if (sentRef) clearDraftAiSentRefs(sentConvId, [], sentRef);
+                      if (clearReply) setState({ replyingTo: null });
+                    }
+                    if (sentConvId === conv.id) onScrollToBottom();
+                  }}
                   onError={onSetMutErr}
                 />
                 {conv.kind === "group" && (

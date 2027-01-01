@@ -210,7 +210,7 @@ export function selectMessage(local: MessageView, incoming: MessageView): Messag
   const delta = (incoming.edit_version ?? 0) - (local.edit_version ?? 0);
   if (delta < 0) return local;
   if (delta > 0) return incoming;
-  return {
+  const merged: MessageView = {
     ...local,
     reply_to_preview: mergeReplyPreview(local.reply_to_preview, incoming.reply_to_preview),
     ...(incoming.subagent_refs !== undefined ? { subagent_refs: incoming.subagent_refs } : {}),
@@ -220,6 +220,14 @@ export function selectMessage(local: MessageView, incoming: MessageView): Messag
     ...(incoming.client_msg_id !== undefined ? { client_msg_id: incoming.client_msg_id } : {}),
     ...(local.poll && incoming.poll?.expired ? { poll: { ...local.poll, expired: true } } : {}),
   };
+  if (!incoming.id.startsWith("client:")) {
+    if (incoming.personal_agent_retry_input_id) {
+      merged.personal_agent_retry_input_id = incoming.personal_agent_retry_input_id;
+    } else if ("personal_agent_retry_input_id" in merged) {
+      delete merged.personal_agent_retry_input_id;
+    }
+  }
+  return merged;
 }
 
 export function replyPreview(m: MessageView) {

@@ -228,9 +228,18 @@ pub(super) async fn reaction_write(
     let ch = domain::set_reaction(&st.pool, message_id, uid, emoji, add)
         .await
         .map_err(post_err)?;
-    ws::broadcast_reaction_update(st, &ch);
+    ws::broadcast_reaction_update(st, &ch).await;
     // REST 响应为发起者视角的完整视图（客户端按 id+version 整视图合并）
-    Ok(Json(ch.row.into_view(uid)))
+    let mut view = ch.row.into_view(uid);
+    if view.deleted_at.is_none() {
+        crate::personal_agent::hydrate_message_statuses(
+            &st.pool,
+            uid,
+            std::slice::from_mut(&mut view),
+        )
+        .await;
+    }
+    Ok(Json(view))
 }
 
 pub(super) async fn reaction_add(

@@ -2221,6 +2221,32 @@ export function discardSend(clientMsgId: string) {
   }
 }
 
+export const getOutboxBatchItems = (batchId: string): Outgoing[] => outboxCoordinator.getBatchItems(batchId);
+export const holdOutboxBatch = (batchId: string, hold: boolean) => outboxCoordinator.holdBatch(batchId, hold);
+
+export function retryOutboxBatch(batchId: string) {
+  for (const item of outboxCoordinator.getBatchItems(batchId)) {
+    if (item.status === "failed") {
+      clearUploadRetry(item.clientMsgId);
+      uploadRetryAttempts.delete(item.clientMsgId);
+    }
+  }
+  outboxCoordinator.retryBatch(batchId);
+}
+
+export function discardOutboxBatch(batchId: string): Outgoing[] {
+  const removed = outboxCoordinator.discardBatch(batchId);
+  if (removed.length) {
+    setState((s) => {
+      const ids = new Set(removed.map((x) => `client:${x.clientMsgId}`));
+      const convId = removed[0].convId;
+      return { messages: { ...s.messages, [convId]: (s.messages[convId] ?? []).filter((m) => !ids.has(m.id)) } };
+    });
+    outboxCoordinator.flush();
+  }
+  return removed;
+}
+
 async function uploadStagedOutboxItem(item: Outgoing) {
   if (uploadingOutboxIds.has(item.clientMsgId) || !item.stagedLocalPath) return;
   const gen = wsGen;

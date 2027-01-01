@@ -109,6 +109,108 @@ describe("OutboxCoordinator", () => {
     coord.stop();
   });
 
+  it("persists batch metadata across restore/replay, fails conflict permanently, and scopes hold/retry/discard to target batch", () => {
+    const sock = {} as WebSocket;
+    const sent: Record<string, unknown>[] = [];
+    let reqSeq = 0;
+
+    const makeCoord = () =>
+      new OutboxCoordinator({
+        isOpen: () => true,
+        currentSocket: () => sock,
+        sendFrame: (f) => sent.push(f),
+        newRequestId: () => `req-${++reqSeq}`,
+        onRestoreMessages: vi.fn(),
+        onItemError: vi.fn(),
+        onReuseFailed: vi.fn(),
+      });
+
+    const coord = makeCoord();
+    coord.restore("outbox:b", "order:b");
+    const att = {
+      id: "att-1",
+      file_name: "a.png",
+      mime: "image/png",
+      size: 12,
+      width: 10,
+      height: 10,
+      has_thumb: true,
+      duration_ms: null,
+    };
+    const batchA0 = { id: "batch-a", index: 0, count: 2 };
+    const batchA1 = { id: "batch-a", index: 1, count: 2 };
+    const batchB0 = { id: "batch-b", index: 0, count: 2 };
+    coord.enqueue({
+      convId: "dm-pa",
+      clientMsgId: "cm-a0",
+      content: "",
+      attachment: att,
+      aiContext: { batch: batchA0 },
+      optimistic: { ...optimistic("cm-a0", "[图片]"), ai_context: { batch: batchA0 } },
+    });
+    coord.enqueue({
+      convId: "dm-pa",
+      clientMsgId: "cm-a1",
+      content: "最后一项要求",
+      attachment: { ...att, id: "att-2" },
+      replyToId: "msg-prev",
+      aiContext: { batch: batchA1 },
+      optimistic: { ...optimistic("cm-a1", "最后一项要求"), ai_context: { batch: batchA1 } },
+    });
+    coord.enqueue({
+      convId: "dm-pa",
+      clientMsgId: "cm-b0",
+      content: "",
+      attachment: { ...att, id: "att-3" },
+      aiContext: { batch: batchB0 },
+      optimistic: { ...optimistic("cm-b0", "[图片]"), ai_context: { batch: batchB0 } },
+    });
+    coord.flush();
+    expect(sent).toHaveLength(3);
+    expect(sent[1]).toMatchObject({
+      client_msg_id: "cm-a1",
+      reply_to_id: "msg-prev",
+      ai_context: { batch: batchA1 },
+    });
+
+    // 断线重启后恢复：批次元数据、clientMsgId、replyToId 完整保留
+    coord.onSocketClosed();
+    coord.stop();
+    const restored = makeCoord();
+    restored.restore("outbox:b", "order:b");
+    expect(restored.find("cm-a1")?.aiContext?.batch).toEqual(batchA1);
+    expect(restored.find("cm-a1")?.replyToId).toBe("msg-prev");
+
+    // 暂停 batch-a 时只发送 batch-b
+    restored.holdBatch("batch-a", true);
+    restored.flush();
+    expect(sent).toHaveLength(4);
+    expect(sent[3]).toMatchObject({ client_msg_id: "cm-b0", ai_context: { batch: batchB0 } });
+
+    // 解除暂停后重放 batch-a，遇到服务端 conflict(batch already cancelled) 立刻 permanent failed
+    restored.holdBatch("batch-a", false);
+    expect(sent).toHaveLength(6);
+    restored.handleError({
+      code: "conflict",
+      message: "batch already cancelled",
+      client_msg_id: "cm-a0",
+      request_id: String(sent[4].request_id),
+    });
+    expect(restored.find("cm-a0")?.status).toBe("failed");
+    expect(restored.find("cm-a0")?.error).toBe("本批已取消");
+
+    // retryBatch 只重试 batch-a 的失败项且沿用同一 client_msg_id 与批次元数据
+    restored.retryBatch("batch-a");
+    expect(sent).toHaveLength(7);
+    expect(sent[6]).toMatchObject({ client_msg_id: "cm-a0", ai_context: { batch: batchA0 } });
+
+    // discardBatch 只移除 batch-a，绝不影响 batch-b
+    const dropped = restored.discardBatch("batch-a");
+    expect(dropped.map((x) => x.clientMsgId)).toEqual(["cm-a0", "cm-a1"]);
+    expect(restored.find("cm-b0")).toBeDefined();
+    restored.stop();
+  });
+
   it("migrates legacy localStorage outbox entries with monotonic localOrder on restore", () => {
     storage.set(
       "outbox:legacy",

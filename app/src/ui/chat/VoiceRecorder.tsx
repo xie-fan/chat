@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { files } from "../../api";
+import { files, session } from "../../api";
 import { holdWebview } from "../../nativeCore";
-import type { AttachmentView } from "../../types";
+import type { AttachmentView, MessageView } from "../../types";
 import { sendChat } from "../../ws";
 import { MicIcon } from "../icons";
 import {
@@ -22,18 +22,21 @@ const cx = bindStyles(styles);
 interface Props {
   convId: string;
   disabled?: boolean;
+  replyTo?: MessageView | null;
+  onSent?: (sentConvId: string, sentReply?: MessageView) => void;
   onError: (msg: string) => void;
 }
 
 /**
  * 输入框麦克风：点一下开始，录音条里取消或发送。
  * 时长用计时，不从文件读（Chrome 的 webm 没有时长元数据）。
- * 结束 / 取消 / 切会话 / 卸载都释放麦克风。
+ * 结束 / 取消 / 切会话 / 卸载都释放麦克风；发送时按当前回复目标携带 reply_to_id。
  */
-export default function VoiceRecorder({ convId, disabled, onError }: Props) {
+export default function VoiceRecorder({ convId, disabled, replyTo, onSent, onError }: Props) {
   const supported = canRecord();
   const [recording, setRecording] = useState(false);
-  useEffect(() => { if (recording) return holdWebview(); }, [recording]);
+  const [uploading, setUploading] = useState(false);
+  useEffect(() => { if (recording || uploading) return holdWebview(); }, [recording, uploading]);
   const [elapsed, setElapsed] = useState(0);
   const recRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -42,9 +45,15 @@ export default function VoiceRecorder({ convId, disabled, onError }: Props) {
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
   const convAtStart = useRef(convId);
   const convNow = useRef(convId);
+  const replyToRef = useRef<MessageView | null | undefined>(replyTo);
+  const pendingReplyRef = useRef<MessageView | undefined>(undefined);
+  const onSentRef = useRef(onSent);
   const alive = useRef(true);
   const stopReason = useRef<"send" | "cancel" | "drop">("drop");
+  const stopHandled = useRef(false);
   convNow.current = convId;
+  replyToRef.current = replyTo;
+  onSentRef.current = onSent;
 
   const releaseTracks = () => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
@@ -59,10 +68,20 @@ export default function VoiceRecorder({ convId, disabled, onError }: Props) {
   };
 
   const stop = (reason: "send" | "cancel" | "drop") => {
+    if (stopHandled.current && !recRef.current) return;
     stopReason.current = reason;
+    if (reason === "send") {
+      const target = convAtStart.current;
+      const curReply = replyToRef.current;
+      pendingReplyRef.current =
+        curReply && curReply.conversation_id === target ? curReply : undefined;
+    } else {
+      pendingReplyRef.current = undefined;
+    }
     clearTimer();
     const rec = recRef.current;
     if (rec && rec.state === "recording") {
+      stopHandled.current = true;
       try {
         rec.requestData();
       } catch {
@@ -70,6 +89,7 @@ export default function VoiceRecorder({ convId, disabled, onError }: Props) {
       }
       rec.stop();
     } else if (rec && rec.state !== "inactive") {
+      stopHandled.current = true;
       rec.stop();
     } else {
       releaseTracks();
@@ -94,7 +114,7 @@ export default function VoiceRecorder({ convId, disabled, onError }: Props) {
   }, [convId]);
 
   const start = async () => {
-    if (!supported || disabled || recording) return;
+    if (!supported || disabled || recording || uploading) return;
     const picked = pickRecorderMime((t) =>
       typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(t),
     );
@@ -103,6 +123,7 @@ export default function VoiceRecorder({ convId, disabled, onError }: Props) {
       return;
     }
     const conv = convId;
+    const startGen = session();
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -110,39 +131,53 @@ export default function VoiceRecorder({ convId, disabled, onError }: Props) {
       onError(MIC_DENIED);
       return;
     }
-    // 等待授权期间切走会话或卸载：立刻释放，不再进入录音条。
-    if (!alive.current || conv !== convNow.current) {
+    // 等待授权期间切走会话、换号或卸载：立刻释放，不再进入录音条。
+    if (!alive.current || conv !== convNow.current || startGen !== session()) {
       stream.getTracks().forEach((t) => t.stop());
       return;
     }
     convAtStart.current = conv;
     streamRef.current = stream;
     chunks.current = [];
+    stopHandled.current = false;
+    pendingReplyRef.current = undefined;
     const rec = new MediaRecorder(stream, { mimeType: picked.mime });
     recRef.current = rec;
     rec.ondataavailable = (e) => {
-      if (e.data.size > 0) chunks.current.push(e.data);
+      if (recRef.current === rec && e.data.size > 0) chunks.current.push(e.data);
     };
     rec.onstop = () => {
       const reason = stopReason.current;
       const ms = Date.now() - startedAt.current;
-      const blob = new Blob(chunks.current, { type: picked.mime });
+      const capturedChunks = chunks.current;
+      chunks.current = [];
       const target = convAtStart.current;
-      recRef.current = null;
+      const replyAtSend = pendingReplyRef.current;
+      pendingReplyRef.current = undefined;
+      if (recRef.current === rec) recRef.current = null;
       releaseTracks();
-      if (!alive.current || reason !== "send") return;
+      if (!alive.current || reason !== "send" || startGen !== session()) return;
       if (voiceTooShort(ms)) {
         onError(VOICE_TOO_SHORT);
         return;
       }
+      const blob = new Blob(capturedChunks, { type: picked.mime });
       const file = new File([blob], `voice-${Date.now()}.${picked.ext}`, { type: picked.mime });
+      setUploading(true);
       void files
         .upload(target, file, { durationMs: ms })
         .then((att: AttachmentView) => {
-          if (alive.current) sendChat(target, "", att);
+          if (!alive.current || startGen !== session()) return;
+          sendChat(target, "", att, replyAtSend);
+          onSentRef.current?.(target, replyAtSend);
         })
         .catch((e: unknown) => {
-          if (alive.current) onError(e instanceof Error ? e.message : "语音发送失败");
+          if (alive.current && startGen === session()) {
+            onError(e instanceof Error ? e.message : "语音发送失败");
+          }
+        })
+        .finally(() => {
+          if (alive.current) setUploading(false);
         });
     };
     stopReason.current = "drop";
@@ -178,7 +213,7 @@ export default function VoiceRecorder({ convId, disabled, onError }: Props) {
       className={cx("icon-btn voice-btn")}
       title={supported ? "发送语音" : MIC_UNAVAILABLE}
       aria-label="发送语音"
-      disabled={!supported || disabled}
+      disabled={!supported || disabled || uploading}
       onClick={() => void start()}
     >
       <MicIcon />

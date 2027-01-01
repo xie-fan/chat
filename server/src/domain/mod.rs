@@ -405,6 +405,7 @@ impl MsgViewRow {
             ai_context,
             notify_silent,
             personal_agent_task: None,
+            personal_agent_retry_input_id: None,
         }
     }
 }

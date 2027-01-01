@@ -1,6 +1,6 @@
 import { bindStyles } from "../../styles/cx";
 import styles from "./MePanel.module.css";
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { auth, getServer } from "../../api";
 import { clearRecent } from "../../localCache";
 import { notifyEnabled } from "../../notify";
@@ -44,9 +44,20 @@ export default function MePanel() {
   const hostCount = useAppSelector((s) => s.acpHosts.length);
   const machineCount = useAppSelector((s) => s.harnessMachines.length);
   const paStatus = useAppSelector((s) => s.personalAgentStatus);
+  const paSettingsJump = useAppSelector((s) => s.personalAgentSettingsJump);
   const accountKey = personalAgentAccountKeyOf(getServer(), me?.id);
   const personalAgent = useAppSelector((s) => selectPersonalAgent(s, accountKey));
-  const [jumpTarget, setJumpTarget] = useState<{ id: string; seq: number } | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<{ id: string; seq: number } | null>(() =>
+    paSettingsJump > 0 ? { id: "personal-agent", seq: paSettingsJump } : null,
+  );
+  useEffect(() => {
+    if (paSettingsJump <= 0) return;
+    setJumpTarget((prev) => ({
+      id: "personal-agent",
+      seq: Math.max((prev?.seq ?? 0) + 1, paSettingsJump),
+    }));
+    setState({ personalAgentSettingsJump: 0 });
+  }, [paSettingsJump]);
   const themeChoice = readThemeChoice(localStorage);
   const themeSummary = themeChoice === "dark" ? "深色" : themeChoice === "light" ? "浅色" : "跟随系统";
   const paSummary =

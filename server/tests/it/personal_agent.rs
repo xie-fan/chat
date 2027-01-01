@@ -2952,3 +2952,471 @@ async fn personal_agent_verify_legacy_host_claim_evidence_boundaries() {
     .await;
     assert!(code == 401 || code == 403, "expected 401/403, got {code}");
 }
+
+async fn next_message_updated_for<S>(s: &mut S, target_msg_id: &str) -> Value
+where
+    S: futures_util::StreamExt<
+            Item = Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin,
+{
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        let m = s.next().await.unwrap().unwrap();
+        if let tokio_tungstenite::tungstenite::Message::Text(t) = m {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            let ty = v["type"].as_str().unwrap_or("?").to_string();
+            let mid = v["message"]["id"].as_str().unwrap_or("").to_string();
+            if ty == "message_updated" && mid == target_msg_id {
+                return v;
+            }
+            seen.push(format!("{ty}:{mid}"));
+        }
+    }
+    panic!("did not receive message_updated for {target_msg_id}; seen={seen:?}");
+}
+
+/// 个人 Agent 失败提示消息的 retry_input_id 水合、WS/列表/重连同步、retry 守卫与跨端失效：
+/// 覆盖 pa_nomodel、显式 retryable=false、旧数据兼容、撤回源消息/批次项、停用、reaction 保真、跨账号隔离与防重复执行。
+#[tokio::test]
+async fn personal_agent_retry_marker_hydration_guards_and_ws_invalidation() {
+    let (_guard, base, st) = spawn_named_state(&format!("chat_it_pa_retry_{}", uniq())).await;
+    let internal = spawn_pa_internal(st.clone(), TEST_SERVICE_TOKEN).await;
+
+    let admin = register(&base, &format!("par_adm_{}", uniq())).await;
+    let alice = register(&base, &format!("par_ali_{}", uniq())).await;
+    let alice_dev2 = login_device(&base, &alice.username, "secret123", "phone").await;
+    let eve = register(&base, &format!("par_eve_{}", uniq())).await;
+
+    let (c, prov) = api_req(
+        &base,
+        Some(&admin.access),
+        Method::POST,
+        "/v1/admin/personal-agent/providers",
+        Some(json!({
+            "name": "RetryP",
+            "protocol": "openai_chat",
+            "base_url": "https://api.example.invalid/v1",
+            "api_key": "sk-retry-secret"
+        })),
+    )
+    .await;
+    assert_eq!(c, 201, "{prov}");
+    let prov_id = prov["id"].as_str().unwrap();
+
+    let (c, m1) = api_req(
+        &base,
+        Some(&admin.access),
+        Method::POST,
+        "/v1/admin/personal-agent/models",
+        Some(json!({
+            "provider_id": prov_id,
+            "model_id": "m-retry",
+            "model_kind": "llm",
+            "context_limit": 32000
+        })),
+    )
+    .await;
+    assert_eq!(c, 201, "{m1}");
+    let model_id = m1["id"].as_str().unwrap();
+
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&admin.access),
+            Method::PUT,
+            &format!("/v1/admin/personal-agent/users/{}/models", alice.id),
+            Some(json!({"model_ids": [model_id]})),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 启用个人 Agent 但暂不配主模型
+    let (c, pa) = put_pa(
+        &base,
+        &alice.access,
+        json!({"enabled": true, "display_name": "青岚"}),
+    )
+    .await;
+    assert_eq!(c, 200, "{pa}");
+    let dm = pa["dm_id"].as_str().unwrap().to_string();
+
+    let mut ws1 = open_ws(&base, &alice).await;
+    let mut ws2 = open_ws(&base, &alice_dev2).await;
+
+    // 1. pa_nomodel 自动失败：WS 实时帧、列表、重连 refresh 均带 personal_agent_retry_input_id
+    ws_send(&mut ws1, &dm, json!({"client_msg_id": "r-1", "content": "未配主模型时发送"})).await;
+    let (c, claim_res) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"owner_id": &alice.id})),
+    )
+    .await;
+    assert_eq!(c, 200, "{claim_res}");
+    assert_eq!(claim_res["claimed"], false);
+
+    let ws_notice_1 = next_of(&mut ws1, "message").await;
+    let _ws2_user_echo = next_of(&mut ws2, "message").await;
+    let ws_notice_2 = next_of(&mut ws2, "message").await;
+    let notice_id = ws_notice_1["message"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ws_notice_2["message"]["id"], notice_id);
+    let input_id = ws_notice_1["message"]["personal_agent_retry_input_id"]
+        .as_str()
+        .expect("live WS notice must expose personal_agent_retry_input_id")
+        .to_string();
+    assert_eq!(
+        ws_notice_2["message"]["personal_agent_retry_input_id"].as_str(),
+        Some(input_id.as_str())
+    );
+
+    let listed = conv_messages(&base, &alice, &dm).await;
+    let listed_notice = listed.iter().find(|m| m["id"] == notice_id).unwrap();
+    assert_eq!(listed_notice["personal_agent_retry_input_id"], input_id);
+
+    let (c, refreshed) = api_req(
+        &base,
+        Some(&alice.access),
+        Method::POST,
+        &format!("/v1/conversations/{dm}/messages/refresh"),
+        Some(json!({"ids": [&notice_id]})),
+    )
+    .await;
+    assert_eq!(c, 200, "{refreshed}");
+    assert_eq!(
+        refreshed["messages"][0]["personal_agent_retry_input_id"],
+        input_id
+    );
+
+    // 对失败提示加表态不能丢失 personal_agent_retry_input_id
+    let (c, rx_resp) = api_req(
+        &base,
+        Some(&alice.access),
+        Method::PUT,
+        &format!("/v1/messages/{notice_id}/reactions/%F0%9F%91%8D"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{rx_resp}");
+    assert_eq!(rx_resp["personal_agent_retry_input_id"], input_id);
+    let ws_rx = next_of(&mut ws2, "reaction_update").await;
+    assert_eq!(ws_rx["message"]["personal_agent_retry_input_id"], input_id);
+
+    // 跨账号不能重试
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&eve.access),
+            Method::POST,
+            &format!("/v1/personal-agent/inputs/{input_id}/retry"),
+            None,
+        )
+        .await
+        .0,
+        404
+    );
+
+    // 恢复主模型后重试：仅成功一次，且两端均收到 message_updated 同步撤下重试入口
+    assert_eq!(
+        put_pa(&base, &alice.access, json!({"primary_model_id": model_id}))
+            .await
+            .0,
+        200
+    );
+    let (c, retry_ok) = api_req(
+        &base,
+        Some(&alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/inputs/{input_id}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{retry_ok}");
+    assert_eq!(retry_ok["status"], "pending");
+    // 二次并发/重复重试被拒
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&alice.access),
+            Method::POST,
+            &format!("/v1/personal-agent/inputs/{input_id}/retry"),
+            None,
+        )
+        .await
+        .0,
+        409
+    );
+
+    let upd1 = next_message_updated_for(&mut ws1, &notice_id).await;
+    let upd2 = next_message_updated_for(&mut ws2, &notice_id).await;
+    assert_eq!(upd1["message"]["id"], notice_id);
+    assert!(upd1["message"]["personal_agent_retry_input_id"].is_null());
+    assert_eq!(upd2["message"]["id"], notice_id);
+    assert!(upd2["message"]["personal_agent_retry_input_id"].is_null());
+
+    // 正常领取并结束该输入
+    let (_, c_ok) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"owner_id": &alice.id})),
+    )
+    .await;
+    let tok_ok = c_ok["job"]["lease"]["token"].as_str().unwrap();
+    assert_eq!(
+        internal_req(
+            &internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(tok_ok),
+            Method::POST,
+            &format!("/internal/agent/inputs/{input_id}/finish"),
+            Some(json!({"base_history_version": 0, "reply": {"content": "重试成功"}})),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 2. 显式 retryable=false：不水合入口且拒绝重试
+    ws_send(&mut ws1, &dm, json!({"client_msg_id": "r-2", "content": "不可重试请求"})).await;
+    let (_, c_nr) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"owner_id": &alice.id})),
+    )
+    .await;
+    let in_nr = c_nr["job"]["lease"]["input_id"].as_str().unwrap().to_string();
+    let tok_nr = c_nr["job"]["lease"]["token"].as_str().unwrap();
+    let (c, f_nr) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok_nr),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_nr}/fail"),
+        Some(json!({
+            "error_code": "policy_blocked",
+            "user_notice": "该请求不可重试",
+            "retryable": false
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{f_nr}");
+    let nr_notice = f_nr["notice_message_id"].as_str().unwrap();
+    let listed = conv_messages(&base, &alice, &dm).await;
+    let nr_msg = listed.iter().find(|m| m["id"] == nr_notice).unwrap();
+    assert!(nr_msg.get("personal_agent_retry_input_id").is_none());
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&alice.access),
+            Method::POST,
+            &format!("/v1/personal-agent/inputs/{in_nr}/retry"),
+            None,
+        )
+        .await
+        .0,
+        409
+    );
+
+    // 3. 原本可重试旧数据（result_summary 为 NULL 且非 personal_agent_disabled）：仍允许重试
+    sqlx::query("UPDATE agent_inputs SET result_summary = NULL, last_error = 'legacy_err' WHERE id = $1")
+        .bind(Uuid::parse_str(&in_nr).unwrap())
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&alice.access),
+            Method::POST,
+            &format!("/v1/personal-agent/inputs/{in_nr}/retry"),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+    let (_, c_leg) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"owner_id": &alice.id})),
+    )
+    .await;
+    let tok_leg = c_leg["job"]["lease"]["token"].as_str().unwrap();
+    assert_eq!(
+        internal_req(
+            &internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(tok_leg),
+            Method::POST,
+            &format!("/internal/agent/inputs/{in_nr}/finish"),
+            Some(json!({"base_history_version": 1, "reply": null})),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 4. 撤回批次中任一成员消息：立即使失败输入不可重试并推送 WS message_updated 撤下入口
+    let att0 = upload_img(&base, &dm, &alice.access, "b0.png").await;
+    let att1 = upload_img(&base, &dm, &alice.access, "b1.png").await;
+    let bkey = format!("b_{}", uniq());
+    let bm0 = ws_send(
+        &mut ws1,
+        &dm,
+        batch_frame("rb-0", "", Some(&att0), None, &bkey, 0, 2),
+    )
+    .await;
+    let _bm1 = ws_send(
+        &mut ws1,
+        &dm,
+        batch_frame("rb-1", "批次失败测试", Some(&att1), None, &bkey, 1, 2),
+    )
+    .await;
+    let (_, c_batch) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"owner_id": &alice.id})),
+    )
+    .await;
+    let in_batch = c_batch["job"]["lease"]["input_id"].as_str().unwrap().to_string();
+    let tok_batch = c_batch["job"]["lease"]["token"].as_str().unwrap();
+    let (c, f_batch) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok_batch),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_batch}/fail"),
+        Some(json!({
+            "error_code": "upstream_500",
+            "user_notice": "批次处理失败，请重试",
+            "retryable": true
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{f_batch}");
+    let batch_notice = f_batch["notice_message_id"].as_str().unwrap().to_string();
+    let listed = conv_messages(&base, &alice, &dm).await;
+    assert_eq!(
+        listed.iter().find(|m| m["id"] == batch_notice).unwrap()["personal_agent_retry_input_id"],
+        in_batch
+    );
+
+    // 撤回批次首项 bm0
+    let bm0_id = bm0["id"].as_str().unwrap();
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&alice.access),
+            Method::POST,
+            &format!("/v1/messages/{bm0_id}/recall"),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+    let recalled_upd = next_message_updated_for(&mut ws2, &batch_notice).await;
+    assert_eq!(recalled_upd["message"]["id"], batch_notice);
+    assert!(recalled_upd["message"]["personal_agent_retry_input_id"].is_null());
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&alice.access),
+            Method::POST,
+            &format!("/v1/personal-agent/inputs/{in_batch}/retry"),
+            None,
+        )
+        .await
+        .0,
+        409
+    );
+
+    // 5. 停用个人 Agent：使可重试入口同步失效且拒绝重试；因停用中止的在途输入重开后亦不可误重试
+    ws_send(&mut ws1, &dm, json!({"client_msg_id": "r-5", "content": "停用前失败"})).await;
+    let (_, c_dis) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"owner_id": &alice.id})),
+    )
+    .await;
+    let in_dis = c_dis["job"]["lease"]["input_id"].as_str().unwrap().to_string();
+    let tok_dis = c_dis["job"]["lease"]["token"].as_str().unwrap();
+    let (c, f_dis) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok_dis),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_dis}/fail"),
+        Some(json!({
+            "error_code": "upstream_timeout",
+            "user_notice": "超时失败",
+            "retryable": true
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{f_dis}");
+    let dis_notice = f_dis["notice_message_id"].as_str().unwrap().to_string();
+
+    // 再发一条在途 claimed 输入，然后停用个人 Agent
+    ws_send(&mut ws1, &dm, json!({"client_msg_id": "r-6", "content": "在途停用"})).await;
+    let (_, c_inflight) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"owner_id": &alice.id})),
+    )
+    .await;
+    let in_inflight = c_inflight["job"]["lease"]["input_id"].as_str().unwrap().to_string();
+
+    assert_eq!(put_pa(&base, &alice.access, json!({"enabled": false})).await.0, 200);
+    let dis_upd = next_message_updated_for(&mut ws2, &dis_notice).await;
+    assert_eq!(dis_upd["message"]["id"], dis_notice);
+    assert!(dis_upd["message"]["personal_agent_retry_input_id"].is_null());
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&alice.access),
+            Method::POST,
+            &format!("/v1/personal-agent/inputs/{in_dis}/retry"),
+            None,
+        )
+        .await
+        .0,
+        409
+    );
+
+    // 重新启用后，被停用中止的在途输入（last_error='personal_agent_disabled'）仍禁止重试
+    assert_eq!(put_pa(&base, &alice.access, json!({"enabled": true})).await.0, 200);
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&alice.access),
+            Method::POST,
+            &format!("/v1/personal-agent/inputs/{in_inflight}/retry"),
+            None,
+        )
+        .await
+        .0,
+        409
+    );
+}

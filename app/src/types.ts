@@ -148,7 +148,14 @@ export interface CreatePollReq {
   client_msg_id?: string;
 }
 
-/** 可选结构化 AI 执行上下文：随消息落库并透传给机器主管宿主 */
+/** 个人 Agent 组合发送批次元数据：多附件拆分发送时每条携带同一 id、0 起 index 与总数 count */
+export interface AiBatchContext {
+  id: string;
+  index: number;
+  count: number;
+}
+
+/** 可选结构化 AI 执行上下文：随消息落库并透传给机器主管宿主或个人 Agent */
 export interface AiContext {
   project_id?: string | null;
   project_name?: string | null;
@@ -158,6 +165,7 @@ export interface AiContext {
   thinking_level?: string | null;
   permission_policy?: "ask" | "auto_read" | "allow_all" | null;
   referenced_message_ids?: string[];
+  batch?: AiBatchContext | null;
 }
 
 export interface MessageView {
@@ -201,8 +209,10 @@ export interface MessageView {
   subagent_refs?: SubagentRefView[] | null;
   /** kind='supervisor_approval' 时的紧凑权限审批条 */
   supervisor_approval?: SupervisorApprovalView | null;
-  /** 可选结构化 AI 执行上下文（项目/身份/模型/思考/权限/引用消息） */
+  /** 可选结构化 AI 执行上下文（项目/身份/模型/思考/权限/引用消息/组合批次） */
   ai_context?: AiContext | null;
+  /** 个人 Agent 失败提示消息对应的可重试输入 ID（仅当前主人唯一 DM 有效；非空时显示原地重试入口） */
+  personal_agent_retry_input_id?: string | null;
   /** 仅客户端：本地发送/回声绑定用 client_msg_id */
   client_msg_id?: string | null;
   /** 仅客户端：离线主管回复同步状态 */
@@ -1770,4 +1780,17 @@ export interface PersonalAgentLocalSettingsPatch {
   default_harness?: PersonalAgentDefaultHarness;
   harnesses?: HarnessTogglePatch[];
   projects?: PersonalAgentProject[];
+}
+
+export interface CancelBatchResp {
+  batch_id: string;
+  status: string;
+  received_count: number;
+  item_count: number;
+}
+
+export interface RetryInputResp {
+  input_id: string;
+  seq: number;
+  status: string;
 }

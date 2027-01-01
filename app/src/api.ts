@@ -77,6 +77,7 @@ import type {
   BackupCreated,
   BackupList,
   BackupTicket,
+  CancelBatchResp,
   RestoreResult,
   ChatRecord,
   ConversationDetail,
@@ -99,6 +100,7 @@ import type {
   PrefUpdate,
   PushState,
   RequestsView,
+  RetryInputResp,
   SessionView,
   AnnouncementView,
   PinEntry,
@@ -2122,4 +2124,8 @@ export const personalAgentApi = {
   uploadAvatar: (file: Blob) =>
     call<PersonalAgentView>("/personal-agent/avatar", { method: "PUT", body: avatarFormData(file) }, { timeoutMs: 0 }),
   removeAvatar: () => call<PersonalAgentView>("/personal-agent/avatar", { method: "DELETE" }),
+  cancelBatch: (batchId: string) =>
+    post<CancelBatchResp>(`/personal-agent/batches/${encodeURIComponent(batchId)}/cancel`, {}),
+  retryInput: (inputId: string) =>
+    post<RetryInputResp>(`/personal-agent/inputs/${encodeURIComponent(inputId)}/retry`, {}),
 };

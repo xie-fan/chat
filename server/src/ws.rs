@@ -311,8 +311,24 @@ fn ws_err(code: &'static str, message: impl Into<String>) -> (&'static str, Stri
 
 /// 编辑广播：reactions 含 reacted_by_me，必须逐成员分别序列化。
 pub async fn broadcast_message_updated(st: &SharedState, ed: &domain::Edited) {
+    let pa_owner = sqlx::query_scalar::<_, Uuid>(
+        "SELECT owner_id FROM personal_agents WHERE dm_id = $1",
+    )
+    .bind(ed.conversation_id)
+    .fetch_optional(&st.pool)
+    .await
+    .ok()
+    .flatten();
     for m in &ed.member_ids {
-        let view = ed.row.clone().into_view(*m);
+        let mut view = ed.row.clone().into_view(*m);
+        if pa_owner == Some(*m) && view.deleted_at.is_none() {
+            crate::personal_agent::hydrate_message_statuses(
+                &st.pool,
+                *m,
+                std::slice::from_mut(&mut view),
+            )
+            .await;
+        }
         st.send_to_user(
             *m,
             &frame(&WsOut::MessageUpdated {
@@ -342,9 +358,25 @@ pub fn broadcast_message_deleted(st: &SharedState, d: &domain::Recalled) {
 
 /// reaction 变更广播：完整视图逐成员成帧（reactions.reacted_by_me 按接收者计算）。
 /// 携带整视图是关键——部分字段帧的全局版本会吞掉反序到达的完整编辑。
-pub fn broadcast_reaction_update(st: &SharedState, ch: &ReactionChange) {
+pub async fn broadcast_reaction_update(st: &SharedState, ch: &ReactionChange) {
+    let pa_owner = sqlx::query_scalar::<_, Uuid>(
+        "SELECT owner_id FROM personal_agents WHERE dm_id = $1",
+    )
+    .bind(ch.conversation_id)
+    .fetch_optional(&st.pool)
+    .await
+    .ok()
+    .flatten();
     for m in &ch.member_ids {
-        let view = ch.row.clone().into_view(*m);
+        let mut view = ch.row.clone().into_view(*m);
+        if pa_owner == Some(*m) && view.deleted_at.is_none() {
+            crate::personal_agent::hydrate_message_statuses(
+                &st.pool,
+                *m,
+                std::slice::from_mut(&mut view),
+            )
+            .await;
+        }
         st.send_to_user(
             *m,
             &frame(&WsOut::ReactionUpdate {
@@ -395,7 +427,7 @@ async fn broadcast_posted_inner(
     client_msg_id: Option<&str>,
 ) {
     if posted.inserted {
-        // 个人 Agent 私聊新消息广播时顺带水合轻量状态标志（不含长正文/长指令/本机路径）。
+        // 个人 Agent 私聊新消息广播时顺带水合轻量状态标志与可重试输入 ID（不含长正文/长指令/本机路径）。
         let pa_owner_status = if posted.message.deleted_at.is_none() {
             if let Ok(Some(owner_id)) = sqlx::query_scalar::<_, Uuid>(
                 "SELECT owner_id FROM personal_agents WHERE dm_id = $1",
@@ -410,8 +442,11 @@ async fn broadcast_posted_inner(
                 probe
                     .into_iter()
                     .next()
-                    .and_then(|m| m.personal_agent_task)
-                    .map(|status| (owner_id, status))
+                    .filter(|m| {
+                        m.personal_agent_task.is_some()
+                            || m.personal_agent_retry_input_id.is_some()
+                    })
+                    .map(|m| (owner_id, m.personal_agent_task, m.personal_agent_retry_input_id))
             } else {
                 None
             }
@@ -420,9 +455,10 @@ async fn broadcast_posted_inner(
         };
         let message_frame = |uid, key: Option<&str>| {
             let mut message = posted.message_for(uid);
-            if let Some((owner_id, ref status)) = pa_owner_status {
+            if let Some((owner_id, ref status, retry_input_id)) = pa_owner_status {
                 if uid == owner_id {
-                    message.personal_agent_task = Some(status.clone());
+                    message.personal_agent_task = status.clone();
+                    message.personal_agent_retry_input_id = retry_input_id;
                 }
             }
             frame(&WsOut::Message {
@@ -435,7 +471,9 @@ async fn broadcast_posted_inner(
         let mut redacted = None;
         for &uid in &posted.member_ids {
             if (uid == posted.message.sender_id && client_msg_id.is_some())
-                || pa_owner_status.as_ref().is_some_and(|(oid, _)| *oid == uid)
+                || pa_owner_status
+                    .as_ref()
+                    .is_some_and(|(oid, _, _)| *oid == uid)
             {
                 st.send_to_user(
                     uid,
@@ -913,6 +951,7 @@ mod tests {
             ai_context: None,
             notify_silent: false,
             personal_agent_task: None,
+            personal_agent_retry_input_id: None,
             created_at: Utc::now(),
         }
     }

@@ -393,7 +393,7 @@ async fn put_personal_agent(
             .bind(next_stt)
             .execute(&mut *tx)
             .await?;
-            if cur_enabled && !next_enabled {
+            let disabled_retry_notices = if cur_enabled && !next_enabled {
                 // 停用时关闭未完成的组合批次，并作废在途已领取租约，保证关闭后无延迟回复。
                 sqlx::query(
                     "UPDATE agent_input_batches
@@ -415,7 +415,26 @@ async fn put_personal_agent(
                 .bind(uid)
                 .execute(&mut *tx)
                 .await?;
-            }
+                sqlx::query_scalar::<_, String>(
+                    "SELECT result_summary->>'notice_message_id'
+                       FROM agent_inputs
+                      WHERE owner_id = $1
+                        AND dm_id = $2
+                        AND status = 'failed'
+                        AND result_summary->>'notice_message_id' IS NOT NULL
+                      ORDER BY updated_at DESC
+                      LIMIT 50",
+                )
+                .bind(uid)
+                .bind(dm_id)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .filter_map(|raw| Uuid::parse_str(raw.trim()).ok())
+                .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             if let Some(name) = display_name.as_deref() {
                 sqlx::query("UPDATE users SET display_name = $2 WHERE id = $1")
                     .bind(agent_user_id)
@@ -426,6 +445,7 @@ async fn put_personal_agent(
             let view = load_view(&mut *tx, uid).await?;
             tx.commit().await?;
             notify_owner(&st, uid);
+            detail::emit_retry_notice_updates(&st, uid, dm_id, &disabled_retry_notices).await;
             return Ok(Json(view));
         }
 
@@ -619,7 +639,9 @@ async fn cancel_batch(
 }
 
 /// POST /v1/personal-agent/inputs/{input_id}/retry：
-/// 仅主人可将自己失败且未产出最终回复的输入重新放回待处理队列（例如切换模型后重试），防止重复回复与跨账号访问。
+/// 仅主人可将自己失败、未产出最终回复、未禁用、未撤回且未显式标为 retryable=false 的输入重新放回待处理队列
+/// （保留原 input_id、attempt_count 与已登记 agent_operations，防止重复回复、重复派发任务或跨账号访问），
+/// 并向在线主人全端同步失效旧失败提示消息的重试入口。
 async fn retry_failed_input(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -641,35 +663,117 @@ async fn retry_failed_input(
         .bind(dm_id)
         .execute(&mut *tx)
         .await?;
-    let enabled = sqlx::query_scalar::<_, bool>(
-        "SELECT enabled FROM personal_agents WHERE owner_id = $1 FOR UPDATE",
+    let (enabled, owner_disabled, agent_disabled) = sqlx::query_as::<_, (bool, bool, bool)>(
+        "SELECT pa.enabled, (ou.disabled_at IS NOT NULL), (au.disabled_at IS NOT NULL)
+           FROM personal_agents pa
+           JOIN users ou ON ou.id = pa.owner_id
+           JOIN users au ON au.id = pa.agent_user_id
+          WHERE pa.owner_id = $1
+            FOR UPDATE OF pa",
     )
     .bind(uid)
     .fetch_one(&mut *tx)
     .await?;
-    if !enabled {
+    if !enabled || owner_disabled || agent_disabled {
         return Err(AppError::conflict("personal agent is disabled"));
     }
 
-    let Some((seq, status, reply_message_id)) = sqlx::query_as::<_, (i64, String, Option<Uuid>)>(
-        "SELECT seq, status, reply_message_id
+    #[derive(sqlx::FromRow)]
+    struct RetryInputRow {
+        seq: i64,
+        message_id: Option<Uuid>,
+        batch_id: Option<Uuid>,
+        status: String,
+        reply_message_id: Option<Uuid>,
+        last_error: Option<String>,
+        result_summary: Option<serde_json::Value>,
+    }
+
+    let Some(row) = sqlx::query_as::<_, RetryInputRow>(
+        "SELECT seq, message_id, batch_id, status, reply_message_id, last_error, result_summary
            FROM agent_inputs
-          WHERE id = $1 AND owner_id = $2
+          WHERE id = $1 AND owner_id = $2 AND dm_id = $3
           FOR UPDATE",
     )
     .bind(input_id)
     .bind(uid)
+    .bind(dm_id)
     .fetch_optional(&mut *tx)
     .await?
     else {
         return Err(AppError::not_found("input not found"));
     };
 
-    if status == "done" || reply_message_id.is_some() {
+    if row.status == "done" || row.reply_message_id.is_some() {
         return Err(AppError::conflict("input already completed"));
     }
-    if status != "failed" {
+    if row.status != "failed" {
         return Err(AppError::conflict("only failed inputs can be retried"));
+    }
+    if row.last_error.as_deref() == Some("personal_agent_disabled") {
+        return Err(AppError::conflict("input is not retryable"));
+    }
+    let explicit_non_retryable = row
+        .result_summary
+        .as_ref()
+        .and_then(|v| v.get("retryable"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    if explicit_non_retryable {
+        return Err(AppError::conflict("input is not retryable"));
+    }
+
+    let notice_message_id = row
+        .result_summary
+        .as_ref()
+        .and_then(|v| v.get("notice_message_id"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
+    if let Some(nid) = notice_message_id {
+        let notice_recalled = sqlx::query_scalar::<_, bool>(
+            "SELECT deleted_at IS NOT NULL FROM messages WHERE id = $1 AND conversation_id = $2",
+        )
+        .bind(nid)
+        .bind(dm_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if notice_recalled == Some(true) {
+            return Err(AppError::conflict("retry notice was recalled"));
+        }
+    }
+
+    if let Some(mid) = row.message_id {
+        let active_source = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                 SELECT 1 FROM messages
+                  WHERE id = $1 AND conversation_id = $2 AND deleted_at IS NULL
+             )",
+        )
+        .bind(mid)
+        .bind(dm_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !active_source {
+            return Err(AppError::conflict("source message was recalled"));
+        }
+    }
+
+    if let Some(bid) = row.batch_id {
+        let active_batch = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM agent_input_batch_items WHERE batch_id = $1)
+                AND NOT EXISTS(
+                    SELECT 1
+                      FROM agent_input_batch_items bi
+                      JOIN messages m ON m.id = bi.message_id
+                     WHERE bi.batch_id = $1 AND m.deleted_at IS NOT NULL
+                )",
+        )
+        .bind(bid)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !active_batch {
+            return Err(AppError::conflict("source message was recalled"));
+        }
     }
 
     sqlx::query(
@@ -693,9 +797,13 @@ async fn retry_failed_input(
     .await?;
     tx.commit().await?;
 
+    if let Some(nid) = notice_message_id {
+        detail::emit_retry_notice_updates(&st, uid, dm_id, &[nid]).await;
+    }
+
     Ok(Json(RetryInputResp {
         input_id,
-        seq,
+        seq: row.seq,
         status: "pending".to_string(),
     }))
 }

@@ -104,7 +104,17 @@ export const PERMANENT_SEND_ERRORS = new Set([
   "not_found",
   "bad_request",
   "bad_frame",
+  "conflict",
 ]);
+
+const CONFLICT_ERROR_TEXT: Record<string, string> = {
+  "batch already cancelled": "本批已取消",
+  "batch already completed": "本批已处理",
+  "personal agent is disabled": "个人 Agent 已停用",
+  "duplicate batch index": "批次项重复",
+  "batch count mismatch": "批次数量不匹配",
+  "batch belongs to another conversation": "批次不属于当前会话",
+};
 
 /** MM2：复用发送被服务端拒收时按这些码走「退回草稿 + chip 过期」路径 */
 export const REUSE_FAIL_CODES = new Set([
@@ -130,6 +140,7 @@ export class OutboxCoordinator {
   private readonly items: Outgoing[] = [];
   private readonly requestToClientMsgId = new Map<string, string>();
   private readonly backoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly heldBatches = new Set<string>();
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private storageKey = "";
   private orderKey = "";
@@ -328,6 +339,8 @@ export class OutboxCoordinator {
       const busy = new Set<string>();
       for (const item of this.items) {
         if (item.status === "failed" || !item.stagedLocalPath || busy.has(item.convId)) continue;
+        const batchId = item.aiContext?.batch?.id;
+        if (batchId && this.heldBatches.has(batchId)) continue;
         busy.add(item.convId);
         this.deps.prepareAttachment?.(item);
       }
@@ -341,6 +354,8 @@ export class OutboxCoordinator {
     for (const item of [...this.items]) {
       if (waitingForAttachment.has(item.convId)) continue;
       if (item.status === "failed" || item.status === "sending") continue;
+      const batchId = item.aiContext?.batch?.id;
+      if (batchId && this.heldBatches.has(batchId)) continue;
       if (item.status === "backoff") {
         if (item.nextRetryAt != null && now < item.nextRetryAt) continue;
         this.clearBackoffTimer(item.clientMsgId);
@@ -438,7 +453,12 @@ export class OutboxCoordinator {
     }
 
     if (PERMANENT_SEND_ERRORS.has(frame.code)) {
-      this.failItem(item, SEND_ERROR_TEXT[frame.code] ?? frame.message);
+      this.failItem(
+        item,
+        frame.code === "conflict"
+          ? CONFLICT_ERROR_TEXT[frame.message] ?? (frame.message || "发送冲突")
+          : SEND_ERROR_TEXT[frame.code] ?? frame.message,
+      );
       return true;
     }
 
@@ -503,25 +523,23 @@ export class OutboxCoordinator {
     if (nativeDesktop) this.persistNative(item);
   }
 
+  private resetForRetry(item: Outgoing) {
+    this.clearBackoffTimer(item.clientMsgId);
+    if (item.requestId) this.requestToClientMsgId.delete(item.requestId);
+    item.attemptCount = 0;
+    item.status = "queued";
+    item.unconfirmed = item.unknownProbeCount = item.error = item.sentOn = item.sentAt = item.requestId = item.nextRetryAt = undefined;
+    item.optimistic = { ...item.optimistic, send_error: undefined };
+    if (nativeDesktop) this.persistNative(item);
+    this.deps.onItemError(item, undefined);
+  }
+
   /** Manual user retry on a failed bubble: resets attemptCount and re-queues with same client_msg_id. */
   retrySend(clientMsgId: string) {
     const item = this.items.find((x) => x.clientMsgId === clientMsgId);
     if (!item) return;
-    this.clearBackoffTimer(clientMsgId);
-    if (item.requestId) this.requestToClientMsgId.delete(item.requestId);
-    item.attemptCount = 0;
-    item.status = "queued";
-    item.unconfirmed = undefined;
-    item.unknownProbeCount = undefined;
-    item.error = undefined;
-    item.sentOn = undefined;
-    item.sentAt = undefined;
-    item.requestId = undefined;
-    item.nextRetryAt = undefined;
-    item.optimistic = { ...item.optimistic, send_error: undefined };
-    if (nativeDesktop) this.persistNative(item);
+    this.resetForRetry(item);
     this.save();
-    this.deps.onItemError(item, undefined);
     this.flush();
   }
 
@@ -531,12 +549,42 @@ export class OutboxCoordinator {
     return this.take(clientMsgId);
   }
 
+  getBatchItems(batchId: string): Outgoing[] {
+    return this.items.filter((x) => x.aiContext?.batch?.id === batchId);
+  }
+
+  holdBatch(batchId: string, hold: boolean) {
+    if (hold) this.heldBatches.add(batchId);
+    else if (this.heldBatches.delete(batchId)) this.flush();
+  }
+
+  /** Retry all failed items in a batch, preserving each item's clientMsgId and batch metadata. */
+  retryBatch(batchId: string): Outgoing[] {
+    const failed = this.items.filter(
+      (x) => x.aiContext?.batch?.id === batchId && x.status === "failed",
+    );
+    if (!failed.length) return [];
+    failed.forEach((item) => this.resetForRetry(item));
+    this.save();
+    this.flush();
+    return failed;
+  }
+
+  /** Remove all remaining local unsent items of a cancelled/completed batch without affecting other batches. */
+  discardBatch(batchId: string): Outgoing[] {
+    this.heldBatches.delete(batchId);
+    return this.getBatchItems(batchId)
+      .map((x) => this.discardSend(x.clientMsgId))
+      .filter((x): x is Outgoing => Boolean(x));
+  }
+
   /** Clear in-memory state and timers on logout / stopWs (preserves localStorage for next login). */
   stop() {
     this.stopped = true;
     this.clearTimers();
     this.items.length = 0;
     this.requestToClientMsgId.clear();
+    this.heldBatches.clear();
     this.storageKey = "";
     this.orderKey = "";
   }

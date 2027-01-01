@@ -453,6 +453,9 @@ pub struct MessageView {
     /// 个人 Agent 私聊消息的轻量任务/当轮状态标志（展开时再按需请求 GET /v1/personal-agent/messages/{id}/detail）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_agent_task: Option<crate::personal_agent::PersonalAgentMessageStatusView>,
+    /// 个人 Agent 失败提示消息对应的可重试输入 ID（仅当前主人、唯一 DM、未撤回且允许重试时水合）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_agent_retry_input_id: Option<Uuid>,
 }
 
 /// 群公告（会话列表随 ConversationView 下发；清空时整字段为 null）。

@@ -1,11 +1,15 @@
 import { forwardRef, memo, Suspense, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { getServer } from "../../api";
 import { isLocalAcpHost } from "../../acpHost";
 import { reeditFresh, type ReeditEntry } from "../../reedit";
 import {
   clearSupervisorActivity,
   isOwnMessage,
+  isPersonalAgentActiveDm,
+  personalAgentAccountKeyOf,
   replyPreview,
   resolveEffectiveHostRole,
+  selectPersonalAgent,
   shallowEqual,
   setState,
   useAppSelector,
@@ -154,6 +158,9 @@ const MessageTimeline = memo(
     ref,
   ) {
     const meId = useAppSelector((s) => s.me?.id);
+    const paAccountKey = personalAgentAccountKeyOf(getServer(), meId);
+    const personalAgent = useAppSelector((s) => selectPersonalAgent(s, paAccountKey));
+    const allowPaRetry = personalAgent == null || isPersonalAgentActiveDm(personalAgent, conv.id);
     const msgs = useAppSelector((s) => s.messages[conv.id] ?? EMPTY_MSGS);
     const hasMore = useAppSelector((s) => s.hasMore[conv.id] ?? false);
     const pendingReplies = useAppSelector((s) => s.localPendingReplies[conv.id] ?? EMPTY_REPLIES);
@@ -541,6 +548,7 @@ const MessageTimeline = memo(
                     isVisitActive={isVisitActive}
                     isSupervisorMsg={isSupervisorMsg}
                     isSupervisorSender={isSupervisorSender}
+                    isPersonalAgentActiveDm={allowPaRetry}
                     reeditEntry={isTombstone(m) ? freshReeditMap.get(m.id) : undefined}
                     recalledUrl={m.attachment ? reuseUrls[m.attachment.id] : undefined}
                     members={members}
