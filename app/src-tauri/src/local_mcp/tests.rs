@@ -1810,3 +1810,607 @@ async fn hook_preserves_short_raw_content_spaces_and_crlf() {
     assert_eq!(res["received"]["content"], raw);
     assert!(res["received"]["native"].get("full_text").is_none());
 }
+
+#[tokio::test]
+async fn hook_project_discovery_isolation_lifecycle_restart_and_security() {
+    use host_runtime::personal_agent::{
+        normalized_dir_key, HarnessTogglePatch, LocalAccountScope, PersonalAgentLocalSettingsPatch,
+        PersonalAgentProject,
+    };
+    use host_runtime::{HostRuntime, HostRuntimeOptions};
+
+    let calls = Calls::default();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = format!("http://{}", server.local_addr().unwrap());
+    let api = Router::new()
+        .route(
+            "/v1/harness/client/notify",
+            post(|AxumState(calls): AxumState<Calls>, Json(body): Json<Value>| async move {
+                calls.lock().unwrap().push(("notify".into(), body.clone()));
+                Json(json!({"skipped": false, "received": body}))
+            }),
+        )
+        .with_state(calls.clone());
+    tokio::spawn(async move { axum::serve(server, api).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake_home = dir.path().join("home");
+    let config_dir = dir.path().join("config");
+    let host_data_dir = dir.path().join("host-data");
+    let proj_a = fake_home.join("work").join("proj-a");
+    let proj_b = fake_home.join("work").join("proj-b");
+    let proj_shared = fake_home.join("work").join("shared");
+    let proj_extra = fake_home.join("work").join("extra");
+    let ssh_dir = fake_home.join(".ssh");
+    for d in [&proj_a, &proj_b, &proj_shared, &proj_extra, &ssh_dir, &config_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let make_rt = |data: PathBuf, home: PathBuf| {
+        let rt = HostRuntime::with_data_dir(
+            data,
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                home_dir_override: Some(home),
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt.set_cloud_control(false).unwrap();
+        rt
+    };
+
+    let rt_slot: Arc<Mutex<Option<HostRuntime>>> =
+        Arc::new(Mutex::new(Some(make_rt(host_data_dir.clone(), fake_home.clone()))));
+    let provider: HostRuntimeProvider = {
+        let slot = rt_slot.clone();
+        Arc::new(move || slot.lock().unwrap().clone())
+    };
+    let state = LocalMcp::new_with_provider(
+        config_dir.join("local-mcp.json"),
+        provider,
+        Some(fake_home.clone()),
+    )
+    .unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let user_a = Uuid::new_v4();
+    let user_b = Uuid::new_v4();
+    let host_a = Uuid::new_v4();
+    let host_b = Uuid::new_v4();
+    let machine_a = Uuid::new_v4();
+    let machine_b = Uuid::new_v4();
+    let account_a = Account {
+        server_url: remote.clone(),
+        user_id: user_a,
+    };
+    let account_b = Account {
+        server_url: remote.clone(),
+        user_id: user_b,
+    };
+    {
+        let mut rt = state.inner.lock().unwrap();
+        rt.config.port = port;
+        rt.config.bindings.insert(
+            account_a.key(),
+            AccountMachineBinding {
+                machine_id: machine_a,
+                machine_name: "PC-A".into(),
+                machine_token: "ch_harn_machine_a".into(),
+                enabled: true,
+                auto_away_on_lock: true,
+                auto_present_on_focus: true,
+                host_id: None, // unbound initially
+            },
+        );
+        rt.config.bindings.insert(
+            account_b.key(),
+            AccountMachineBinding {
+                machine_id: machine_b,
+                machine_name: "PC-B".into(),
+                machine_token: "ch_harn_machine_b".into(),
+                enabled: true,
+                auto_away_on_lock: true,
+                auto_present_on_focus: true,
+                host_id: Some(host_b),
+            },
+        );
+        rt.active = Some(account_a.clone());
+    }
+    let router = http::router(state.clone());
+    tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    let service = McpService(Ok(state.clone()));
+
+    let rt = rt_slot.lock().unwrap().clone().unwrap();
+    rt.pair_local_for_account(
+        &remote,
+        &host_a.to_string(),
+        "chost_a_secret",
+        Some("PC-A"),
+        Some(&user_a.to_string()),
+    )
+    .unwrap();
+    let scope_a = rt.resolve_personal_agent_scope(None, None).unwrap();
+
+    // 1. Unbound (binding.host_id = None): Hook one-way notify STILL works, 0 candidates collected.
+    post_hook(
+        &state,
+        &base,
+        "?harness=Codex&kind=done",
+        json!({"cwd": proj_a.to_string_lossy(), "last_assistant_message": "standalone"}),
+    )
+    .await;
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert!(rt.store.list_discovered_projects(&scope_a).unwrap().is_empty());
+
+    // 2. Bind host_a, but Codex is STILL disabled -> standalone notify works, 0 candidates collected.
+    service
+        .set_binding_host_id(&account_a, machine_a, Some(host_a))
+        .unwrap();
+    assert!(service.has_valid_binding_for(&remote, &user_a.to_string(), &host_a.to_string()));
+    post_hook(
+        &state,
+        &base,
+        "?harness=Codex&kind=done",
+        json!({"cwd": proj_a.to_string_lossy(), "last_assistant_message": "disabled"}),
+    )
+    .await;
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    assert!(rt.store.list_discovered_projects(&scope_a).unwrap().is_empty());
+
+    // 3. Enable Codex + Antigravity; verify discovery, dedupe, bad-path filtering, agy_cli exclusion,
+    //    and distinct native project IDs sharing one directory.
+    let settings = rt
+        .update_personal_agent_settings(
+            &scope_a,
+            PersonalAgentLocalSettingsPatch {
+                harnesses: Some(vec![
+                    HarnessTogglePatch {
+                        id: "codex".into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                    HarnessTogglePatch {
+                        id: "antigravity".into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Valid dir + network/sensitive/config_dir -> only proj_a captured; repeat hook dedupes.
+    for _ in 0..2 {
+        post_hook(
+            &state,
+            &base,
+            "?harness=Codex&kind=done",
+            json!({
+                "cwd": proj_a.to_string_lossy(),
+                "workspacePaths": [
+                    "\\\\fileserver\\share\\repo",
+                    "https://evil.test/repo",
+                    ssh_dir.to_string_lossy(),
+                    config_dir.to_string_lossy(),
+                ],
+                "last_assistant_message": "ok"
+            }),
+        )
+        .await;
+    }
+    // Antigravity CLI (agy) must NOT be captured as user's Antigravity desktop project.
+    post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({
+            "projectId": "agy-cli-ignored",
+            "cwd": proj_b.to_string_lossy(),
+            "transcriptPath": "C:\\Users\\demo\\.gemini\\antigravity-cli\\t.jsonl",
+            "last_assistant_message": "cli"
+        }),
+    )
+    .await;
+    // Two distinct Antigravity desktop projects sharing the exact same directory.
+    for (pid, name) in [("ag-1", "Shared Alpha"), ("ag-2", "Shared Beta")] {
+        post_hook(
+            &state,
+            &base,
+            "?harness=Antigravity&kind=done",
+            json!({
+                "projectId": pid,
+                "project": name,
+                "workspacePaths": [proj_shared.to_string_lossy()],
+                "last_assistant_message": "ag"
+            }),
+        )
+        .await;
+    }
+
+    let blocked = vec![config_dir.clone()];
+    let views = rt
+        .list_discovered_projects_for_scope(&scope_a, &settings, &blocked, false)
+        .unwrap();
+    assert_eq!(views.len(), 3, "{views:?}");
+    assert!(views.iter().all(|v| v.native_project_id.as_deref() != Some("agy-cli-ignored")));
+    assert!(views.iter().any(|v| v.native_project_id.as_deref() == Some("ag-1")));
+    assert!(views.iter().any(|v| v.native_project_id.as_deref() == Some("ag-2")));
+    assert!(views.iter().any(|v| v.harness == "codex" && v.native_project_id.is_none()));
+    // Candidates must NEVER become authorized roots automatically!
+    assert!(settings.authorized_roots().is_empty());
+
+    // 4. Confirm ag-1 as manual with custom name/alias/pref; then Hook reports a NEW dir proj_extra
+    //    for ag-1 -> manual project must NOT elevate proj_extra or lose its name/alias/pref.
+    rt.update_personal_agent_settings(
+            &scope_a,
+            PersonalAgentLocalSettingsPatch {
+                projects: Some(vec![PersonalAgentProject {
+                    id: "manual-ag-1".into(),
+                    name: "My Hand Name".into(),
+                    aliases: vec!["hand-alias".into()],
+                    directories: vec![proj_shared.to_string_lossy().into_owned()],
+                    native_harness: Some("antigravity".into()),
+                    native_project_id: Some("ag-1".into()),
+                    preferred_harness: Some("antigravity".into()),
+                    source: "manual".into(),
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    post_hook(
+        &state,
+        &base,
+        "?harness=Antigravity&kind=done",
+        json!({
+            "projectId": "ag-1",
+            "project": "Hook Renamed",
+            "workspacePaths": [proj_shared.to_string_lossy(), proj_extra.to_string_lossy()],
+            "last_assistant_message": "new root"
+        }),
+    )
+    .await;
+    let settings_after = rt.get_personal_agent_settings(&scope_a).unwrap();
+    assert_eq!(settings_after.projects.len(), 1);
+    assert_eq!(settings_after.projects[0].name, "My Hand Name");
+    assert_eq!(settings_after.projects[0].aliases, vec!["hand-alias"]);
+    assert_eq!(settings_after.projects[0].directories.len(), 1);
+    assert!(!settings_after
+        .authorized_roots()
+        .contains(&proj_extra.canonicalize().unwrap()));
+    let views = rt
+        .list_discovered_projects_for_scope(&scope_a, &settings_after, &blocked, false)
+        .unwrap();
+    let ag1_extra = views
+        .iter()
+        .find(|v| v.native_project_id.as_deref() == Some("ag-1"))
+        .unwrap();
+    assert_eq!(ag1_extra.matched_project_id.as_deref(), Some("manual-ag-1"));
+    assert_eq!(ag1_extra.directories.len(), 1);
+    assert_eq!(
+        normalized_dir_key(&ag1_extra.directories[0]),
+        normalized_dir_key(&proj_extra.to_string_lossy())
+    );
+    // Remote sync_frame stays free of discovered candidates
+    assert!(settings_after
+        .sync_frame(&scope_a.host_id, &scope_a.account_user_id)
+        .get("discovered_projects")
+        .is_none());
+
+    // 5. Disabling Codex hides Codex candidates immediately and blocks new Codex collection.
+    let settings_no_codex = rt
+        .update_personal_agent_settings(
+            &scope_a,
+            PersonalAgentLocalSettingsPatch {
+                harnesses: Some(vec![HarnessTogglePatch {
+                    id: "codex".into(),
+                    enabled: Some(false),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    post_hook(
+        &state,
+        &base,
+        "?harness=Codex&kind=done",
+        json!({"cwd": proj_b.to_string_lossy(), "last_assistant_message": "codex off"}),
+    )
+    .await;
+    let views_no_codex = rt
+        .list_discovered_projects_for_scope(&scope_a, &settings_no_codex, &blocked, false)
+        .unwrap();
+    assert!(views_no_codex.iter().all(|v| v.harness != "codex"));
+
+    // 6. Account switch A -> B -> A isolates discovered projects completely.
+    {
+        let mut guard = state.inner.lock().unwrap();
+        guard.active = Some(account_b.clone());
+        guard.reset_sessions();
+    }
+    rt.pair_local_for_account(
+        &remote,
+        &host_b.to_string(),
+        "chost_b_secret",
+        Some("PC-B"),
+        Some(&user_b.to_string()),
+    )
+    .unwrap();
+    let scope_b = rt.resolve_personal_agent_scope(None, None).unwrap();
+    let settings_b = rt
+        .update_personal_agent_settings(
+            &scope_b,
+            PersonalAgentLocalSettingsPatch {
+                harnesses: Some(vec![HarnessTogglePatch {
+                    id: "codex".into(),
+                    enabled: Some(true),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(rt
+        .list_discovered_projects_for_scope(&scope_b, &settings_b, &blocked, false)
+        .unwrap()
+        .is_empty());
+    post_hook(
+        &state,
+        &base,
+        "?harness=Codex&kind=done",
+        json!({"cwd": proj_b.to_string_lossy(), "last_assistant_message": "user-b"}),
+    )
+    .await;
+    assert_eq!(
+        rt.list_discovered_projects_for_scope(&scope_b, &settings_b, &blocked, false)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Switch back to User A and simulate full process restart (reopen HostRuntime on same data_dir)
+    {
+        let mut guard = state.inner.lock().unwrap();
+        guard.active = Some(account_a.clone());
+        guard.reset_sessions();
+    }
+    *rt_slot.lock().unwrap() = None;
+    rt.shutdown_all().await;
+    drop(rt);
+    // Let SupervisorEngine's background task observe stop_rx and release host-runtime.lock.
+    let mut rt2_opt = None;
+    for _ in 0..40 {
+        match HostRuntime::with_data_dir(
+            host_data_dir.clone(),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                home_dir_override: Some(fake_home.clone()),
+                ..HostRuntimeOptions::default()
+            },
+        ) {
+            Ok(reopened) => {
+                reopened.set_cloud_control(false).unwrap();
+                rt2_opt = Some(reopened);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    let rt2 = rt2_opt.expect("reopening HostRuntime after shutdown must succeed");
+    *rt_slot.lock().unwrap() = Some(rt2.clone());
+    rt2.set_active_account(Some(
+        LocalAccountScope::new(&remote, &user_a.to_string()).unwrap(),
+    ))
+    .unwrap();
+    let settings_restarted = rt2.get_personal_agent_settings(&scope_a).unwrap();
+    // Delete proj_extra on disk, then run manual rediscover (prune_stale=true)
+    std::fs::remove_dir_all(&proj_extra).unwrap();
+    let views_restarted = rt2
+        .list_discovered_projects_for_scope(&scope_a, &settings_restarted, &blocked, true)
+        .unwrap();
+    // ag-1's extra dir is pruned (so ag-1 is now fully confirmed), ag-2 survives restart, B's proj_b not visible!
+    assert_eq!(views_restarted.len(), 1, "{views_restarted:?}");
+    assert_eq!(views_restarted[0].native_project_id.as_deref(), Some("ag-2"));
+
+    // 7. Unbind host_a -> clears persisted candidates; rebinding host_a does NOT resurrect stale ones.
+    service
+        .set_binding_host_id(&account_a, machine_a, None)
+        .unwrap();
+    assert!(!service.has_valid_binding_for(&remote, &user_a.to_string(), &host_a.to_string()));
+    service
+        .set_binding_host_id(&account_a, machine_a, Some(host_a))
+        .unwrap();
+    assert!(rt2
+        .list_discovered_projects_for_scope(&scope_a, &settings_restarted, &blocked, false)
+        .unwrap()
+        .is_empty());
+
+    *rt_slot.lock().unwrap() = None;
+    rt2.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn outdated_hook_upgrade_fixes_managed_codex_double_report_and_preserves_custom_hooks() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let (dir, state, _, calls) = setup().await;
+    let home = dir.path().join("home");
+    let config = dir.path().join("config");
+    let repo_dir = dir.path().join("sample-repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .config
+        .save(&config.join("local-mcp.json"))
+        .unwrap();
+
+    // Seed old v0.15.3 Codex hook (Chat-managed, missing CHAT_PA_MANAGED_* suppression) + user hook
+    hooks::change(&config, &home, "codex", true).unwrap();
+    let codex_cfg_path = home.join(".codex/hooks.json");
+    let mut codex_cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&codex_cfg_path).unwrap()).unwrap();
+    codex_cfg["hooks"]["Stop"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"matcher":"custom","hooks":[{"type":"command","command":"ai-memory"}]}));
+    std::fs::write(&codex_cfg_path, serde_json::to_string_pretty(&codex_cfg).unwrap()).unwrap();
+
+    let helper = config.join("chat-hook-notify.mjs");
+    let legacy_notify = r#"// Included in each standalone hook.
+async function notify(harness, kind, payload, event = "") {
+  const { port, local_secret } = JSON.parse(readConfig());
+  const url = new URL("http://127.0.0.1:" + port + "/hook/notify");
+  if (harness) url.searchParams.set("harness", harness);
+  if (kind) url.searchParams.set("kind", kind);
+  if (event) url.searchParams.set("event", event);
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { Authorization: "Bearer " + local_secret, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  await res.body?.cancel();
+}
+"#;
+    let legacy_helper = format!(
+        "{}\n{legacy_notify}",
+        include_str!("hooks/chat-hook-notify.mjs")
+    )
+    .replace("\r\n", "\n");
+    std::fs::write(&helper, &legacy_helper).unwrap();
+
+    // Claude: NOT installed (only user custom hook). Pi: user custom non-Chat file.
+    let claude_cfg = home.join(".claude/settings.json");
+    std::fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+    let claude_before = json!({"hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command","command":"user-only"}]}]}}).to_string();
+    std::fs::write(&claude_cfg, &claude_before).unwrap();
+
+    let pi_file = home.join(".pi/agent/extensions/chat-notify.ts");
+    std::fs::create_dir_all(pi_file.parent().unwrap()).unwrap();
+    let pi_before = "// user custom pi extension\nexport default function() {}\n";
+    std::fs::write(&pi_file, pi_before).unwrap();
+
+    let mtid = Uuid::new_v4().to_string();
+    let moid = Uuid::new_v4().to_string();
+    let sid = "77777777-7777-4777-8777-777777777777";
+    let run_helper = |kind: &str, managed: bool, payload: Value| {
+        let helper = helper.clone();
+        let dir_path = dir.path().to_path_buf();
+        let mtid = mtid.clone();
+        let moid = moid.clone();
+        let kind = kind.to_string();
+        async move {
+            let mut cmd = tokio::process::Command::new("node");
+            cmd.current_dir(&dir_path)
+                .args([helper.to_str().unwrap(), "--harness", "Codex", "--kind", &kind])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if managed {
+                cmd.env("CHAT_PA_MANAGED_EXEC", "1")
+                    .env("CHAT_PA_MANAGED_EXECUTOR", "codex")
+                    .env("CHAT_PA_MANAGED_TASK_ID", &mtid)
+                    .env("CHAT_PA_MANAGED_OP_ID", &moid);
+            } else {
+                cmd.env_remove("CHAT_PA_MANAGED_EXEC")
+                    .env_remove("CHAT_PA_MANAGED_EXECUTOR")
+                    .env_remove("CHAT_PA_MANAGED_TASK_ID")
+                    .env_remove("CHAT_PA_MANAGED_OP_ID");
+            }
+            let mut child = cmd.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .await
+                .unwrap();
+            assert!(child.wait_with_output().await.unwrap().status.success());
+        }
+    };
+
+    // 1. Before upgrade: legacy script fires duplicate done notification even under CHAT_PA_MANAGED_*!
+    let before_list = hooks::list(&config, &home);
+    assert_eq!(before_list.iter().find(|h| h.id == "codex").unwrap().status, "outdated");
+    assert_eq!(before_list.iter().find(|h| h.id == "claude").unwrap().status, "not_installed");
+    assert_eq!(before_list.iter().find(|h| h.id == "pi").unwrap().status, "error");
+    run_helper(
+        "done",
+        true,
+        json!({"session_id": sid, "cwd": repo_dir.to_string_lossy(), "last_assistant_message": "legacy-dup"}),
+    )
+    .await;
+    assert_eq!(calls.lock().unwrap().len(), 1, "legacy script reproduces duplicate done report");
+    calls.lock().unwrap().clear();
+
+    // 2. Enabling harnesses upgrades ONLY Chat-managed outdated hooks and preserves custom/uninstalled state.
+    let results = hooks::upgrade_outdated(
+        &config,
+        &home,
+        &["codex".into(), "claude".into(), "pi".into()],
+    );
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].action, "upgraded");
+    assert_eq!(results[0].status, "installed");
+    assert!(results[0].error.is_none());
+    assert_eq!(results[1].action, "skipped_not_installed");
+    assert_eq!(results[1].status, "not_installed");
+    assert_eq!(results[2].action, "error");
+    assert_eq!(results[2].status, "error");
+    assert!(results[2].error.as_deref().unwrap_or("").contains("托管"));
+
+    // Custom entries & non-Chat files stay intact.
+    assert_eq!(std::fs::read_to_string(&claude_cfg).unwrap(), claude_before);
+    assert_eq!(std::fs::read_to_string(&pi_file).unwrap(), pi_before);
+    let codex_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&codex_cfg_path).unwrap()).unwrap();
+    assert_eq!(codex_after["hooks"]["Stop"][0]["matcher"], "custom");
+
+    // 3. After upgrade: managed Codex done is suppressed (0 reports); managed approval carries exact
+    //    managed_task_id/managed_op_id; unmanaged Codex with identical title/path has NO TaskID guessed.
+    run_helper(
+        "done",
+        true,
+        json!({"session_id": sid, "cwd": repo_dir.to_string_lossy(), "title": "Fix bug", "last_assistant_message": "suppressed"}),
+    )
+    .await;
+    assert!(calls.lock().unwrap().is_empty(), "upgraded script must suppress managed done");
+
+    run_helper(
+        "approval",
+        true,
+        json!({"session_id": sid, "cwd": repo_dir.to_string_lossy(), "tool_name": "Shell"}),
+    )
+    .await;
+    run_helper(
+        "done",
+        false,
+        json!({"session_id": sid, "cwd": repo_dir.to_string_lossy(), "title": "Fix bug", "last_assistant_message": "manual done"}),
+    )
+    .await;
+    {
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 2, "{c:?}");
+        assert_eq!(c[0].1["kind"], "approval");
+        assert_eq!(c[0].1["native"]["managed_task_id"], mtid);
+        assert_eq!(c[0].1["native"]["managed_op_id"], moid);
+        assert_eq!(c[1].1["kind"], "done");
+        assert!(c[1].1["native"].get("managed_task_id").is_none());
+        assert!(c[1].1["native"].get("managed_op_id").is_none());
+    }
+
+    // 4. Non-Chat helper file in config_dir is also protected from silent overwrite.
+    std::fs::write(&helper, "// user custom helper\n").unwrap();
+    let unmanaged_res = hooks::upgrade_outdated(&config, &home, &["codex".into()]);
+    assert_eq!(unmanaged_res[0].action, "error");
+    assert_eq!(unmanaged_res[0].status, "error");
+    assert_eq!(std::fs::read_to_string(&helper).unwrap(), "// user custom helper\n");
+}

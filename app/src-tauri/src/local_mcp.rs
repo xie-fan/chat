@@ -6,6 +6,7 @@ mod presence;
 mod tests;
 
 use hooks::HarnessHookStatus;
+pub(crate) use hooks::OutdatedHookRefresh;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -118,6 +119,7 @@ struct Runtime {
     config: Config,
     active: Option<Account>,
     generation: u64,
+    binding_generation: u64,
     listener: Option<Listener>,
     error: Option<String>,
     sessions: VecDeque<(String, String)>,
@@ -127,8 +129,13 @@ struct Runtime {
 impl Runtime {
     fn reset_sessions(&mut self) {
         self.generation += 1;
+        self.binding_generation += 1;
         self.sessions.clear();
         self.recent_mcp_done.clear();
+    }
+
+    fn bump_binding_generation(&mut self) {
+        self.binding_generation += 1;
     }
 
     fn prune_mcp_done(&mut self) {
@@ -193,18 +200,16 @@ impl Runtime {
     }
 
     fn target(&self) -> Option<Target> {
+        let active = self.active.as_ref()?;
         let binding = self.binding()?.clone();
         if !binding.enabled {
             return None;
         }
         Some(Target {
             generation: self.generation,
-            server: self
-                .active
-                .as_ref()?
-                .server_url
-                .trim_end_matches('/')
-                .into(),
+            binding_generation: self.binding_generation,
+            server: active.server_url.trim_end_matches('/').into(),
+            user_id: active.user_id,
             binding,
         })
     }
@@ -230,7 +235,9 @@ fn hostname() -> String {
 #[derive(Clone)]
 struct Target {
     generation: u64,
+    binding_generation: u64,
     server: String,
+    user_id: Uuid,
     binding: AccountMachineBinding,
 }
 
@@ -247,16 +254,28 @@ impl Target {
     }
 }
 
+type HostRuntimeProvider = Arc<dyn Fn() -> Option<host_runtime::HostRuntime> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct LocalMcp {
     inner: Arc<Mutex<Runtime>>,
     port_lock: Arc<tokio::sync::Mutex<()>>,
     hooks_lock: Arc<tokio::sync::Mutex<()>>,
     client: reqwest::Client,
+    host_runtime: HostRuntimeProvider,
+    home_dir_override: Option<PathBuf>,
 }
 
 impl LocalMcp {
     fn new(path: PathBuf) -> Result<Self, String> {
+        Self::new_with_provider(path, Arc::new(|| None), None)
+    }
+
+    fn new_with_provider(
+        path: PathBuf,
+        host_runtime: HostRuntimeProvider,
+        home_dir_override: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = Config::load(&path)?;
         let client = reqwest::Client::builder()
@@ -271,6 +290,7 @@ impl LocalMcp {
                 config,
                 active: None,
                 generation: 0,
+                binding_generation: 0,
                 listener: None,
                 error: None,
                 sessions: VecDeque::new(),
@@ -279,7 +299,34 @@ impl LocalMcp {
             port_lock: Default::default(),
             hooks_lock: Default::default(),
             client,
+            host_runtime,
+            home_dir_override,
         })
+    }
+
+    pub(crate) fn host_runtime(&self) -> Option<host_runtime::HostRuntime> {
+        (self.host_runtime)()
+    }
+
+    pub(crate) fn config_dir(&self) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .unwrap()
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+    }
+
+    fn clear_discovered_for_host(&self, account: &Account, host_id: Uuid) {
+        if let Some(rt) = self.host_runtime() {
+            if let Ok(scope) = host_runtime::personal_agent::PersonalAgentScope::new(
+                &account.server_url,
+                &host_id.to_string(),
+                &account.user_id.to_string(),
+            ) {
+                let _ = rt.clear_discovered_projects(&scope);
+            }
+        }
     }
 
     async fn hooks(
@@ -287,15 +334,70 @@ impl LocalMcp {
         action: impl FnOnce(&Path, &Path) -> Result<Vec<HarnessHookStatus>, String> + Send + 'static,
     ) -> Result<Vec<HarnessHookStatus>, String> {
         let path = self.inner.lock().unwrap().path.clone();
+        let home_override = self.home_dir_override.clone();
         let guard = self.hooks_lock.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let config_dir = path.parent().ok_or("缺少本机 MCP 配置目录")?;
-            let home_dir = dirs::home_dir().ok_or("无法获取用户目录")?;
+            let home_dir = home_override
+                .or_else(dirs::home_dir)
+                .ok_or("无法获取用户目录")?;
             action(config_dir, &home_dir)
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+
+    pub(crate) async fn upgrade_outdated_hooks(
+        &self,
+        harness_ids: Vec<String>,
+    ) -> Vec<OutdatedHookRefresh> {
+        if harness_ids.is_empty() {
+            return Vec::new();
+        }
+        let path = self.inner.lock().unwrap().path.clone();
+        let home_override = self.home_dir_override.clone();
+        let guard = self.hooks_lock.clone().lock_owned().await;
+        let ids_fallback = harness_ids.clone();
+        match tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let Some(config_dir) = path.parent() else {
+                return harness_ids
+                    .into_iter()
+                    .map(|harness| OutdatedHookRefresh {
+                        harness,
+                        action: "error".into(),
+                        status: "error".into(),
+                        error: Some("缺少本机 MCP 配置目录".into()),
+                    })
+                    .collect();
+            };
+            let Some(home_dir) = home_override.or_else(dirs::home_dir) else {
+                return harness_ids
+                    .into_iter()
+                    .map(|harness| OutdatedHookRefresh {
+                        harness,
+                        action: "error".into(),
+                        status: "error".into(),
+                        error: Some("无法获取用户目录".into()),
+                    })
+                    .collect();
+            };
+            hooks::upgrade_outdated(config_dir, &home_dir, &harness_ids)
+        })
+        .await
+        {
+            Ok(results) => results,
+            Err(err) => ids_fallback
+                .into_iter()
+                .map(|harness| OutdatedHookRefresh {
+                    harness,
+                    action: "error".into(),
+                    status: "error".into(),
+                    error: Some(err.to_string()),
+                })
+                .collect(),
+        }
     }
 
     async fn set_port(&self, port: u16) -> Result<Value, String> {
@@ -393,43 +495,119 @@ impl McpService {
         Ok((account, binding.machine_id, binding.host_id))
     }
 
+    pub(crate) fn has_valid_binding_for(
+        &self,
+        server_url: &str,
+        account_user_id: &str,
+        host_id: &str,
+    ) -> bool {
+        let Ok(state) = self.get() else {
+            return false;
+        };
+        let norm_server = host_runtime::personal_agent::normalize_server_url(server_url);
+        let rt = state.inner.lock().unwrap();
+        let Some(active) = rt.active.as_ref() else {
+            return false;
+        };
+        if host_runtime::personal_agent::normalize_server_url(&active.server_url) != norm_server
+            || active.user_id.to_string() != account_user_id.trim()
+        {
+            return false;
+        }
+        rt.binding().is_some_and(|b| {
+            b.enabled
+                && b.host_id
+                    .map(|id| id.to_string())
+                    .as_deref()
+                    == Some(host_id.trim())
+        })
+    }
+
+    pub(crate) fn config_dir(&self) -> Option<PathBuf> {
+        self.get().ok().and_then(LocalMcp::config_dir)
+    }
+
+    pub(crate) async fn upgrade_outdated_hooks(
+        &self,
+        harness_ids: Vec<String>,
+    ) -> Vec<OutdatedHookRefresh> {
+        if harness_ids.is_empty() {
+            return Vec::new();
+        }
+        match self.get() {
+            Ok(state) => state.upgrade_outdated_hooks(harness_ids).await,
+            Err(err) => harness_ids
+                .into_iter()
+                .map(|harness| OutdatedHookRefresh {
+                    harness,
+                    action: "error".into(),
+                    status: "error".into(),
+                    error: Some(err.clone()),
+                })
+                .collect(),
+        }
+    }
+
     pub(crate) fn set_binding_host_id(
         &self,
         account: &Account,
         machine_id: Uuid,
         host_id: Option<Uuid>,
     ) -> Result<Value, String> {
-        let mut rt = self.get()?.inner.lock().unwrap();
-        rt.check_binding(account, machine_id)?;
-        let mut binding = rt.binding().cloned().ok_or(NOT_ENABLED)?;
-        binding.host_id = host_id;
-        rt.update(|cfg| {
-            cfg.bindings.insert(account.key(), binding);
-        })?;
-        Ok(rt.view())
+        let state = self.get()?;
+        let (view, cleared_host_id) = {
+            let mut rt = state.inner.lock().unwrap();
+            rt.check_binding(account, machine_id)?;
+            let mut binding = rt.binding().cloned().ok_or(NOT_ENABLED)?;
+            let old_host_id = binding.host_id;
+            if old_host_id != host_id {
+                binding.host_id = host_id;
+                rt.update(|cfg| {
+                    cfg.bindings.insert(account.key(), binding);
+                })?;
+                rt.bump_binding_generation();
+            }
+            let cleared = old_host_id.filter(|&old| host_id != Some(old));
+            (rt.view(), cleared)
+        };
+        if let Some(old_hid) = cleared_host_id {
+            state.clear_discovered_for_host(account, old_hid);
+        }
+        Ok(view)
     }
 
     pub(crate) fn clear_host_id_for_active(&self, host_id: Option<Uuid>) -> Result<(), String> {
         let Ok(state) = self.get() else {
             return Ok(());
         };
-        let mut rt = state.inner.lock().unwrap();
-        let Some(key) = rt.active.as_ref().map(Account::key) else {
-            return Ok(());
+        let cleared = {
+            let mut rt = state.inner.lock().unwrap();
+            let Some(account) = rt.active.clone() else {
+                return Ok(());
+            };
+            let key = account.key();
+            let Some(mut binding) = rt.config.bindings.get(&key).cloned() else {
+                return Ok(());
+            };
+            let old_host_id = binding.host_id;
+            let should_clear = match (old_host_id, host_id) {
+                (Some(cur), Some(target)) => cur == target,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if should_clear {
+                binding.host_id = None;
+                rt.update(|cfg| {
+                    cfg.bindings.insert(key, binding);
+                })?;
+                rt.bump_binding_generation();
+                old_host_id.map(|hid| (account, hid))
+            } else {
+                None
+            }
         };
-        let Some(mut binding) = rt.config.bindings.get(&key).cloned() else {
-            return Ok(());
-        };
-        let should_clear = match (binding.host_id, host_id) {
-            (Some(cur), Some(target)) => cur == target,
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if should_clear {
-            binding.host_id = None;
-            rt.update(|cfg| {
-                cfg.bindings.insert(key, binding);
-            })?;
+        if let Some((account, old_hid)) = cleared {
+            state.clear_discovered_for_host(&account, old_hid);
         }
         Ok(())
     }
@@ -443,11 +621,17 @@ pub(crate) fn clear_account(service: &McpService) -> Result<(), String> {
 }
 
 pub fn install(app: &AppHandle) {
+    let app_handle = app.clone();
+    let provider: HostRuntimeProvider = Arc::new(move || {
+        app_handle
+            .try_state::<crate::acp_host::AcpHostState>()
+            .and_then(|acp| acp.runtime_if_initialized())
+    });
     let service = McpService(
         app.path()
             .app_config_dir()
             .map_err(|e| e.to_string())
-            .and_then(|dir| LocalMcp::new(dir.join("local-mcp.json"))),
+            .and_then(|dir| LocalMcp::new_with_provider(dir.join("local-mcp.json"), provider, None)),
     );
     match service.get() {
         Ok(state) => {
@@ -586,24 +770,42 @@ pub async fn local_mcp_set_account(
             },
             _ => (false, None),
         };
-        let mut rt = state.inner.lock().unwrap();
-        if target.generation != rt.generation {
-            return Err("本机绑定已变更".into());
-        }
-        if invalid {
-            rt.update(|cfg| {
-                cfg.bindings.remove(&account.key());
-            })?;
-            rt.reset_sessions();
-        } else if let Some(next_host_id) = verified_host_id {
-            if let Some(mut cur) = rt.config.bindings.get(&account.key()).cloned() {
-                if cur.host_id != next_host_id {
-                    cur.host_id = next_host_id;
-                    rt.update(|cfg| {
-                        cfg.bindings.insert(account.key(), cur);
-                    })?;
-                }
+        let cleared_old_host = {
+            let mut rt = state.inner.lock().unwrap();
+            if target.generation != rt.generation
+                || target.binding_generation != rt.binding_generation
+            {
+                return Err("本机绑定已变更".into());
             }
+            if invalid {
+                let old_hid = rt.config.bindings.get(&account.key()).and_then(|b| b.host_id);
+                rt.update(|cfg| {
+                    cfg.bindings.remove(&account.key());
+                })?;
+                rt.reset_sessions();
+                old_hid
+            } else if let Some(next_host_id) = verified_host_id {
+                if let Some(mut cur) = rt.config.bindings.get(&account.key()).cloned() {
+                    if cur.host_id != next_host_id {
+                        let old_hid = cur.host_id;
+                        cur.host_id = next_host_id;
+                        rt.update(|cfg| {
+                            cfg.bindings.insert(account.key(), cur);
+                        })?;
+                        rt.bump_binding_generation();
+                        old_hid.filter(|&old| next_host_id != Some(old))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(old_hid) = cleared_old_host {
+            state.clear_discovered_for_host(&account, old_hid);
         }
     }
     Ok(state.inner.lock().unwrap().view())
@@ -627,22 +829,31 @@ pub fn local_mcp_save_binding(
     account: Account,
     mut binding: AccountMachineBinding,
 ) -> Result<Value, String> {
-    let mut rt = service.get()?.inner.lock().unwrap();
-    rt.check_account(&account)?;
-    if !binding.machine_token.starts_with("ch_harn_") {
-        return Err("机器凭据无效".into());
+    let state = service.get()?;
+    let (view, cleared_old_host) = {
+        let mut rt = state.inner.lock().unwrap();
+        rt.check_account(&account)?;
+        if !binding.machine_token.starts_with("ch_harn_") {
+            return Err("机器凭据无效".into());
+        }
+        let previous_host_id = rt.binding().and_then(|cur| cur.host_id);
+        // host_id 归属只能通过服务端配对验证接口写入或由 whoami 同步，防止本地伪造。
+        let preserved_host_id = rt
+            .binding()
+            .filter(|cur| cur.machine_id == binding.machine_id)
+            .and_then(|cur| cur.host_id);
+        binding.host_id = preserved_host_id;
+        rt.update(|cfg| {
+            cfg.bindings.insert(account.key(), binding);
+        })?;
+        rt.reset_sessions();
+        let cleared = previous_host_id.filter(|&old| preserved_host_id != Some(old));
+        (rt.view(), cleared)
+    };
+    if let Some(old_hid) = cleared_old_host {
+        state.clear_discovered_for_host(&account, old_hid);
     }
-    // host_id 归属只能通过服务端配对验证接口写入或由 whoami 同步，防止本地伪造。
-    let preserved_host_id = rt
-        .binding()
-        .filter(|cur| cur.machine_id == binding.machine_id)
-        .and_then(|cur| cur.host_id);
-    binding.host_id = preserved_host_id;
-    rt.update(|cfg| {
-        cfg.bindings.insert(account.key(), binding);
-    })?;
-    rt.reset_sessions();
-    Ok(rt.view())
+    Ok(view)
 }
 
 #[derive(Deserialize)]
@@ -698,13 +909,21 @@ pub fn local_mcp_remove_binding(
     account: Account,
     machine_id: Uuid,
 ) -> Result<Value, String> {
-    let mut rt = service.get()?.inner.lock().unwrap();
-    rt.check_binding(&account, machine_id)?;
-    rt.update(|cfg| {
-        cfg.bindings.remove(&account.key());
-    })?;
-    rt.reset_sessions();
-    Ok(rt.view())
+    let state = service.get()?;
+    let (view, removed_host_id) = {
+        let mut rt = state.inner.lock().unwrap();
+        rt.check_binding(&account, machine_id)?;
+        let old_hid = rt.binding().and_then(|b| b.host_id);
+        rt.update(|cfg| {
+            cfg.bindings.remove(&account.key());
+        })?;
+        rt.reset_sessions();
+        (rt.view(), old_hid)
+    };
+    if let Some(old_hid) = removed_host_id {
+        state.clear_discovered_for_host(&account, old_hid);
+    }
+    Ok(view)
 }
 
 #[tauri::command]
@@ -803,6 +1022,22 @@ pub async fn local_mcp_set_antigravity_enabled(
     )?;
     if enabled {
         let _ = rt.ensure_sidecar_bridge().await;
+        if let Ok(mcp_state) = service.get() {
+            let path = mcp_state.inner.lock().unwrap().path.clone();
+            let home_override = mcp_state.home_dir_override.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let (Some(config_dir), Some(home_dir)) =
+                    (path.parent(), home_override.or_else(dirs::home_dir))
+                {
+                    let _ = hooks::upgrade_outdated(
+                        config_dir,
+                        &home_dir,
+                        &["antigravity".to_string()],
+                    );
+                }
+            })
+            .await;
+        }
     }
     tokio::task::spawn_blocking(move || rt.antigravity_sidecar_status(None, Some(enabled)))
         .await

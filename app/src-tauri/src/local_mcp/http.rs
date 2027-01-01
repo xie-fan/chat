@@ -750,6 +750,90 @@ fn hook_notification(
     })
 }
 
+async fn maybe_record_hook_project_discovery(
+    state: &LocalMcp,
+    target: &Target,
+    body: &Value,
+    args: &Notification,
+) {
+    let Some(host_id) = target.binding.host_id else {
+        return;
+    };
+    let Some(rt) = state.host_runtime() else {
+        return;
+    };
+    let Some(harness) = args
+        .harness
+        .as_deref()
+        .and_then(host_runtime::pa_discovery::canonical_harness_id)
+    else {
+        return;
+    };
+    // 不接入 agy CLI 作为用户 Antigravity 桌面任务/项目候选。
+    if harness == "antigravity"
+        && args
+            .native
+            .as_ref()
+            .and_then(|n| n.source_runtime.as_deref())
+            == Some("antigravity_cli")
+    {
+        return;
+    }
+
+    let mut directories = Vec::new();
+    let native_project_id = if let Some(ref native) = args.native {
+        directories.extend(native.workspace_paths.iter().cloned());
+        if let Some(ref cwd) = native.cwd {
+            directories.push(cwd.clone());
+        }
+        native.project_id.clone()
+    } else {
+        directories.extend(extract_workspace_paths(body));
+        if let Some(cwd) = bounded_str(&body["cwd"], MAX_NATIVE_PATH_CHARS) {
+            directories.push(cwd);
+        }
+        None
+    };
+    if directories.is_empty() {
+        return;
+    }
+
+    let input = host_runtime::pa_discovery::DiscoveredProjectInput {
+        harness: harness.to_string(),
+        native_project_id,
+        directories,
+        name_hint: nonempty(&body["project"]).map(str::to_owned),
+        source: "hook".to_string(),
+    };
+    let extra_blocked_dirs: Vec<std::path::PathBuf> = state.config_dir().into_iter().collect();
+    let state_check = state.clone();
+    let expected_gen = target.generation;
+    let expected_binding_gen = target.binding_generation;
+    let expected_server = target.server.clone();
+    let expected_user_id = target.user_id;
+    let expected_host_id = host_id.to_string();
+
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = rt.record_discovered_project_from_hook(
+            &expected_server,
+            &expected_user_id.to_string(),
+            &expected_host_id,
+            input,
+            &extra_blocked_dirs,
+            move || {
+                let guard = state_check.inner.lock().unwrap();
+                guard.generation == expected_gen
+                    && guard.binding_generation == expected_binding_gen
+                    && guard.active.as_ref().map(|a| a.user_id) == Some(expected_user_id)
+                    && guard
+                        .binding()
+                        .is_some_and(|b| b.enabled && b.host_id == Some(host_id))
+            },
+        );
+    })
+    .await;
+}
+
 async fn hook(
     State(state): State<LocalMcp>,
     Extension(target): Extension<Target>,
@@ -790,6 +874,7 @@ async fn hook(
         Ok(args) => args,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e),
     };
+    maybe_record_hook_project_discovery(&state, &target, &body, &args).await;
     if args.kind == Kind::Done && !args.force && !args.has_native_identity() {
         let (harness, project) = args.dedup_key();
         let mut rt = state.inner.lock().unwrap();

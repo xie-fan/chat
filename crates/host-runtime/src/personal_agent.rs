@@ -640,25 +640,33 @@ pub fn dedupe_and_normalize_projects(raw: Vec<PersonalAgentProject>) -> Vec<Pers
 
         if let Some(idx) = existing_idx {
             let target = &mut out[idx];
-            if !item.name.trim().is_empty() {
-                target.name = name;
-            }
-            // 未经确认的 hook 来源不得向 manual 项目注入可执行目录，也不得将 hook 目录提升为 manual 授权。
-            if target.source == "manual" && source == "hook" {
-                // Keep manual project's explicitly authorized directories unchanged.
-            } else if target.source == "hook" && source == "manual" {
+            let target_manual = target.source == "manual";
+            let item_manual = source == "manual";
+            // 未经确认的 hook/discovered 来源不得向 manual 项目注入可执行目录，
+            // 不得覆盖手填名称/别名/偏好，也不得把未确认目录提升为 manual 授权。
+            if target_manual && !item_manual {
+                // Keep manual project's explicitly authorized directories, name, aliases, and preference unchanged.
+            } else if !target_manual && item_manual {
                 target.source = "manual".to_string();
                 target.directories = directories;
+                if !item.name.trim().is_empty() {
+                    target.name = name;
+                }
+                target.aliases = aliases;
+                target.preferred_harness = preferred_harness;
             } else {
+                if !item.name.trim().is_empty() {
+                    target.name = name;
+                }
                 let mut merged_dirs = target.directories.clone();
                 merged_dirs.extend(directories);
                 target.directories = dedupe_directories(&merged_dirs);
-            }
-            let mut merged_aliases = target.aliases.clone();
-            merged_aliases.extend(aliases);
-            target.aliases = dedupe_aliases(&merged_aliases);
-            if preferred_harness.is_some() {
-                target.preferred_harness = preferred_harness;
+                let mut merged_aliases = target.aliases.clone();
+                merged_aliases.extend(aliases);
+                target.aliases = dedupe_aliases(&merged_aliases);
+                if preferred_harness.is_some() {
+                    target.preferred_harness = preferred_harness;
+                }
             }
             if target.native_project_id.is_none() {
                 let mut next_keys: Vec<String> = target
@@ -831,7 +839,7 @@ mod tests {
                 native_harness: Some("antigravity".into()),
                 native_project_id: Some("ag-proj-1".into()),
                 preferred_harness: Some("antigravity".into()),
-                source: "discovered".into(),
+                source: "manual".into(),
             },
             PersonalAgentProject {
                 id: "p2".into(),
@@ -969,6 +977,110 @@ mod tests {
             "sync_frame must report explicit allowed_roots: {frame}"
         );
         assert_eq!(frame["capabilities"]["authorized_root_count"], 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manual_project_preserves_metadata_and_blocks_discovered_or_hook_dir_elevation() {
+        let base = std::env::temp_dir().join(format!("chat_pa_merge_{}", Uuid::new_v4().simple()));
+        let confirmed_dir = base.join("confirmed");
+        let unconfirmed_hook_dir = base.join("unconfirmed-hook");
+        let unconfirmed_disc_dir = base.join("unconfirmed-disc");
+        for d in [&confirmed_dir, &unconfirmed_hook_dir, &unconfirmed_disc_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // Case 1: manual first, then discovered + hook with same native_project_id and new dirs/meta
+        let mut s1 = PersonalAgentLocalSettings::default();
+        s1.apply_patch(PersonalAgentLocalSettingsPatch {
+            projects: Some(vec![
+                PersonalAgentProject {
+                    id: "m-ag1".into(),
+                    name: "My Manual Name".into(),
+                    aliases: vec!["my-alias".into()],
+                    directories: vec![confirmed_dir.to_string_lossy().into_owned()],
+                    native_harness: Some("antigravity".into()),
+                    native_project_id: Some("ag-1".into()),
+                    preferred_harness: Some("antigravity".into()),
+                    source: "manual".into(),
+                },
+                PersonalAgentProject {
+                    id: "d-ag1".into(),
+                    name: "Discovered Override".into(),
+                    aliases: vec!["disc-alias".into()],
+                    directories: vec![unconfirmed_disc_dir.to_string_lossy().into_owned()],
+                    native_harness: Some("antigravity".into()),
+                    native_project_id: Some("ag-1".into()),
+                    preferred_harness: Some("codex".into()),
+                    source: "discovered".into(),
+                },
+                PersonalAgentProject {
+                    id: "h-ag1".into(),
+                    name: "Hook Override".into(),
+                    aliases: vec!["hook-alias".into()],
+                    directories: vec![unconfirmed_hook_dir.to_string_lossy().into_owned()],
+                    native_harness: Some("antigravity".into()),
+                    native_project_id: Some("ag-1".into()),
+                    preferred_harness: Some("claude".into()),
+                    source: "hook".into(),
+                },
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s1.projects.len(), 1);
+        assert_eq!(s1.projects[0].source, "manual");
+        assert_eq!(s1.projects[0].name, "My Manual Name");
+        assert_eq!(s1.projects[0].aliases, vec!["my-alias"]);
+        assert_eq!(s1.projects[0].preferred_harness.as_deref(), Some("antigravity"));
+        assert_eq!(s1.projects[0].directories.len(), 1);
+        let roots1 = s1.authorized_roots();
+        assert!(roots1.contains(&confirmed_dir.canonicalize().unwrap()));
+        assert!(!roots1.contains(&unconfirmed_disc_dir.canonicalize().unwrap()));
+        assert!(!roots1.contains(&unconfirmed_hook_dir.canonicalize().unwrap()));
+
+        // Case 2: discovered first, then manual with same native_project_id -> promotes ONLY manual dir
+        let mut s2 = PersonalAgentLocalSettings::default();
+        s2.apply_patch(PersonalAgentLocalSettingsPatch {
+            projects: Some(vec![
+                PersonalAgentProject {
+                    id: "d-first".into(),
+                    name: "Auto Name".into(),
+                    aliases: vec!["auto".into()],
+                    directories: vec![unconfirmed_disc_dir.to_string_lossy().into_owned()],
+                    native_harness: Some("antigravity".into()),
+                    native_project_id: Some("ag-1".into()),
+                    preferred_harness: Some("codex".into()),
+                    source: "discovered".into(),
+                },
+                PersonalAgentProject {
+                    id: "m-second".into(),
+                    name: "Hand Confirmed".into(),
+                    aliases: vec!["hand".into()],
+                    directories: vec![confirmed_dir.to_string_lossy().into_owned()],
+                    native_harness: Some("antigravity".into()),
+                    native_project_id: Some("ag-1".into()),
+                    preferred_harness: Some("antigravity".into()),
+                    source: "manual".into(),
+                },
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s2.projects.len(), 1);
+        assert_eq!(s2.projects[0].source, "manual");
+        assert_eq!(s2.projects[0].name, "Hand Confirmed");
+        assert_eq!(s2.projects[0].aliases, vec!["hand"]);
+        assert_eq!(s2.projects[0].preferred_harness.as_deref(), Some("antigravity"));
+        assert_eq!(s2.projects[0].directories.len(), 1);
+        let roots2 = s2.authorized_roots();
+        assert!(roots2.contains(&confirmed_dir.canonicalize().unwrap()));
+        assert!(!roots2.contains(&unconfirmed_disc_dir.canonicalize().unwrap()));
+
+        // sync_frame must NEVER leak discovered_projects
+        let frame = s1.sync_frame("host-1", "user-1");
+        assert!(frame.get("discovered_projects").is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

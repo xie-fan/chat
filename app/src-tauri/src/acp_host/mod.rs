@@ -152,6 +152,10 @@ impl AcpHostState {
             .await
     }
 
+    pub(crate) fn runtime_if_initialized(&self) -> Option<HostRuntime> {
+        self.runtime.get().cloned()
+    }
+
     pub fn clear_active_account(&self) {
         if let Some(rt) = self.runtime.get() {
             let _ = rt.set_active_account(None);
@@ -330,6 +334,7 @@ pub async fn acp_host_unpair_local(
     state: State<'_, AcpHostState>,
 ) -> Result<PairStatus, String> {
     let rt = state.bind_app(&app);
+    let old_scope = rt.resolve_personal_agent_scope(None, None).ok();
     let old_host_id = rt
         .status()
         .host_id
@@ -338,6 +343,9 @@ pub async fn acp_host_unpair_local(
     rt.unpair()?;
     if let Some(mcp) = app.try_state::<crate::local_mcp::McpService>() {
         let _ = mcp.clear_host_id_for_active(old_host_id);
+    }
+    if let Some(scope) = old_scope {
+        let _ = rt.clear_discovered_projects(&scope);
     }
     Ok(rt.pair_status())
 }
@@ -371,12 +379,55 @@ pub async fn host_set_active_account(
     }
 }
 
+async fn build_desktop_pa_settings_payload(
+    rt: &HostRuntime,
+    scope: &host_runtime::personal_agent::PersonalAgentScope,
+    settings: &host_runtime::personal_agent::PersonalAgentLocalSettings,
+    binding_valid: bool,
+    extra_blocked_dirs: Vec<std::path::PathBuf>,
+    rediscover: bool,
+) -> Value {
+    let mut payload = settings.capabilities_payload(&scope.host_id, &scope.account_user_id);
+    rt.enrich_pa_capabilities(settings, &mut payload);
+    let any_harness_enabled = settings.harnesses.iter().any(|h| h.enabled);
+    let discovery_active = binding_valid && any_harness_enabled;
+    let discovered_projects = if binding_valid {
+        let rt_clone = rt.clone();
+        let scope_clone = scope.clone();
+        let settings_clone = settings.clone();
+        tokio::task::spawn_blocking(move || {
+            rt_clone
+                .list_discovered_projects_for_scope(
+                    &scope_clone,
+                    &settings_clone,
+                    &extra_blocked_dirs,
+                    rediscover,
+                )
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("discovery_active".into(), json!(discovery_active));
+        obj.insert("discovered_projects".into(), json!(discovered_projects));
+        if rediscover {
+            obj.insert("rediscovered_at".into(), json!(Utc::now().to_rfc3339()));
+        }
+    }
+    payload
+}
+
 #[tauri::command]
 pub async fn host_get_personal_agent_settings(
     app: AppHandle,
     state: State<'_, AcpHostState>,
+    mcp: State<'_, crate::local_mcp::McpService>,
     server_url: Option<String>,
     account_user_id: Option<String>,
+    rediscover: Option<bool>,
 ) -> Result<Value, String> {
     let rt = state.bind_app(&app);
     rt.verify_desktop_session_access()?;
@@ -384,8 +435,18 @@ pub async fn host_get_personal_agent_settings(
         rt.resolve_personal_agent_scope(server_url.as_deref(), account_user_id.as_deref())?;
     let settings = rt.get_personal_agent_settings(&scope)?;
     rt.refresh_cli_probe_cache(&settings).await;
-    let mut payload = settings.capabilities_payload(&scope.host_id, &scope.account_user_id);
-    rt.enrich_pa_capabilities(&settings, &mut payload);
+    let binding_valid =
+        mcp.has_valid_binding_for(&scope.server_url, &scope.account_user_id, &scope.host_id);
+    let blocked: Vec<std::path::PathBuf> = mcp.config_dir().into_iter().collect();
+    let payload = build_desktop_pa_settings_payload(
+        rt,
+        &scope,
+        &settings,
+        binding_valid,
+        blocked,
+        rediscover.unwrap_or(false),
+    )
+    .await;
     Ok(payload)
 }
 
@@ -393,6 +454,7 @@ pub async fn host_get_personal_agent_settings(
 pub async fn host_update_personal_agent_settings(
     app: AppHandle,
     state: State<'_, AcpHostState>,
+    mcp: State<'_, crate::local_mcp::McpService>,
     patch: PersonalAgentLocalSettingsPatch,
     server_url: Option<String>,
     account_user_id: Option<String>,
@@ -401,12 +463,44 @@ pub async fn host_update_personal_agent_settings(
     rt.verify_desktop_session_access()?;
     let scope =
         rt.resolve_personal_agent_scope(server_url.as_deref(), account_user_id.as_deref())?;
+    let enabling_harnesses: Vec<String> = patch
+        .harnesses
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .filter(|h| h.enabled == Some(true))
+                .map(|h| h.id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let saved = rt.update_personal_agent_settings(&scope, patch)?;
+    if enabling_harnesses.iter().any(|id| id == "antigravity") {
+        let _ = rt.ensure_sidecar_bridge().await;
+    }
+    let hook_upgrades = if enabling_harnesses.is_empty() {
+        Vec::new()
+    } else {
+        mcp.upgrade_outdated_hooks(enabling_harnesses).await
+    };
     if rt.refresh_cli_probe_cache(&saved).await {
         rt.push_live_capabilities_refresh();
     }
-    let mut payload = saved.capabilities_payload(&scope.host_id, &scope.account_user_id);
-    rt.enrich_pa_capabilities(&saved, &mut payload);
+    let binding_valid =
+        mcp.has_valid_binding_for(&scope.server_url, &scope.account_user_id, &scope.host_id);
+    let blocked: Vec<std::path::PathBuf> = mcp.config_dir().into_iter().collect();
+    let mut payload = build_desktop_pa_settings_payload(
+        rt,
+        &scope,
+        &saved,
+        binding_valid,
+        blocked,
+        false,
+    )
+    .await;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("hook_upgrades".into(), json!(hook_upgrades));
+    }
     Ok(payload)
 }
 
@@ -460,6 +554,15 @@ pub async fn host_unbind_personal_agent_machine(
         unbind_machine_on_server(&account.server_url, hid, tok).await?;
     }
     let view = mcp.set_binding_host_id(&account, machine_id, None)?;
+    if let (Some(hid), Some(rt)) = (target_host_id, state.runtime_if_initialized()) {
+        if let Ok(scope) = host_runtime::personal_agent::PersonalAgentScope::new(
+            &account.server_url,
+            &hid.to_string(),
+            &account.user_id.to_string(),
+        ) {
+            let _ = rt.clear_discovered_projects(&scope);
+        }
+    }
     let _ = app;
     Ok(json!({
         "unbound_host_id": target_host_id,
@@ -843,12 +946,15 @@ mod tests {
             assert_is_future(host_get_personal_agent_settings(
                 app.clone(),
                 state.clone(),
+                mcp.clone(),
+                None,
                 None,
                 None,
             ));
             assert_is_future(host_update_personal_agent_settings(
                 app.clone(),
                 state.clone(),
+                mcp.clone(),
                 PersonalAgentLocalSettingsPatch::default(),
                 None,
                 None,
@@ -1198,6 +1304,87 @@ mod tests {
         assert!(state
             .current_paired_host_id(server, &user_b.to_string())
             .is_none());
+
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_pa_settings_payload_gates_discovery_by_binding_and_keeps_sync_frame_clean() {
+        use host_runtime::pa_discovery::DiscoveredProjectInput;
+        use host_runtime::personal_agent::HarnessTogglePatch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let proj_dir = fake_home.join("work").join("sample-app");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let rt = HostRuntime::with_data_dir(
+            dir.path().join("host"),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                home_dir_override: Some(fake_home.clone()),
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt.set_cloud_control(false).unwrap();
+
+        let server = "http://127.0.0.1:18081";
+        let user_id = Uuid::new_v4().to_string();
+        let host_id = Uuid::new_v4().to_string();
+        rt.pair_local_for_account(server, &host_id, "chost_test_pa", Some("PC"), Some(&user_id))
+            .unwrap();
+        let scope = rt.resolve_personal_agent_scope(None, None).unwrap();
+        let settings = rt
+            .update_personal_agent_settings(
+                &scope,
+                PersonalAgentLocalSettingsPatch {
+                    harnesses: Some(vec![HarnessTogglePatch {
+                        id: "codex".into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert!(rt
+            .record_discovered_project_from_hook(
+                server,
+                &user_id,
+                &host_id,
+                DiscoveredProjectInput {
+                    harness: "Codex".into(),
+                    native_project_id: None,
+                    directories: vec![proj_dir.to_string_lossy().into_owned()],
+                    name_hint: None,
+                    source: "hook".into(),
+                },
+                &[],
+                || true,
+            )
+            .unwrap());
+
+        // Invalid binding -> discovery_active=false, discovered_projects=[]
+        let unbound_payload =
+            build_desktop_pa_settings_payload(&rt, &scope, &settings, false, vec![], false).await;
+        assert_eq!(unbound_payload["discovery_active"], false);
+        assert_eq!(unbound_payload["discovered_projects"], json!([]));
+
+        // Valid binding + rediscover=true -> returns discovered candidate and rediscovered_at
+        let bound_payload =
+            build_desktop_pa_settings_payload(&rt, &scope, &settings, true, vec![], true).await;
+        assert_eq!(bound_payload["discovery_active"], true);
+        assert!(bound_payload["rediscovered_at"].is_string());
+        let list = bound_payload["discovered_projects"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["harness"], "codex");
+
+        // Remote sync_frame MUST NOT contain discovered_projects
+        let sync = settings.sync_frame(&scope.host_id, &scope.account_user_id);
+        assert!(sync.get("discovered_projects").is_none());
+        assert!(settings.authorized_roots().is_empty());
 
         rt.shutdown_all().await;
     }

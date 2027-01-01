@@ -347,6 +347,7 @@ CREATE TABLE IF NOT EXISTS personal_agent_host_auth(server_url TEXT NOT NULL, ac
 CREATE TABLE IF NOT EXISTS pa_operations(server_url TEXT NOT NULL, host_id TEXT NOT NULL, account_user_id TEXT NOT NULL, operation_id TEXT NOT NULL, task_id TEXT NOT NULL, kind TEXT NOT NULL, task_kind TEXT NOT NULL, executor TEXT NOT NULL, request_hash TEXT NOT NULL, request_json TEXT NOT NULL, status TEXT NOT NULL, receipt_id TEXT NOT NULL, approval_id TEXT, approval_status TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0, native_session_id TEXT, result_summary TEXT, result_json TEXT, error_code TEXT, error_message TEXT, side_effect_risk INTEGER NOT NULL DEFAULT 0, exec_started INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT, PRIMARY KEY(server_url, host_id, account_user_id, operation_id));
 CREATE TABLE IF NOT EXISTS pa_event_outbox(event_id TEXT PRIMARY KEY, server_url TEXT NOT NULL, host_id TEXT NOT NULL, account_user_id TEXT NOT NULL, task_id TEXT NOT NULL, operation_id TEXT NOT NULL, kind TEXT NOT NULL, native_session_id TEXT, native_turn_id TEXT, summary TEXT NOT NULL, content TEXT NOT NULL, artifacts_json TEXT NOT NULL DEFAULT '[]', payload_json TEXT NOT NULL DEFAULT '{}', occurred_at TEXT NOT NULL, acked_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, last_sent_at TEXT, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pa_staged_attachments(operation_id TEXT PRIMARY KEY, staging_dir TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pa_discovered_projects(server_url TEXT NOT NULL, host_id TEXT NOT NULL, account_user_id TEXT NOT NULL, candidate_key TEXT NOT NULL, candidate_json TEXT NOT NULL, last_seen_at TEXT NOT NULL, PRIMARY KEY(server_url, host_id, account_user_id, candidate_key));
 CREATE INDEX IF NOT EXISTS idx_brain_runs_conv ON brain_runs(conversation_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_replies_status ON pending_replies(status);
 CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
@@ -354,6 +355,7 @@ CREATE INDEX IF NOT EXISTS idx_sup_ctx_msgs ON supervisor_context_messages(conve
 CREATE INDEX IF NOT EXISTS idx_sup_compact_drafts ON supervisor_compaction_drafts(conversation_id, source_epoch, status);
 CREATE INDEX IF NOT EXISTS idx_pa_ops_status ON pa_operations(server_url, host_id, status);
 CREATE INDEX IF NOT EXISTS idx_pa_outbox_pending ON pa_event_outbox(server_url, host_id, acked_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_pa_discovered_scope_seen ON pa_discovered_projects(server_url, host_id, account_user_id, last_seen_at DESC);
 "#;
 
 impl HostStore {
@@ -821,6 +823,234 @@ impl HostStore {
             }
         }
         Ok(out)
+    }
+
+    /// Atomically upserts discovered project candidates for `scope` ONLY if `allow()` returns
+    /// true (checked under `self.conn` lock to eliminate unbind/switch races) AND `harness_id`
+    /// is still enabled in `personal_agent_settings` inside the same transaction.
+    pub fn upsert_discovered_projects_if(
+        &self,
+        scope: &crate::personal_agent::PersonalAgentScope,
+        harness_id: &str,
+        candidates: &[crate::pa_discovery::StoredDiscoveredProject],
+        allow: impl FnOnce() -> bool,
+    ) -> Result<bool, String> {
+        use crate::pa_discovery::{
+            merge_stored_candidate, StoredDiscoveredProject, MAX_DISCOVERED_PROJECTS_PER_SCOPE,
+        };
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        if !allow() {
+            return Ok(false);
+        }
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        // Re-verify cached grant role on the same transaction if grant cache matches this host.
+        let grant_meta_raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = 'grant_cache_meta'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(meta) = grant_meta_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<crate::personal_agent::GrantCacheMeta>(s).ok())
+        {
+            if !meta.host_id.is_empty() && meta.host_id == scope.host_id {
+                let now_ts = Utc::now().timestamp();
+                let role: Option<String> = tx
+                    .query_row(
+                        "SELECT role FROM grant_cache WHERE user_id = ?1 AND expires_at > ?2",
+                        params![scope.account_user_id, now_ts],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if !matches!(role.as_deref(), Some("owner") | Some("operator")) {
+                    return Ok(false);
+                }
+            }
+        }
+        let raw_settings: Option<String> = tx
+            .query_row(
+                "SELECT settings_json FROM personal_agent_settings
+                  WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3",
+                params![scope.server_url, scope.host_id, scope.account_user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let mut settings = match raw_settings {
+            Some(s) => serde_json::from_str::<crate::personal_agent::PersonalAgentLocalSettings>(&s)
+                .unwrap_or_default(),
+            None => crate::personal_agent::PersonalAgentLocalSettings::default(),
+        };
+        settings.ensure_canonical();
+        if !settings
+            .harnesses
+            .iter()
+            .any(|h| h.id == harness_id && h.enabled)
+        {
+            return Ok(false);
+        }
+
+        let mut changed = false;
+        for cand in candidates {
+            let prev: Option<String> = tx
+                .query_row(
+                    "SELECT candidate_json FROM pa_discovered_projects
+                      WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3 AND candidate_key = ?4",
+                    params![
+                        scope.server_url,
+                        scope.host_id,
+                        scope.account_user_id,
+                        cand.candidate_key,
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let merged = match prev
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<StoredDiscoveredProject>(s).ok())
+            {
+                Some(old) => merge_stored_candidate(&old, cand),
+                None => cand.clone(),
+            };
+            let encoded = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO pa_discovered_projects(server_url, host_id, account_user_id, candidate_key, candidate_json, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(server_url, host_id, account_user_id, candidate_key)
+                 DO UPDATE SET candidate_json = excluded.candidate_json, last_seen_at = excluded.last_seen_at",
+                params![
+                    scope.server_url,
+                    scope.host_id,
+                    scope.account_user_id,
+                    merged.candidate_key,
+                    encoded,
+                    merged.last_seen_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            changed = true;
+        }
+
+        tx.execute(
+            "DELETE FROM pa_discovered_projects
+              WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3
+                AND candidate_key NOT IN (
+                    SELECT candidate_key FROM pa_discovered_projects
+                     WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3
+                     ORDER BY last_seen_at DESC, candidate_key ASC
+                     LIMIT ?4
+                )",
+            params![
+                scope.server_url,
+                scope.host_id,
+                scope.account_user_id,
+                MAX_DISCOVERED_PROJECTS_PER_SCOPE as i64,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(changed)
+    }
+
+    pub fn list_discovered_projects(
+        &self,
+        scope: &crate::personal_agent::PersonalAgentScope,
+    ) -> Result<Vec<crate::pa_discovery::StoredDiscoveredProject>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT candidate_json FROM pa_discovered_projects
+                  WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3
+                  ORDER BY last_seen_at DESC, candidate_key ASC
+                  LIMIT ?4",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![
+                    scope.server_url,
+                    scope.host_id,
+                    scope.account_user_id,
+                    crate::pa_discovery::MAX_DISCOVERED_PROJECTS_PER_SCOPE as i64,
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for raw in rows.flatten() {
+            if let Ok(item) =
+                serde_json::from_str::<crate::pa_discovery::StoredDiscoveredProject>(&raw)
+            {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn prune_discovered_projects(
+        &self,
+        scope: &crate::personal_agent::PersonalAgentScope,
+        removed_keys: &[String],
+        updated_rows: &[crate::pa_discovery::StoredDiscoveredProject],
+    ) -> Result<(), String> {
+        if removed_keys.is_empty() && updated_rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        for key in removed_keys {
+            tx.execute(
+                "DELETE FROM pa_discovered_projects
+                  WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3 AND candidate_key = ?4",
+                params![scope.server_url, scope.host_id, scope.account_user_id, key],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        for row in updated_rows {
+            let encoded = serde_json::to_string(row).map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE pa_discovered_projects
+                    SET candidate_json = ?5, last_seen_at = ?6
+                  WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3 AND candidate_key = ?4",
+                params![
+                    scope.server_url,
+                    scope.host_id,
+                    scope.account_user_id,
+                    row.candidate_key,
+                    encoded,
+                    row.last_seen_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_discovered_projects(
+        &self,
+        scope: &crate::personal_agent::PersonalAgentScope,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM pa_discovered_projects
+              WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3",
+            params![scope.server_url, scope.host_id, scope.account_user_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn get_account_host_auth(

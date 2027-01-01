@@ -474,9 +474,9 @@ impl HostRuntime {
 
     /// Guards desktop-only local IPC commands so switching accounts, logging out, or having
     /// the current desktop user disabled/revoked immediately restricts local host operations.
-    pub fn verify_desktop_session_access(&self) -> Result<(), String> {
+    fn verify_desktop_session_in_memory(&self) -> Result<Option<(LocalAccountScope, HostAuthStore)>, String> {
         if !self.desktop_account_scoped {
-            return Ok(());
+            return Ok(None);
         }
         let Some(active) = self.active_account() else {
             return Err("当前未登录账号，本机宿主命令已受限".into());
@@ -492,6 +492,13 @@ impl HostRuntime {
                 return Err("当前已配对宿主的归属账号与登录账号不一致".into());
             }
         }
+        Ok(Some((active, auth)))
+    }
+
+    pub fn verify_desktop_session_access(&self) -> Result<(), String> {
+        let Some((active, auth)) = self.verify_desktop_session_in_memory()? else {
+            return Ok(());
+        };
         if let Some(meta) = self.store.grant_cache_meta()? {
             let cur_hid = auth.host_id.as_deref().unwrap_or("");
             if !cur_hid.is_empty() && meta.host_id == cur_hid {
@@ -928,6 +935,108 @@ impl HostRuntime {
         scope: &PersonalAgentScope,
     ) -> Result<PersonalAgentLocalSettings, String> {
         self.store.personal_agent_settings(scope)
+    }
+
+    pub fn record_discovered_project_from_hook(
+        &self,
+        expected_server_url: &str,
+        expected_account_user_id: &str,
+        expected_host_id: &str,
+        input: crate::pa_discovery::DiscoveredProjectInput,
+        extra_blocked_dirs: &[PathBuf],
+        binding_still_valid: impl FnOnce() -> bool,
+    ) -> Result<bool, String> {
+        use crate::pa_discovery::{build_discovered_candidates, canonical_harness_id};
+
+        let Some(harness_id) = canonical_harness_id(&input.harness) else {
+            return Ok(false);
+        };
+        if self.verify_desktop_session_access().is_err() {
+            return Ok(false);
+        }
+        let Ok(scope) = self.resolve_personal_agent_scope(
+            Some(expected_server_url),
+            Some(expected_account_user_id),
+        ) else {
+            return Ok(false);
+        };
+        if scope.host_id != expected_host_id.trim() {
+            return Ok(false);
+        }
+        let settings = self.store.personal_agent_settings(&scope)?;
+        if !settings
+            .harnesses
+            .iter()
+            .any(|h| h.id == harness_id && h.enabled)
+        {
+            return Ok(false);
+        }
+
+        let mut blocked = Vec::with_capacity(extra_blocked_dirs.len() + 1);
+        blocked.push(self.data_dir.clone());
+        blocked.extend(extra_blocked_dirs.iter().cloned());
+        let candidates = build_discovered_candidates(&input, self.home_dir().as_deref(), &blocked);
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+
+        let changed = self.store.upsert_discovered_projects_if(
+            &scope,
+            harness_id,
+            &candidates,
+            || {
+                binding_still_valid()
+                    && self.verify_desktop_session_in_memory().is_ok()
+                    && self
+                        .resolve_personal_agent_scope(
+                            Some(expected_server_url),
+                            Some(expected_account_user_id),
+                        )
+                        .ok()
+                        .is_some_and(|cur| cur == scope)
+            },
+        )?;
+        if changed {
+            if let Some(cb) = self.callbacks() {
+                cb.on_local_event(json!({
+                    "type": "pa_discovered_projects_updated",
+                    "host_id": scope.host_id,
+                    "account_user_id": scope.account_user_id,
+                }));
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn list_discovered_projects_for_scope(
+        &self,
+        scope: &PersonalAgentScope,
+        settings: &PersonalAgentLocalSettings,
+        extra_blocked_dirs: &[PathBuf],
+        prune_stale: bool,
+    ) -> Result<Vec<crate::pa_discovery::DiscoveredProjectView>, String> {
+        let mut blocked = Vec::with_capacity(extra_blocked_dirs.len() + 1);
+        blocked.push(self.data_dir.clone());
+        blocked.extend(extra_blocked_dirs.iter().cloned());
+        let stored = self.store.list_discovered_projects(scope)?;
+        let reconciled = crate::pa_discovery::reconcile_discovered_projects(
+            stored,
+            settings,
+            self.home_dir().as_deref(),
+            &blocked,
+        );
+        if prune_stale {
+            let _ = self.store.prune_discovered_projects(
+                scope,
+                &reconciled.removed_keys,
+                &reconciled.updated_rows,
+            );
+        }
+        Ok(reconciled.views)
+    }
+
+    pub fn clear_discovered_projects(&self, scope: &PersonalAgentScope) -> Result<(), String> {
+        self.store.clear_discovered_projects(scope)
     }
 
     pub fn update_personal_agent_settings(
