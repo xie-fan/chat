@@ -95,10 +95,10 @@ export function createFocusGate() {
   };
 }
 
-const focusGate = createFocusGate();
+const focusGate = __IS_DESKTOP_TARGET__ ? createFocusGate() : (null as unknown as ReturnType<typeof createFocusGate>);
 
 export async function setHarnessPresence(id: string | null, manual = true) {
-  if (manual) focusGate.manual();
+  if (__IS_DESKTOP_TARGET__ && manual) focusGate.manual();
   const gen = session();
   const presence = await harnessApi.setPresence(id);
   if (gen === session()) setState((s) => applyHarnessEvent(s, "presence_updated", { ...presence }));
@@ -170,6 +170,7 @@ export function clearMcpAccount() {
 }
 
 export function useDesktopHarness(meId: string | null, bootSeq: number) {
+  if (!__IS_DESKTOP_TARGET__) return;
   const server = getServer();
   const binding = useAppSelector((s) => accountBinding(s.localMcp, server, meId));
   const present = useAppSelector((s) => s.harnessPresence.present_token_id);

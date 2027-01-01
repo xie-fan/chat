@@ -3,6 +3,13 @@ import type { PersonalAgentView } from "../types";
 
 export type PersonalAgentStatus = "idle" | "loading" | "ready" | "unsupported" | "error";
 
+export interface PersonalAgentTaskEventSignal {
+  seq: number;
+  convId: string;
+  messageIds: string[];
+  recalled?: boolean;
+}
+
 export interface PersonalAgentState {
   personalAgent: PersonalAgentView | null;
   personalAgentAccountKey: string | null;
@@ -10,6 +17,7 @@ export interface PersonalAgentState {
   personalAgentError: string;
   personalAgentRevision: number;
   personalAgentSettingsJump: number;
+  personalAgentTaskEvent: PersonalAgentTaskEventSignal | null;
 }
 
 export const initialPersonalAgentState = (): PersonalAgentState => ({
@@ -19,6 +27,7 @@ export const initialPersonalAgentState = (): PersonalAgentState => ({
   personalAgentError: "",
   personalAgentRevision: 0,
   personalAgentSettingsJump: 0,
+  personalAgentTaskEvent: null,
 });
 
 export function createPersonalAgentSlice<S extends PersonalAgentState>(): StateCreator<
@@ -75,7 +84,7 @@ export function isPersonalAgentEnabled(pa: PersonalAgentView | null | undefined)
   return Boolean(pa?.enabled && pa.dm_id && pa.agent_user_id);
 }
 
-function paTimestamp(value: string | null): number {
+export function paTimestamp(value: string | null | undefined): number {
   if (!value) return -Infinity;
   const ms = Date.parse(value);
   if (!Number.isFinite(ms)) return -Infinity;

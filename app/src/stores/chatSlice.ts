@@ -226,6 +226,11 @@ export function selectMessage(local: MessageView, incoming: MessageView): Messag
     } else if ("personal_agent_retry_input_id" in merged) {
       delete merged.personal_agent_retry_input_id;
     }
+    if (incoming.deleted_at || incoming.attachment?.recalled || incoming.personal_agent_task === null) {
+      delete merged.personal_agent_task;
+    } else if (incoming.personal_agent_task) {
+      merged.personal_agent_task = incoming.personal_agent_task;
+    }
   }
   return merged;
 }

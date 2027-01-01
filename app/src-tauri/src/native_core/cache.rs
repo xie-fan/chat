@@ -43,12 +43,65 @@ fn should_notify_background_message(
     mention || !muted(conv.unwrap_or(&Value::Null))
 }
 
+fn is_terminal_pa_status(status: Option<&str>) -> bool {
+    matches!(
+        status,
+        Some("completed" | "failed" | "canceled" | "superseded")
+    )
+}
+
+fn record_bounded(set: &mut HashSet<String>, key: String) {
+    if set.len() >= 512 {
+        set.clear();
+    }
+    set.insert(key);
+}
+
+fn record_task_resolution(frame: &Value, resolved: &mut HashSet<String>) {
+    if frame["type"] != "personal_agent_task_updated" {
+        return;
+    }
+    let task_resolved = is_terminal_pa_status(frame["task_status"].as_str())
+        || frame["cancel_requested"] == true
+        || matches!(
+            frame["approval_status"].as_str(),
+            Some("approved" | "rejected")
+        );
+    if task_resolved {
+        if let Some(ids) = frame["message_ids"].as_array() {
+            for id in ids.iter().filter_map(Value::as_str) {
+                record_bounded(resolved, id.to_owned());
+            }
+        }
+    }
+    if let Some(updates) = frame["message_updates"].as_array() {
+        for u in updates {
+            if u["approval_pending"] == false && is_terminal_pa_status(u["status"].as_str()) {
+                if let Some(id) = u["message_id"].as_str() {
+                    record_bounded(resolved, id.to_owned());
+                }
+            }
+        }
+    }
+}
+
+struct ReminderNotice {
+    conv_id: String,
+    message_id: String,
+    message_seq: Option<i64>,
+    title: String,
+    body: String,
+}
+
 fn reminder_desktop_notification(
     notify: bool,
     preview: bool,
     frame: &Value,
     conv: Option<&Value>,
-) -> Option<(String, String, String)> {
+    cached_msg: Option<&Value>,
+    shown: &mut HashSet<String>,
+    resolved: &HashSet<String>,
+) -> Option<ReminderNotice> {
     if !notify || frame["type"] != "personal_agent_reminder" {
         return None;
     }
@@ -60,7 +113,37 @@ fn reminder_desktop_notification(
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    let _ = msg_id;
+    if conv.is_some_and(muted) || resolved.contains(msg_id) {
+        return None;
+    }
+    if let Some(msg) = cached_msg {
+        if !msg["deleted_at"].is_null() {
+            return None;
+        }
+        if let Some(task) = msg.get("personal_agent_task").filter(|v| v.is_object()) {
+            if task["approval_pending"] == false
+                || task["cancel_requested"] == true
+                || is_terminal_pa_status(task["status"].as_str())
+                || is_terminal_pa_status(task["task_status"].as_str())
+            {
+                return None;
+            }
+        }
+    }
+    let msg_key = format!("msg:{msg_id}");
+    let ev_key = frame["event_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("rem:{id}"));
+    if shown.contains(&msg_key) || ev_key.as_ref().is_some_and(|k| shown.contains(k)) {
+        return None;
+    }
+    record_bounded(shown, msg_key);
+    if let Some(k) = ev_key {
+        record_bounded(shown, k);
+    }
+    let message_seq = frame["message_seq"].as_i64().filter(|&s| s > 0);
     let header = frame["title"]
         .as_str()
         .map(str::trim)
@@ -76,7 +159,13 @@ fn reminder_desktop_notification(
     } else {
         "有待审批任务需要你处理".to_string()
     };
-    Some((conv_id.to_owned(), header, content))
+    Some(ReminderNotice {
+        conv_id: conv_id.to_owned(),
+        message_id: msg_id.to_owned(),
+        message_seq,
+        title: header,
+        body: content,
+    })
 }
 
 fn muted(conv: &Value) -> bool {
@@ -271,24 +360,52 @@ impl Session {
     }
 
     pub(super) fn background(self: &Arc<Self>, frame: &Value, view: &mut View) {
+        if frame["type"] == "personal_agent_task_updated" {
+            record_task_resolution(frame, &mut view.resolved_reminders);
+            return;
+        }
         if frame["type"] == "personal_agent_reminder" {
             let (notify, preview, generation) = (view.notify, view.preview, view.generation);
-            let conv = view
-                .dirty_snapshot
-                .as_ref()
+            let stored = if view.dirty_snapshot.is_none() {
+                self.store.snapshot(&self.account)
+            } else {
+                None
+            };
+            let snap = view.dirty_snapshot.as_ref().or(stored.as_ref());
+            let conv_id = frame["conversation_id"].as_str().unwrap_or_default();
+            let msg_id = frame["message_id"].as_str().unwrap_or_default();
+            let conv = snap
                 .and_then(|s| s["conversations"].as_array())
-                .and_then(|items| items.iter().find(|c| c["id"] == frame["conversation_id"]));
-            if let Some((conv_id, title, body)) =
-                reminder_desktop_notification(notify, preview, frame, conv)
-            {
+                .and_then(|items| items.iter().find(|c| c["id"] == conv_id));
+            let cached_msg = snap
+                .and_then(|s| s["messages"][conv_id].as_array())
+                .and_then(|items| items.iter().find(|m| m["id"] == msg_id));
+            let resolved = &view.resolved_reminders;
+            let notice = reminder_desktop_notification(
+                notify,
+                preview,
+                frame,
+                conv,
+                cached_msg,
+                &mut view.shown_reminders,
+                resolved,
+            );
+            if let Some(notice) = notice {
                 let app = self.app.clone();
                 let target = Target {
-                    conv_id,
+                    conv_id: notice.conv_id,
                     session: generation,
+                    message_id: Some(notice.message_id),
+                    message_seq: notice.message_seq,
                 };
                 tauri::async_runtime::spawn(async move {
-                    let _ =
-                        crate::notifications::show_desktop(app, title, body, Some(target)).await;
+                    let _ = crate::notifications::show_desktop(
+                        app,
+                        notice.title,
+                        notice.body,
+                        Some(target),
+                    )
+                    .await;
                 });
             }
             return;
@@ -307,34 +424,61 @@ impl Session {
         ) {
             return;
         }
+        if frame["type"] == "message_deleted" {
+            if let Some(mid) = frame["message"]["id"].as_str() {
+                record_bounded(&mut view.resolved_reminders, mid.to_owned());
+            }
+        }
         let (notify, preview, generation) = (view.notify, view.preview, view.generation);
-        let Some(snapshot) = self.background_snapshot(view) else {
-            return;
-        };
-        let fresh = update(snapshot, frame, &self.account.user_id);
-        let message = &frame["message"];
-        let conversation = snapshot["conversations"]
-            .as_array()
-            .and_then(|items| items.iter().find(|c| c["id"] == message["conversation_id"]));
-        if should_notify_background_message(
-            notify,
-            frame,
-            &self.account.user_id,
-            fresh,
-            conversation,
-        ) {
-            let conv = conversation.unwrap_or(&Value::Null);
-            let mention = mentioned(message, &self.account.user_id);
-            let app = self.app.clone();
-            let title = title(conv);
-            let body = body(message, mention, preview);
-            let target = Target {
-                conv_id: message["conversation_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .into(),
-                session: generation,
+        let msg_key = frame["message"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|id| format!("msg:{id}"));
+        let not_duplicate = msg_key
+            .as_ref()
+            .is_none_or(|k| !view.shown_reminders.contains(k));
+        let pending_notice = {
+            let Some(snapshot) = self.background_snapshot(view) else {
+                return;
             };
+            let fresh = update(snapshot, frame, &self.account.user_id);
+            let message = &frame["message"];
+            let conversation = snapshot["conversations"]
+                .as_array()
+                .and_then(|items| items.iter().find(|c| c["id"] == message["conversation_id"]));
+            if not_duplicate
+                && should_notify_background_message(
+                    notify,
+                    frame,
+                    &self.account.user_id,
+                    fresh,
+                    conversation,
+                )
+            {
+                let conv = conversation.unwrap_or(&Value::Null);
+                let mention = mentioned(message, &self.account.user_id);
+                Some((
+                    title(conv),
+                    body(message, mention, preview),
+                    Target {
+                        conv_id: message["conversation_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .into(),
+                        session: generation,
+                        message_id: None,
+                        message_seq: None,
+                    },
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((title, body, target)) = pending_notice {
+            if let Some(key) = msg_key {
+                record_bounded(&mut view.shown_reminders, key);
+            }
+            let app = self.app.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = crate::notifications::show_desktop(app, title, body, Some(target)).await;
             });
@@ -475,36 +619,109 @@ mod tests {
             "conversation_id":"pa-dm",
             "message_id":"m-silent",
             "message_seq":6,
+            "event_id":"ev-1",
             "title":"个人 Agent",
             "summary":"允许执行 cargo test？"
         });
-        assert_eq!(
-            reminder_desktop_notification(
-                true,
-                true,
-                &reminder_frame,
-                Some(&cache["conversations"][0])
-            ),
-            Some((
-                "pa-dm".into(),
-                "个人 Agent".into(),
-                "待审批提醒：允许执行 cargo test？".into()
-            ))
+        let mut shown = HashSet::new();
+        let mut resolved = HashSet::new();
+        let first = reminder_desktop_notification(
+            true,
+            true,
+            &reminder_frame,
+            Some(&cache["conversations"][0]),
+            cache["messages"]["pa-dm"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == "m-silent"),
+            &mut shown,
+            &resolved,
+        )
+        .unwrap();
+        assert_eq!(first.conv_id, "pa-dm");
+        assert_eq!(first.message_id, "m-silent");
+        assert_eq!(first.message_seq, Some(6));
+        assert_eq!(first.title, "个人 Agent");
+        assert_eq!(first.body, "待审批提醒：允许执行 cargo test？");
+        // 同事件/同消息重放去重：只提醒一次
+        assert!(reminder_desktop_notification(
+            true,
+            true,
+            &reminder_frame,
+            Some(&cache["conversations"][0]),
+            None,
+            &mut shown,
+            &resolved,
+        )
+        .is_none());
+
+        // 隐私预览关闭时脱敏
+        let mut shown_privacy = HashSet::new();
+        let hidden = reminder_desktop_notification(
+            true,
+            false,
+            &reminder_frame,
+            Some(&cache["conversations"][0]),
+            None,
+            &mut shown_privacy,
+            &resolved,
+        )
+        .unwrap();
+        assert_eq!(hidden.body, "有待审批任务需要你处理");
+        assert!(reminder_desktop_notification(
+            false,
+            true,
+            &reminder_frame,
+            None,
+            None,
+            &mut HashSet::new(),
+            &resolved,
+        )
+        .is_none());
+
+        // 静音会话、已撤回消息、已审批/终态任务均抑制补提醒
+        let muted_conv = json!({"id":"pa-dm","preference":{"mute_forever":true}});
+        assert!(reminder_desktop_notification(
+            true,
+            true,
+            &reminder_frame,
+            Some(&muted_conv),
+            None,
+            &mut HashSet::new(),
+            &resolved,
+        )
+        .is_none());
+        let deleted_msg = json!({"id":"m-silent","deleted_at":"2027-01-01T00:00:00Z"});
+        assert!(reminder_desktop_notification(
+            true,
+            true,
+            &reminder_frame,
+            Some(&cache["conversations"][0]),
+            Some(&deleted_msg),
+            &mut HashSet::new(),
+            &resolved,
+        )
+        .is_none());
+        record_task_resolution(
+            &json!({
+                "type":"personal_agent_task_updated",
+                "task_status":"completed",
+                "cancel_requested":false,
+                "message_ids":["m-silent"]
+            }),
+            &mut resolved,
         );
-        assert_eq!(
-            reminder_desktop_notification(
-                true,
-                false,
-                &reminder_frame,
-                Some(&cache["conversations"][0])
-            ),
-            Some((
-                "pa-dm".into(),
-                "个人 Agent".into(),
-                "有待审批任务需要你处理".into()
-            ))
-        );
-        assert!(reminder_desktop_notification(false, true, &reminder_frame, None).is_none());
+        assert!(reminder_desktop_notification(
+            true,
+            true,
+            &reminder_frame,
+            Some(&cache["conversations"][0]),
+            None,
+            &mut HashSet::new(),
+            &resolved,
+        )
+        .is_none());
         // 补提醒绝不往消息缓存塞重复聊天消息
         assert_eq!(cache["messages"]["pa-dm"].as_array().unwrap().len(), 2);
     }

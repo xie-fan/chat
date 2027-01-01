@@ -114,10 +114,12 @@ import {
   isPersonalAgentDm,
   isPersonalAgentEnabled,
   isPersonalAgentUser,
+  paTimestamp,
   personalAgentAccountKeyOf,
   selectPersonalAgent,
   type PersonalAgentState,
   type PersonalAgentStatus,
+  type PersonalAgentTaskEventSignal,
 } from "./stores/personalAgentSlice";
 import {
   applySubagentStreamEvent,
@@ -212,6 +214,7 @@ export {
   isPersonalAgentUser,
   isPersonalAgentEnabled,
   isNewerPersonalAgentView,
+  paTimestamp,
   // ACP helpers
   pendingAcpApprovalsCount,
   reconcileAcpSelection,
@@ -1167,7 +1170,7 @@ export function shouldNotify(
   s: Pick<AuthShellState, "me" | "tab"> & Pick<ChatState, "activeConv" | "conversations">,
   m: MessageView,
 ): boolean {
-  if (s.me == null || isOwnMessage(m, s.me.id)) return false;
+  if (s.me == null || isOwnMessage(m, s.me.id) || m.notify_silent) return false;
   if (isViewing(s, m.conversation_id)) return false;
   const conv = s.conversations.find((c) => c.id === m.conversation_id);
   if (conv && isMuted(conv) && !m.mentions.includes(s.me.id)) return false;

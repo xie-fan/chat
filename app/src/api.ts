@@ -78,6 +78,7 @@ import type {
   BackupList,
   BackupTicket,
   CancelBatchResp,
+  ClientTaskActionReq,
   RestoreResult,
   ChatRecord,
   ConversationDetail,
@@ -93,8 +94,10 @@ import type {
   HarnessPresence,
   HarnessSettingsView,
   InviteView,
+  MessageTaskDetailView,
   MessagesPage,
   MessageView,
+  OperateTaskResp,
   PersonalAgentHostView,
   PersonalAgentView,
   PrefUpdate,
@@ -2128,4 +2131,8 @@ export const personalAgentApi = {
     post<CancelBatchResp>(`/personal-agent/batches/${encodeURIComponent(batchId)}/cancel`, {}),
   retryInput: (inputId: string) =>
     post<RetryInputResp>(`/personal-agent/inputs/${encodeURIComponent(inputId)}/retry`, {}),
+  messageDetail: (messageId: string) =>
+    get<MessageTaskDetailView>(`/personal-agent/messages/${encodeURIComponent(messageId)}/detail`),
+  taskAction: (taskId: string, body: ClientTaskActionReq) =>
+    post<OperateTaskResp>(`/personal-agent/tasks/${encodeURIComponent(taskId)}/actions`, body),
 };

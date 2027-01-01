@@ -7,6 +7,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import app.tauri.plugin.Channel
+import app.tauri.plugin.JSObject
 
 class MainActivity : TauriActivity() {
   private var pendingNotification: NotificationOpen? = null
@@ -32,11 +33,22 @@ class MainActivity : TauriActivity() {
     handleNotificationIntent(intent)
   }
 
+  private fun sendNotificationOpen(channel: Channel, open: NotificationOpen) {
+    if (open.messageId != null) {
+      channel.send(JSObject().apply {
+        put("convId", open.convId)
+        put("messageId", open.messageId)
+      })
+    } else {
+      channel.sendObject(open.convId)
+    }
+  }
+
   fun listenForNotificationOpen(account: String, channel: Channel) {
     notificationListener = account to channel
     pendingNotification?.let {
       pendingNotification = null
-      if (it.account == account) channel.sendObject(it.convId)
+      if (it.account == account) sendNotificationOpen(channel, it)
     }
   }
 
@@ -44,13 +56,15 @@ class MainActivity : TauriActivity() {
     if (intent.action != OPEN_CHAT_NOTIFICATION) return
     val convId = intent.getStringExtra("convId") ?: return
     val account = intent.getStringExtra("account") ?: return
+    val messageId = intent.getStringExtra("messageId")?.takeIf { it.isNotEmpty() }
     val token = intent.getByteArrayExtra(NOTIFICATION_TAP_TOKEN) ?: return
-    if (convId.isEmpty() || account.isEmpty() || !NotificationTapAuth.verify(this, convId, account, token)) return
+    if (convId.isEmpty() || account.isEmpty() || !NotificationTapAuth.verify(this, convId, account, token, messageId)) return
+    val open = NotificationOpen(convId, account, messageId)
     val listener = notificationListener
     if (listener == null) {
-      pendingNotification = NotificationOpen(convId, account)
+      pendingNotification = open
     } else if (listener.first == account) {
-      listener.second.sendObject(convId)
+      sendNotificationOpen(listener.second, open)
     }
   }
 
@@ -72,4 +86,4 @@ class MainActivity : TauriActivity() {
   }
 }
 
-private data class NotificationOpen(val convId: String, val account: String)
+private data class NotificationOpen(val convId: String, val account: String, val messageId: String? = null)

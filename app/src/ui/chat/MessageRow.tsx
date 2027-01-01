@@ -25,6 +25,7 @@ import {
 } from "./personalAgentChat";
 import Avatar from "../Avatar";
 import { ChunkErrorBoundary } from "../ChunkErrorBoundary";
+import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
 import { CpuIcon } from "../icons";
 import { isSupervisorUser } from "../supervisor/supervisorMeta";
 import AttachmentImage from "./AttachmentImage";
@@ -61,6 +62,7 @@ const cx = bindStyles(styles);
 const AcpMarkdown = lazy(() =>
   import("../acp/AcpMarkdown").then((m) => ({ default: m.AcpMarkdown })),
 );
+const PersonalAgentTaskBlock = retryableLazy(() => import("./PersonalAgentTaskBlock"));
 
 export interface MessageRowProps {
   m: MessageView;
@@ -81,7 +83,10 @@ export interface MessageRowProps {
   isVisitActive?: (id: number) => boolean;
   isSupervisorMsg: boolean;
   isSupervisorSender: boolean;
+  isPersonalAgentDm?: boolean;
   isPersonalAgentActiveDm?: boolean;
+  suppressPaTaskCard?: boolean;
+  hasSiblingPaEventReply?: boolean;
   reeditEntry?: ReeditEntry;
   recalledUrl?: string;
   members: MemberView[];
@@ -136,7 +141,10 @@ const MessageRow = memo(function MessageRow({
   isVisitActive,
   isSupervisorMsg,
   isSupervisorSender,
+  isPersonalAgentDm,
   isPersonalAgentActiveDm = false,
+  suppressPaTaskCard = false,
+  hasSiblingPaEventReply = false,
   reeditEntry,
   recalledUrl,
   members,
@@ -277,6 +285,13 @@ const MessageRow = memo(function MessageRow({
   const canForwardMsg =
     !pendingId && !m.deleted_at && m.kind !== "poll" && m.kind !== "system";
   const canPinMsg = canActMsg;
+  const showPaTask =
+    !pending &&
+    !isTombstone(m) &&
+    !m.forwarded_from &&
+    (isPersonalAgentDm ?? isPersonalAgentActiveDm) &&
+    Boolean(m.personal_agent_task) &&
+    !suppressPaTaskCard;
 
   return (
     <div>
@@ -528,6 +543,7 @@ const MessageRow = memo(function MessageRow({
                     !m.reply_to_id &&
                     !m.edited_at &&
                     !(m.local_sync_status && m.local_sync_status !== "synced") &&
+                    !showPaTask &&
                     aiContextChips(m.ai_context).length === 0
                       ? "is-media"
                       : ""
@@ -686,6 +702,25 @@ const MessageRow = memo(function MessageRow({
                       </div>
                     );
                   })()}
+                  {showPaTask && m.personal_agent_task && (
+                    <LazyErrorBoundary
+                      label="任务状态"
+                      inline
+                      interactive={!msMode}
+                      inlineFallback={null}
+                    >
+                      <Suspense fallback={null}>
+                        <PersonalAgentTaskBlock
+                          m={m}
+                          convId={conv.id}
+                          task={m.personal_agent_task}
+                          interactive={!msMode}
+                          hasSiblingEventReply={hasSiblingPaEventReply}
+                          onOpenPreview={onOpenPreview}
+                        />
+                      </Suspense>
+                    </LazyErrorBoundary>
+                  )}
                   {m.local_sync_status && m.local_sync_status !== "synced" && (
                     <span
                       className={`sup-local-tag is-${m.local_sync_status}`}

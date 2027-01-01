@@ -165,6 +165,53 @@ export function useTimelineScroll({
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
     !stickBottom.current && item.start < (instance.scrollOffset ?? 0);
 
+  // 兜底监听已挂载行高变化（如 Suspense 懒加载 PersonalAgentTaskBlock/AcpMarkdown 或展开详情后行高增长），
+  // 避免首帧 ref 早于 virtualizer._didMount 导致未挂上 ResizeObserver 而出现气泡重叠。
+  const observedRowsRef = useRef<Set<HTMLElement>>(new Set());
+  const rowObserverRef = useRef<ResizeObserver | null>(null);
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const el = entry.target as HTMLElement;
+        if (!el.isConnected) {
+          ro.unobserve(el);
+          observedRowsRef.current.delete(el);
+          continue;
+        }
+        virtualizer.measureElement(el);
+      }
+    });
+    rowObserverRef.current = ro;
+    for (const el of observedRowsRef.current) {
+      if (el.isConnected) ro.observe(el);
+      else observedRowsRef.current.delete(el);
+    }
+    return () => {
+      ro.disconnect();
+      rowObserverRef.current = null;
+      observedRowsRef.current.clear();
+    };
+  }, [virtualizer]);
+
+  const measureRow = useCallback(
+    (el: HTMLElement | null) => {
+      virtualizer.measureElement(el);
+      if (el) {
+        observedRowsRef.current.add(el);
+        rowObserverRef.current?.observe(el);
+      } else {
+        for (const node of observedRowsRef.current) {
+          if (!node.isConnected) {
+            rowObserverRef.current?.unobserve(node);
+            observedRowsRef.current.delete(node);
+          }
+        }
+      }
+    },
+    [virtualizer],
+  );
+
   // 会话切换或卸载时复位贴底状态、高亮并清理挂起跳转与延迟对齐定时器
   useEffect(() => {
     stickBottom.current = true;
@@ -338,6 +385,7 @@ export function useTimelineScroll({
     headerRef,
     listRef,
     virtualizer,
+    measureRow,
     totalSize,
     scrollMargin,
     flashId,

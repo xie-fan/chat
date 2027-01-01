@@ -8,6 +8,10 @@ use tauri::{Emitter, Manager};
 pub struct Target {
     pub(crate) conv_id: String,
     pub(crate) session: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) message_seq: Option<i64>,
 }
 
 #[cfg(target_os = "android")]
@@ -124,14 +128,16 @@ pub async fn show_chat_notification(
     #[cfg(target_os = "android")]
     {
         use tauri::Manager;
+        let conv_id = target.as_ref().map(|t| t.conv_id.clone());
+        let msg_id = android_message_id.or_else(|| target.and_then(|t| t.message_id));
         app.state::<AndroidNotifications>()
             .0
             .run_mobile_plugin_async(
                 "show",
                 serde_json::json!({
-                    "title": title, "body": body, "convId": target.map(|t| t.conv_id),
+                    "title": title, "body": body, "convId": conv_id,
                     "account": android_account,
-                    "messageId": android_message_id,
+                    "messageId": msg_id,
                 }),
             )
             .await
@@ -173,7 +179,7 @@ pub async fn android_push_registration(
 pub async fn listen_for_android_notification_open(
     app: AppHandle,
     account: String,
-    channel: tauri::ipc::Channel<String>,
+    channel: tauri::ipc::Channel<serde_json::Value>,
 ) -> Result<(), String> {
     use tauri::Manager;
     app.state::<AndroidNotifications>()
@@ -314,9 +320,20 @@ pub(crate) fn window_parked(app: &AppHandle) {
 fn activation_url(target: Option<&Target>) -> String {
     let mut url = url::Url::parse("chat-native://open").unwrap();
     if let Some(target) = target {
-        url.query_pairs_mut()
+        let mut pairs = url.query_pairs_mut();
+        pairs
             .append_pair("conv", &target.conv_id)
             .append_pair("session", &target.session.to_string());
+        if let Some(mid) = target
+            .message_id
+            .as_deref()
+            .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+        {
+            pairs.append_pair("mid", mid);
+            if let Some(seq) = target.message_seq.filter(|&seq| seq > 0) {
+                pairs.append_pair("seq", &seq.to_string());
+            }
+        }
     }
     url.into()
 }
@@ -332,16 +349,34 @@ fn parse_activation_url(raw: &str) -> Option<Option<Target>> {
     }
     let mut conv = None;
     let mut session = None;
+    let mut message_id = None;
+    let mut message_seq = None;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
             "conv" if conv.is_none() => conv = Some(uuid::Uuid::parse_str(&value).ok()?.to_string()),
             "session" if session.is_none() => session = Some(value.parse::<u64>().ok()?),
+            "mid" if message_id.is_none() => message_id = Some(uuid::Uuid::parse_str(&value).ok()?.to_string()),
+            "seq" if message_seq.is_none() => {
+                let seq = value.parse::<i64>().ok()?;
+                if seq <= 0 {
+                    return None;
+                }
+                message_seq = Some(seq);
+            }
             _ => return None,
         }
     }
+    if message_seq.is_some() && message_id.is_none() {
+        return None;
+    }
     match (conv, session) {
-        (None, None) => Some(None),
-        (Some(conv_id), Some(session)) => Some(Some(Target { conv_id, session })),
+        (None, None) if message_id.is_none() => Some(None),
+        (Some(conv_id), Some(session)) => Some(Some(Target {
+            conv_id,
+            session,
+            message_id,
+            message_seq,
+        })),
         _ => None,
     }
 }
@@ -421,16 +456,35 @@ mod tests {
 
     #[test]
     fn activation_urls_round_trip() {
-        let target = Target { conv_id: "6ae4331a-e649-4f6a-95e5-8422dfe4ba80".into(), session: 42 };
+        let target = Target {
+            conv_id: "6ae4331a-e649-4f6a-95e5-8422dfe4ba80".into(),
+            session: 42,
+            message_id: None,
+            message_seq: None,
+        };
         let parsed = parse_activation_url(&activation_url(Some(&target))).unwrap().unwrap();
         assert_eq!(parsed.conv_id, target.conv_id);
         assert_eq!(parsed.session, target.session);
+        assert_eq!(parsed.message_id, None);
+        assert_eq!(parsed.message_seq, None);
+
+        let reminder = Target {
+            conv_id: "6ae4331a-e649-4f6a-95e5-8422dfe4ba80".into(),
+            session: 42,
+            message_id: Some("9f1c2e34-1234-4a56-8b78-90abcdef1234".into()),
+            message_seq: Some(19),
+        };
+        let parsed_rem = parse_activation_url(&activation_url(Some(&reminder))).unwrap().unwrap();
+        assert_eq!(parsed_rem.conv_id, reminder.conv_id);
+        assert_eq!(parsed_rem.session, reminder.session);
+        assert_eq!(parsed_rem.message_id, reminder.message_id);
+        assert_eq!(parsed_rem.message_seq, reminder.message_seq);
         assert!(matches!(parse_activation_url(&activation_url(None)), Some(None)));
     }
 
     #[test]
     fn rejects_invalid_activation_urls() {
-        for raw in ["", "https://open", "chat-native://other", "chat-native://open/path", "chat-native://open?conv=bad&session=1", "chat-native://open?session=1", "chat-native://open?session=x", "chat-native://open?session=1&session=2", "chat-native://open?extra=1", "chat-native://open#fragment", "chat-native://user@open"] {
+        for raw in ["", "https://open", "chat-native://other", "chat-native://open/path", "chat-native://open?conv=bad&session=1", "chat-native://open?session=1", "chat-native://open?session=x", "chat-native://open?session=1&session=2", "chat-native://open?extra=1", "chat-native://open#fragment", "chat-native://user@open", "chat-native://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&mid=bad", "chat-native://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&seq=5", "chat-native://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&mid=9f1c2e34-1234-4a56-8b78-90abcdef1234&seq=0"] {
             assert!(parse_activation_url(raw).is_none(), "{raw}");
         }
     }

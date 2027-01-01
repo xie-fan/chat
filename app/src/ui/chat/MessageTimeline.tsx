@@ -6,6 +6,7 @@ import {
   clearSupervisorActivity,
   isOwnMessage,
   isPersonalAgentActiveDm,
+  isPersonalAgentDm,
   personalAgentAccountKeyOf,
   replyPreview,
   resolveEffectiveHostRole,
@@ -160,6 +161,7 @@ const MessageTimeline = memo(
     const meId = useAppSelector((s) => s.me?.id);
     const paAccountKey = personalAgentAccountKeyOf(getServer(), meId);
     const personalAgent = useAppSelector((s) => selectPersonalAgent(s, paAccountKey));
+    const isPaDm = isPersonalAgentDm(personalAgent, conv.id);
     const allowPaRetry = personalAgent == null || isPersonalAgentActiveDm(personalAgent, conv.id);
     const msgs = useAppSelector((s) => s.messages[conv.id] ?? EMPTY_MSGS);
     const hasMore = useAppSelector((s) => s.hasMore[conv.id] ?? false);
@@ -349,6 +351,29 @@ const MessageTimeline = memo(
       return map;
     }, [reedits]);
 
+    const paOpIndex = useMemo(() => {
+      const replyOpKeys = new Set<string>();
+      const eventReplyOpKeys = new Set<string>();
+      if (!isPaDm) return { replyOpKeys, eventReplyOpKeys };
+      for (const msgItem of displayMsgs) {
+        if (isTombstone(msgItem) || msgItem.forwarded_from) continue;
+        const t = msgItem.personal_agent_task;
+        if (!t) continue;
+        const key = `${t.task_id}:${t.operation_id ?? ""}`;
+        if (
+          t.link_source === "operation_reply" ||
+          t.link_source === "event_reply" ||
+          t.link_source === "task_reply"
+        ) {
+          replyOpKeys.add(key);
+        }
+        if (t.link_source === "event_reply") {
+          eventReplyOpKeys.add(key);
+        }
+      }
+      return { replyOpKeys, eventReplyOpKeys };
+    }, [isPaDm, displayMsgs]);
+
     const { loadingMore, loadMore, fetchRangeForJump } = useChatPagination(conv.id, conv.last_seq);
 
     const bottomStickKey = `${matchedRuns.trailing.length}:${activeStep?.ts ?? ""}:${activeStep?.phase ?? ""}:${activeStep?.label ?? ""}:${activeStep?.is_error ? 1 : 0}:${localApprovals.length}:${typing?.ts ?? ""}`;
@@ -358,6 +383,7 @@ const MessageTimeline = memo(
       headerRef,
       listRef,
       virtualizer,
+      measureRow,
       totalSize,
       scrollMargin,
       flashId,
@@ -514,12 +540,26 @@ const MessageTimeline = memo(
                 !prev ||
                 new Date(m.created_at).getTime() - new Date(prev.created_at).getTime() > 300000;
               const msSelected = msMode && !!ms?.ids.has(m.id);
+              const paTask =
+                isPaDm && !isTombstone(m) && !m.forwarded_from ? m.personal_agent_task : null;
+              const paOpKey = paTask ? `${paTask.task_id}:${paTask.operation_id ?? ""}` : "";
+              const suppressPaTaskCard =
+                !paTask ||
+                paTask.link_source === "artifact_message" ||
+                ((paTask.link_source === "operation_source" ||
+                  paTask.link_source === "task_source") &&
+                  paOpIndex.replyOpKeys.has(paOpKey));
+              const hasSiblingPaEventReply = Boolean(
+                paTask &&
+                  paTask.link_source === "operation_reply" &&
+                  paOpIndex.eventReplyOpKeys.has(paOpKey),
+              );
 
               return (
                 <div
                   key={vItem.key}
                   data-index={i}
-                  ref={virtualizer.measureElement}
+                  ref={measureRow}
                   style={{
                     position: "absolute",
                     top: 0,
@@ -548,7 +588,10 @@ const MessageTimeline = memo(
                     isVisitActive={isVisitActive}
                     isSupervisorMsg={isSupervisorMsg}
                     isSupervisorSender={isSupervisorSender}
+                    isPersonalAgentDm={isPaDm}
                     isPersonalAgentActiveDm={allowPaRetry}
+                    suppressPaTaskCard={suppressPaTaskCard}
+                    hasSiblingPaEventReply={hasSiblingPaEventReply}
                     reeditEntry={isTombstone(m) ? freshReeditMap.get(m.id) : undefined}
                     recalledUrl={m.attachment ? reuseUrls[m.attachment.id] : undefined}
                     members={members}

@@ -23,4 +23,14 @@ class NotificationTapAuthTest {
     assertFalse(NotificationTapAuth.matches(key, "abc", "def", foreign))
     assertFalse(NotificationTapAuth.matches(key, "abc", "def", truncated))
   }
+
+  @Test
+  fun tokenAuthenticatesExactMessageIdWhenPresent() {
+    val token = NotificationTapAuth.tag(key, "conv-1", "acct-1", "msg-1")
+    assertTrue(NotificationTapAuth.matches(key, "conv-1", "acct-1", token, "msg-1"))
+    assertFalse(NotificationTapAuth.matches(key, "conv-1", "acct-1", token, "msg-2"))
+    assertFalse(NotificationTapAuth.matches(key, "conv-1", "acct-1", token, null))
+    val plain = NotificationTapAuth.tag(key, "conv-1", "acct-1")
+    assertFalse(NotificationTapAuth.matches(key, "conv-1", "acct-1", plain, "msg-1"))
+  }
 }

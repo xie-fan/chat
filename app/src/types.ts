@@ -211,8 +211,12 @@ export interface MessageView {
   supervisor_approval?: SupervisorApprovalView | null;
   /** 可选结构化 AI 执行上下文（项目/身份/模型/思考/权限/引用消息/组合批次） */
   ai_context?: AiContext | null;
+  /** 个人 Agent 私聊消息的轻量任务/当轮状态标志（展开时按需请求详情；旧服务端/普通消息缺省） */
+  personal_agent_task?: PersonalAgentMessageStatusView | null;
   /** 个人 Agent 失败提示消息对应的可重试输入 ID（仅当前主人唯一 DM 有效；非空时显示原地重试入口） */
   personal_agent_retry_input_id?: string | null;
+  /** 服务端统一在场/静默判定标记：true 时入库、更新会话与已读同步照常，但所有端抑制本地提醒 */
+  notify_silent?: boolean;
   /** 仅客户端：本地发送/回声绑定用 client_msg_id */
   client_msg_id?: string | null;
   /** 仅客户端：离线主管回复同步状态 */
@@ -409,6 +413,35 @@ export type WsOut =
       run_id: string;
       seq: number;
       event: unknown;
+    }
+  | {
+      type: "personal_agent_reminder";
+      conversation_id: string;
+      message_id: string;
+      message_seq: number;
+      task_id: string;
+      operation_id?: string | null;
+      event_id: string;
+      host_id: string;
+      machine_id: string;
+      title: string;
+      summary: string;
+      reason: string;
+      reminded_at: string;
+    }
+  | {
+      type: "personal_agent_task_updated";
+      conversation_id: string;
+      task_id: string;
+      task_status: string;
+      cancel_requested: boolean;
+      message_ids: string[];
+      message_updates?: PersonalAgentMessageStatusUpdate[];
+      operation_id?: string | null;
+      operation_status?: string | null;
+      approval_status?: string | null;
+      artifact_count: number;
+      updated_at: string;
     }
   | {
       type: "error";
@@ -1793,4 +1826,188 @@ export interface RetryInputResp {
   input_id: string;
   seq: number;
   status: string;
+}
+
+export interface PersonalAgentMessageStatusUpdate {
+  message_id: string;
+  status: string;
+  approval_pending: boolean;
+  can_cancel: boolean;
+  can_approve: boolean;
+  can_reject: boolean;
+  artifact_count: number;
+}
+
+export interface PersonalAgentMessageStatusView {
+  task_id: string;
+  operation_id?: string | null;
+  event_id?: string | null;
+  link_source: string;
+  task_kind: string;
+  executor: string;
+  status: string;
+  task_status: string;
+  cancel_requested: boolean;
+  has_detail: boolean;
+  has_instruction: boolean;
+  has_result: boolean;
+  artifact_count: number;
+  approval_pending: boolean;
+  approval_id?: string | null;
+  approval_callback_supported: boolean;
+  can_cancel: boolean;
+  can_approve: boolean;
+  can_reject: boolean;
+}
+
+export interface TaskAttachmentView {
+  attachment_id: string;
+  available: boolean;
+  file_name?: string | null;
+  mime?: string | null;
+  size?: number | null;
+}
+
+export interface TaskArtifactView {
+  artifact_id: string;
+  attachment_id: string;
+  message_id?: string | null;
+  task_id: string;
+  operation_id?: string | null;
+  event_id?: string | null;
+  source: string;
+  source_path?: string | null;
+  available: boolean;
+  file_name?: string | null;
+  mime?: string | null;
+  size?: number | null;
+  width?: number | null;
+  height?: number | null;
+  has_thumb: boolean;
+  created_at: string;
+}
+
+export interface MessageDetailTargetView {
+  host_id: string;
+  host_name: string;
+  host_online: boolean;
+  host_authorized: boolean;
+  project_id?: string | null;
+  project_name?: string | null;
+  native_project_id?: string | null;
+  work_dir: string;
+  native_session_id?: string | null;
+  native_turn_id?: string | null;
+  is_child_session?: boolean;
+  child_conversation_id?: string | null;
+}
+
+export interface MessageDetailApprovalView {
+  required: boolean;
+  id?: string | null;
+  status?: string | null;
+  decided_at?: string | null;
+  callback_supported: boolean;
+  native_ui_required: boolean;
+  advice?: string | null;
+}
+
+export interface MessageDetailOperationView {
+  id: string;
+  seq: number;
+  kind: string;
+  tool_name: string;
+  status: string;
+  dispatch_state: string;
+  queued_while_offline: boolean;
+  verbatim: boolean;
+  source_message_id?: string | null;
+  reply_message_id?: string | null;
+  source_recalled?: boolean;
+  instruction: string;
+  delivered_instruction?: string | null;
+  delivered_instruction_truncated?: boolean;
+  delivered_attachments: unknown;
+  params: Record<string, unknown>;
+  attachments: TaskAttachmentView[];
+  approval: MessageDetailApprovalView;
+  reconcile_status?: string | null;
+  reconcile_reason?: string | null;
+  receipt_status?: string | null;
+  receipt_at?: string | null;
+  result_summary?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MessageDetailEventView {
+  id: string;
+  external_event_id: string;
+  kind: string;
+  summary: string;
+  content: string;
+  text_status: "full" | "truncated" | "summary_only" | (string & {});
+  content_truncated: boolean;
+  content_chars: number;
+  not_started?: boolean;
+  reason_code?: string | null;
+  occurred_at: string;
+}
+
+export interface MessageDetailActionsView {
+  can_cancel: boolean;
+  can_approve: boolean;
+  can_reject: boolean;
+  cancel_target_op_id?: string | null;
+  approval_id?: string | null;
+  approval_op_id?: string | null;
+  approval_callback_supported: boolean;
+  native_ui_required: boolean;
+  disabled_reason?: string | null;
+}
+
+export interface MessageTaskDetailView {
+  message_id: string;
+  conversation_id: string;
+  link_source: string;
+  task_id: string;
+  task_kind: string;
+  executor: string;
+  title: string;
+  status: string;
+  task_status: string;
+  approval_pending: boolean;
+  cancel_requested: boolean;
+  target: MessageDetailTargetView;
+  operation?: MessageDetailOperationView | null;
+  event?: MessageDetailEventView | null;
+  artifacts: TaskArtifactView[];
+  task_artifact_count: number;
+  actions: MessageDetailActionsView;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ClientTaskActionReq {
+  action: "cancel" | "approve" | "reject";
+  operation_id?: string;
+  approval_id?: string;
+  client_op_id?: string;
+  reason?: string;
+}
+
+export interface OperateTaskResp {
+  task: {
+    id: string;
+    status: string;
+    cancel_requested: boolean;
+    updated_at: string;
+  };
+  operation: {
+    id: string;
+    status: string;
+    approval_status?: string | null;
+    updated_at: string;
+  };
+  replayed: boolean;
 }

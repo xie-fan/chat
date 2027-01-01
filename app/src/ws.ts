@@ -25,9 +25,14 @@ import {
 import { isLocalSupervisorDm } from "./acpHost";
 import { accountBinding, latestPresence } from "./stores/harnessSlice";
 import { hostBridge, type StagedAttachmentPayload } from "./hostBridge";
-import { messageLine, notifyIncoming } from "./notify";
+import {
+  isAndroidNotifyShell,
+  messageLine,
+  notifyIncoming,
+  type NotificationJump,
+} from "./notify";
 import { clearReuseOnAck, failReuseSend } from "./drafts";
-import { kickReasonKey } from "./servers";
+import { accountIdOf, kickReasonKey } from "./servers";
 import {
   type AppState,
   absorbAvatarUsers,
@@ -52,12 +57,14 @@ import {
   getState,
   isNewerPersonalAgentView,
   isOwnMessage,
+  isPersonalAgentEnabled,
   isViewing,
   mergeConversationLists,
   personalAgentAccountKeyOf,
   pushToast,
   replyPreview,
   resolveAck,
+  selectPersonalAgent,
   setState,
   shouldNotify,
   sortHarnessMachines,
@@ -418,6 +425,8 @@ export function stopWs() {
   hostGrantsLatestReqGenById.clear();
   personalAgentAppliedGen = ++personalAgentReqGen;
   personalAgentInflight = null;
+  paTaskBridge?.reset(true);
+  pendingMeSection = null;
   closePersonalAgentChannel();
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
@@ -1587,6 +1596,7 @@ async function afterOpen(sock: WebSocket | null, gen: number) {
     Object.keys(s.messages),
     (conv) => s.messages[conv] ?? [],
   );
+  paTaskBridge?.reset(false);
   for (const conv of syncedConvs) {
     // seq 同步只补新消息；离线期间的编辑/删除/reaction 要靠按 id 回刷缓存补齐
     void refreshCachedMessages(conv, gen);
@@ -1613,11 +1623,24 @@ async function refreshCachedMessages(convId: string, gen: number) {
     .map((m) => m.id);
   for (let i = 0; i < ids.length; i += 100) {
     if (stopped || gen !== wsGen || gen !== session()) return;
+    const beforeSeq = paTaskBridge?.seq() ?? 0;
     try {
       const p = await msgs.refresh(convId, ids.slice(i, i + 100));
       if (stopped || gen !== wsGen || gen !== session()) return;
       if (!getState().messages[convId]) return;
-      setState((cur) => applyRefreshed(cur, convId, p.messages));
+      setState((cur) => {
+        const safe = paTaskBridge ? paTaskBridge.preserveNewer(cur.messages[convId], p.messages, beforeSeq) : p.messages;
+        const patch = applyRefreshed(cur, convId, safe);
+        if (cur.personalAgent?.dm_id !== convId) return patch;
+        return {
+          ...patch,
+          personalAgentTaskEvent: {
+            seq: (cur.personalAgentTaskEvent?.seq ?? 0) + 1,
+            convId,
+            messageIds: safe.map((m) => m.id),
+          },
+        };
+      });
     } catch (e) {
       if (stopped || gen !== wsGen || gen !== session()) return;
       let inaccessible = e instanceof ApiError && e.status === 403;
@@ -1760,7 +1783,27 @@ function dispatch(f: WsOut) {
     case "message_updated":
     case "message_deleted":
     case "reaction_update":
-      setState((cur) => applyUpdatedMessage(cur, f.message));
+      setState((cur) => {
+        const patch = applyUpdatedMessage(cur, f.message);
+        if (f.type === "message_deleted" && cur.personalAgent?.dm_id === f.conversation_id) {
+          return {
+            ...patch,
+            personalAgentTaskEvent: {
+              seq: (cur.personalAgentTaskEvent?.seq ?? 0) + 1,
+              convId: f.conversation_id,
+              messageIds: [f.message.id],
+              recalled: true,
+            },
+          };
+        }
+        return patch;
+      });
+      break;
+    case "personal_agent_task_updated":
+      runPaBridge((b, alive) => b.onTaskUpdated(f, alive));
+      break;
+    case "personal_agent_reminder":
+      runPaBridge((b, alive) => b.onReminder(f, alive));
       break;
     case "preference_updated": {
       // 偏好只发本人连接：直接按 conversation_id 合并；本地不认识该会话时拉目录兜底
@@ -2119,11 +2162,19 @@ function onMessage(m: MessageView) {
   if (!known) void refreshCatalogs().catch((e) => console.warn("refresh failed", e));
   // 当前打开且在前台的会话收到别人消息 → 上报已读
   if (isActive && !mine) sendRead(m.conversation_id, m.seq);
-  // 最小应用内提示：静音会话被抑制（@我 除外）；点击打开会话
   const cur = getState();
   const existed = (s.messages[m.conversation_id] ?? []).some((x) => x.id === m.id)
     || s.conversations.some((c) => c.last_message?.id === m.id);
-  if (!existed && shouldNotify(cur, m)) {
+  if (existed || m.notify_silent) return;
+  const fg = inForeground();
+  const markFg = () => {
+    if (fg && !isAndroidNotifyShell() && cur.me) {
+      paTaskBridge?.markNotice(accountIdOf(getServer(), cur.me.id), [`msg:${m.id}`]);
+    }
+  };
+  if (isActive && !mine) markFg();
+  if (shouldNotify(cur, m)) {
+    markFg();
     const c = cur.conversations.find((x) => x.id === m.conversation_id);
     const tag = cur.me && m.mentions.includes(cur.me.id) ? "[有人@我] " : "";
     pushToast({
@@ -2132,8 +2183,8 @@ function onMessage(m: MessageView) {
       text: `${tag}${messageLine(m)}`,
     });
   }
-  // P1-1 系统通知：窗口不在前台时弹出（与 toast 共用 !existed 去重；开关/权限/静音在内部判定）
-  if (!existed) void notifyIncoming(cur, m, openConversation);
+  // P1-1 系统通知：窗口不在前台时弹出（与 toast 共用 !existed 去重；开关/权限/静音/跨页去重在内部判定）
+  void notifyIncoming(cur, m, openConversationFromNotification);
 }
 
 async function refreshByWhat(what: string) {
@@ -2656,11 +2707,17 @@ export function openConversation(id: string) {
   markConversationRead(c);
 }
 
-export function openConversationFromNotification(id: string) {
+export function openConversationFromNotification(id: string, jump?: NotificationJump) {
   const known = getState().conversations.some((c) => c.id === id);
   const sess = session();
   pendingNotificationRead = { id, session: sess, minCatalogGen: known ? appliedGen.conversations : domainGen + 1 };
-  setState({ activeConv: id, tab: "chats" });
+  setState({
+    activeConv: id,
+    tab: "chats",
+    ...(jump?.messageId
+      ? { pendingJump: { convId: id, messageId: jump.messageId, seq: jump.seq ?? 0 } }
+      : {}),
+  });
   if (!known && catalogStartedSession === sess) {
     // 新群的通知可能先于 invalidate 到达，重新确认一次目录。
     void refreshByWhat("conversations");
@@ -2745,7 +2802,24 @@ export async function refreshHarnessMachines(): Promise<void> {
   });
 }
 
+let pendingMeSection: { id: string; seq: number } | null = null;
+let meSectionSeq = 0;
+
+export function takePendingMeSection(): { id: string; seq: number } | null {
+  const next = pendingMeSection;
+  pendingMeSection = null;
+  return next;
+}
+
 export function openHarnessMachine(id: string) {
+  const cur = getState();
+  const pa = selectPersonalAgent(cur, currentPersonalAgentAccountKey());
+  if (isPersonalAgentEnabled(pa)) {
+    pendingMeSection = { id: "machine-history", seq: ++meSectionSeq };
+    setState({ tab: "me", activeHarnessMachineId: id });
+    window.dispatchEvent?.(new Event("chat:me-section"));
+    return;
+  }
   setState({ tab: "tasks", activeHarnessMachineId: id });
 }
 
@@ -2767,6 +2841,58 @@ export async function updateHarnessMachine(
 }
 
 // ---------- 个人 Agent（M1）轻量状态同步 ----------
+
+export interface PaTaskWsBridge {
+  onTaskUpdated: (
+    f: Extract<WsOut, { type: "personal_agent_task_updated" }>,
+    isCurrent: () => boolean,
+  ) => void;
+  onReminder: (
+    f: Extract<WsOut, { type: "personal_agent_reminder" }>,
+    isCurrent: () => boolean,
+  ) => void;
+  markNotice: (accountKey: string | null, keys: string[]) => void;
+  preserveNewer: (
+    cached: MessageView[] | undefined,
+    incoming: MessageView[],
+    beforeSeq: number,
+  ) => MessageView[];
+  seq: () => number;
+  reset: (full: boolean) => void;
+}
+let paTaskBridge: PaTaskWsBridge | null = null;
+export function setPaTaskWsBridge(b: PaTaskWsBridge | null): void {
+  paTaskBridge = b;
+}
+
+function runPaBridge(fn: (b: PaTaskWsBridge, alive: () => boolean) => void) {
+  const gen = wsGen;
+  const alive = () => !stopped && gen === wsGen && gen === session();
+  if (paTaskBridge) {
+    fn(paTaskBridge, alive);
+  } else {
+    void import("./personalAgentTaskSync").then((m) => {
+      m.installPaTaskWsBridge();
+      if (alive() && paTaskBridge) fn(paTaskBridge, alive);
+    });
+  }
+}
+
+function commitPersonalAgent(accountKey: string, view: PersonalAgentView, bumpRevision?: boolean) {
+  setState((s) => ({
+    personalAgent: view,
+    personalAgentAccountKey: accountKey,
+    personalAgentStatus: "ready",
+    personalAgentError: "",
+    ...(bumpRevision ? { personalAgentRevision: s.personalAgentRevision + 1 } : {}),
+  }));
+  if (!isPersonalAgentEnabled(view) || getState().tab !== "tasks") return;
+  const dmId = view.dm_id!;
+  const c = getState().conversations.find((x) => x.id === dmId);
+  setState({ tab: "chats", activeConv: dmId });
+  if (c && inForeground()) markConversationRead(c);
+  if (!c) void refreshCatalogs().catch(() => {});
+}
 
 const PA_SYNC_CHANNEL = "chat:personal_agent";
 let personalAgentReqGen = 0;
@@ -2795,12 +2921,7 @@ function openPersonalAgentChannel() {
       const curView = cur.personalAgentAccountKey === curKey ? cur.personalAgent : null;
       if (cur.personalAgentStatus === "ready" && !isNewerPersonalAgentView(curView, data.view)) return;
       personalAgentAppliedGen = ++personalAgentReqGen;
-      setState({
-        personalAgent: data.view,
-        personalAgentAccountKey: curKey,
-        personalAgentStatus: "ready",
-        personalAgentError: "",
-      });
+      commitPersonalAgent(curKey, data.view);
     };
     personalAgentChannel = ch;
   } catch {}
@@ -2836,13 +2957,7 @@ export function applyPersonalAgentView(
   if (!accountKey) return;
   personalAgentAppliedGen = ++personalAgentReqGen;
   personalAgentInflight = null;
-  setState((s) => ({
-    personalAgent: view,
-    personalAgentAccountKey: accountKey,
-    personalAgentStatus: "ready",
-    personalAgentError: "",
-    ...(opts?.bumpRevision ? { personalAgentRevision: s.personalAgentRevision + 1 } : {}),
-  }));
+  commitPersonalAgent(accountKey, view, opts?.bumpRevision);
   if (opts?.broadcast !== false) broadcastPersonalAgentView(accountKey, view);
 }
 
@@ -2895,13 +3010,7 @@ export async function refreshPersonalAgent(opts?: {
         return null;
       }
       personalAgentAppliedGen = reqGen;
-      setState((s) => ({
-        personalAgent: view,
-        personalAgentAccountKey: accountKey,
-        personalAgentStatus: "ready",
-        personalAgentError: "",
-        ...(opts?.bumpRevision ? { personalAgentRevision: s.personalAgentRevision + 1 } : {}),
-      }));
+      commitPersonalAgent(accountKey, view, opts?.bumpRevision);
       return view;
     } catch (e) {
       if (

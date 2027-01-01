@@ -1,14 +1,18 @@
 import { bindStyles } from "../../styles/cx";
 import styles from "./ConvList.module.css";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { convs } from "../../api";
+import { convs, getServer } from "../../api";
 import { useShallow } from "zustand/react/shallow";
 import {
   applyPrefUpdate,
   convAvatarText,
   convTitle,
   isMuted,
+  isPersonalAgentActiveDm,
+  isPersonalAgentDm,
   isPinned,
+  personalAgentAccountKeyOf,
+  selectPersonalAgent,
   setState,
   shallowEqual,
   sortConversations,
@@ -57,6 +61,8 @@ const ConvList = memo(function ConvList({ inert = false }: { inert?: boolean }) 
   const activeConv = useAppSelector((s) => s.activeConv);
   const online = useAppSelector((s) => s.online);
   const typingMap = useAppSelector((s) => s.typing);
+  const paAccountKey = personalAgentAccountKeyOf(getServer(), meId);
+  const personalAgent = useAppSelector((s) => selectPersonalAgent(s, paAccountKey));
   // 忽略当前激活会话的草稿变化（convPreview 对 active 会话隐藏草稿）
   const inactiveDrafts = useAppSelector(
     (s) => {
@@ -77,7 +83,10 @@ const ConvList = memo(function ConvList({ inert = false }: { inert?: boolean }) 
   const chats = useMemo(() => sortConversations(conversations), [conversations]);
 
   const list = chats.filter((c) => {
-    const title = convTitle(c, meId);
+    const title =
+      isPersonalAgentDm(personalAgent, c.id) && personalAgent?.display_name
+        ? personalAgent.display_name
+        : convTitle(c, meId);
     return !q.trim() || title.toLowerCase().includes(q.trim().toLowerCase());
   });
 
@@ -170,7 +179,10 @@ const ConvList = memo(function ConvList({ inert = false }: { inert?: boolean }) 
             />
           )}
           {list.map((c) => {
-            const title = convTitle(c, meId);
+            const isPa = isPersonalAgentDm(personalAgent, c.id);
+            const isPaActive = isPersonalAgentActiveDm(personalAgent, c.id);
+            const title =
+              isPa && personalAgent?.display_name ? personalAgent.display_name : convTitle(c, meId);
             const peerOnline = c.kind === "dm" && c.peer && online[c.peer.id];
             const typing = typingMap[c.id];
             const typingFresh = typing && Date.now() - typing.ts < 5000;
@@ -208,7 +220,16 @@ const ConvList = memo(function ConvList({ inert = false }: { inert?: boolean }) 
                   </button>
                 }
               >
-                {c.kind === "dm" && c.peer && !c.peer.is_bot ? (
+                {isPa && c.peer ? (
+                  <Avatar
+                    userId={c.peer.id}
+                    name={title}
+                    avatarVersion={c.peer.avatar_version}
+                    hasAvatar={c.peer.has_avatar}
+                  >
+                    {isPaActive && wsReady && <i className={cx("online-dot")} />}
+                  </Avatar>
+                ) : c.kind === "dm" && c.peer && !c.peer.is_bot ? (
                   <Avatar
                     userId={c.peer.id}
                     name={c.peer.display_name}
@@ -242,7 +263,12 @@ const ConvList = memo(function ConvList({ inert = false }: { inert?: boolean }) 
                       </span>
                     )}
                     <span className={cx("conv-title")}>{title}</span>
-                    {c.kind === "dm" && isSupervisorUser(c.peer) && (
+                    {isPa && (
+                      <span className={cx("sup-inline-badge")} data-testid="pa-conv-badge">
+                        个人 Agent
+                      </span>
+                    )}
+                    {!isPa && c.kind === "dm" && isSupervisorUser(c.peer) && (
                       <span className={cx("sup-inline-badge")}>主管</span>
                     )}
                     {muted && (

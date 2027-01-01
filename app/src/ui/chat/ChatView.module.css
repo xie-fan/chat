@@ -929,14 +929,61 @@ button:global(.icon-btn).chat-head-btn { flex: 0 0 auto; width: auto; height: 32
   color: var(--text-muted, var(--muted));
 }
 .chat-head .chat-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.chat-head .chat-title :global(.sup-inline-badge) {
+  margin-left: 0;
+  white-space: nowrap;
+}
+.chat-title-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+.pa-badge-prefix {
+  display: inline;
+}
+.gi-pa-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  margin: 10px 0 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-subtle, var(--bg));
+  color: var(--text-main);
+  text-align: left;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.gi-pa-entry:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-ring);
+}
+.gi-pa-entry-act {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-fg);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .chat-head .chat-status {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.chat-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
 }
 .chat-head-btn {
   display: inline-flex;
@@ -1513,10 +1560,18 @@ button.msg-file:focus-visible,
   border-color: rgba(255, 255, 255, 0.22);
 }
 
+@media (max-width: 520px) {
+  .chat-head { padding: 0 10px 0 6px; gap: 6px; }
+  .chat-head > :global(.chat-back) { width: 36px; height: 36px; }
+}
 @container chat-head (max-width: 520px) {
-  .chat-head { padding: 0 10px; gap: 6px; }
-  .chat-head-btn { padding: 6px 7px; }
+  .chat-head-actions { gap: 4px; }
+  button:global(.icon-btn).chat-head-btn { min-width: 36px; height: 36px; padding: 0 6px; }
   .chat-head-btn > span:not(.sup-head-badge) { display: none; }
+}
+@container chat-head (max-width: 400px) {
+  .chat-head .chat-title { gap: 4px; }
+  .pa-badge-prefix { display: none; }
 }
 @container msg-scroll (max-width: 560px) {
   .msg-scroll { padding: 14px 12px; }

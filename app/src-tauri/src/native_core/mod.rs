@@ -67,6 +67,9 @@ struct View {
     notify: bool,
     preview: bool,
     machine: Option<String>,
+    // 后台会话期间的通知与过期补提醒去重（切号/退出随 Session 重建自动清空）。
+    shown_reminders: HashSet<String>,
+    resolved_reminders: HashSet<String>,
     // 仅在托盘有消息到达的一小段时间内持有，合并写入后释放。
     dirty_snapshot: Option<Value>,
 }

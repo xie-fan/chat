@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { convs } from "../../api";
+import { convs, getServer } from "../../api";
 import { useShallow } from "zustand/react/shallow";
 import {
   absorbAvatarUsers,
@@ -8,7 +8,11 @@ import {
   convAvatarText,
   convTitle,
   isMuted,
+  isPersonalAgentActiveDm,
+  isPersonalAgentDm,
   isPinned,
+  personalAgentAccountKeyOf,
+  selectPersonalAgent,
   setState,
   useAppStore,
 } from "../../store";
@@ -29,6 +33,7 @@ import { BotIcon, CpuIcon, FolderSyncIcon, XIcon } from "../icons";
 import { isSupervisorUser } from "../supervisor/supervisorMeta";
 import AnnouncementEditor from "./AnnouncementEditor";
 import ConvMedia from "./ConvMedia";
+import { openPersonalAgentModelSettings } from "./personalAgentChat";
 import { bindStyles } from "../../styles/cx";
 import styles from "./ChatView.module.css";
 
@@ -46,9 +51,21 @@ export default function GroupInfo({
   /** V2 P3-1：文件与图片页签里点缩略图或文件条目 → 外层预览弹窗 */
   onPreview?: (att: AttachmentView, m?: MessageView) => void;
 }) {
-  const { me, friends, online } = useAppStore(
-    useShallow((s) => ({ me: s.me, friends: s.friends, online: s.online })),
+  const { me, friends, online, personalAgent, personalAgentAccountKey } = useAppStore(
+    useShallow((s) => ({
+      me: s.me,
+      friends: s.friends,
+      online: s.online,
+      personalAgent: s.personalAgent,
+      personalAgentAccountKey: s.personalAgentAccountKey,
+    })),
   );
+  const pa = selectPersonalAgent(
+    { personalAgent, personalAgentAccountKey },
+    personalAgentAccountKeyOf(getServer(), me?.id),
+  );
+  const isPaDm = isPersonalAgentDm(pa, conv.id);
+  const isPaActive = isPersonalAgentActiveDm(pa, conv.id);
   const panelRef = useRef<HTMLElement>(null);
   const isMobile = useMobileLayout();
   useSwipeBack({
@@ -71,7 +88,7 @@ export default function GroupInfo({
   const isOwner = detail?.owner_id === me?.id;
   const memberIds = new Set(detail?.members.map((m) => m.user.id));
   const invitable = friends.filter((f) => !memberIds.has(f.user.id));
-  const title = convTitle(conv, me?.id);
+  const title = isPaDm && pa?.display_name ? pa.display_name : convTitle(conv, me?.id);
   const pinned = isPinned(conv);
   const muted = isMuted(conv);
 
@@ -193,7 +210,14 @@ export default function GroupInfo({
       {tab === "info" && (
         <>
           <div className={cx("gi-profile")}>
-            {conv.kind === "dm" && conv.peer && !conv.peer.is_bot ? (
+            {isPaDm && conv.peer ? (
+              <Avatar
+                userId={conv.peer.id}
+                name={title}
+                avatarVersion={conv.peer.avatar_version}
+                hasAvatar={conv.peer.has_avatar}
+              />
+            ) : conv.kind === "dm" && conv.peer && !conv.peer.is_bot ? (
               <Avatar
                 userId={conv.peer.id}
                 name={conv.peer.display_name}
@@ -218,20 +242,25 @@ export default function GroupInfo({
             <div className={cx("grow")}>
               <div className={cx("gi-profile-title")}>
                 <span>{title}</span>
-                {conv.kind === "dm" && isSupervisorUser(conv.peer) && (
+                {isPaDm && <span className="sup-inline-badge">个人 Agent</span>}
+                {!isPaDm && conv.kind === "dm" && isSupervisorUser(conv.peer) && (
                   <span className="sup-inline-badge">主管</span>
                 )}
               </div>
               <div className={cx("muted")} style={{ fontSize: 12 }}>
-                {conv.kind === "self"
-                  ? "个人设备间同步文件与便签"
-                  : isGroup
-                    ? `${conv.member_count} 名成员`
-                    : isSupervisorUser(conv.peer)
-                      ? "机器主管"
-                      : conv.peer?.is_bot
-                        ? "机器人会话"
-                        : `@${conv.peer?.username ?? ""}`}
+                {isPaDm
+                  ? isPaActive
+                    ? "跨设备个人 Agent · 唯一私聊"
+                    : "个人 Agent · 已停用"
+                  : conv.kind === "self"
+                    ? "个人设备间同步文件与便签"
+                    : isGroup
+                      ? `${conv.member_count} 名成员`
+                      : isSupervisorUser(conv.peer)
+                        ? "机器主管"
+                        : conv.peer?.is_bot
+                          ? "机器人会话"
+                          : `@${conv.peer?.username ?? ""}`}
               </div>
             </div>
             {isGroup && detail && isOwner && !renaming && (
@@ -247,6 +276,25 @@ export default function GroupInfo({
               </button>
             )}
           </div>
+          {isPaDm && (
+            <button
+              type="button"
+              className={cx("gi-pa-entry")}
+              data-testid="gi-pa-settings-btn"
+              onClick={() => {
+                onClose();
+                openPersonalAgentModelSettings();
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 500, fontSize: 13 }}>个人 Agent 设置与模型</div>
+                <div className={cx("muted")} style={{ fontSize: 11 }}>
+                  修改昵称、头像、性格、默认 Harness 与模型
+                </div>
+              </div>
+              <span className={cx("gi-pa-entry-act")}>前往设置</span>
+            </button>
+          )}
           {isGroup && detail && renaming && (
             <div className={cx("gi-name")}>
               <div className={cx("row")}>

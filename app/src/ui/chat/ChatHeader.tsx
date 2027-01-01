@@ -1,10 +1,14 @@
 import { memo, useEffect, useState } from "react";
-import { convs } from "../../api";
+import { convs, getServer } from "../../api";
 import {
   convAvatarText,
   convTitle,
+  isPersonalAgentActiveDm,
+  isPersonalAgentDm,
+  isPersonalAgentEnabled,
+  personalAgentAccountKeyOf,
+  selectPersonalAgent,
   setState,
-  shallowEqual,
   useAppSelector,
 } from "../../store";
 import type {
@@ -24,11 +28,12 @@ import {
   SearchIcon,
   VideoIcon,
 } from "../icons";
-import { isSubagentActive, isSupervisorUser } from "../supervisor/supervisorMeta";
+import { isSupervisorUser } from "../supervisor/supervisorMeta";
 import AnnouncementBar from "./AnnouncementBar";
 import PinnedBar from "./PinnedBar";
 import { pushBackLayer } from "./backStack";
 import type { SupDrawerState } from "./chatTypes";
+import { openPersonalAgentModelSettings } from "./personalAgentChat";
 import { bindStyles } from "../../styles/cx";
 import styles from "./ChatView.module.css";
 
@@ -69,22 +74,20 @@ const ChatHeader = memo(function ChatHeader({
 }: ChatHeaderProps) {
   const meId = useAppSelector((s) => s.me?.id);
   const wsReady = useAppSelector((s) => s.wsReady);
+  const paAccountKey = personalAgentAccountKeyOf(getServer(), meId);
+  const personalAgent = useAppSelector((s) => selectPersonalAgent(s, paAccountKey));
+  const paEnabled = isPersonalAgentEnabled(personalAgent);
+  const isPaDm = isPersonalAgentDm(personalAgent, conv.id);
+  const isPaActive = isPersonalAgentActiveDm(personalAgent, conv.id);
+  const paHostLabel = useAppSelector((s) => {
+    if (!isPaActive) return "";
+    const linked = s.harnessMachines.filter((m) => m.online && m.host_id);
+    if (linked.length === 1) return `${linked[0].name}已连`;
+    if (linked.length > 1) return `${linked.length} 台电脑已连`;
+    return "";
+  });
   const peerId = conv.kind === "dm" ? conv.peer?.id : undefined;
   const peerOnline = useAppSelector((s) => (peerId ? !!s.online[peerId] : false));
-  const runStats = useAppSelector(
-    (s) => {
-      let total = 0;
-      let active = 0;
-      for (const r of s.subagentRuns) {
-        if (r.conversation_id === conv.id) {
-          total++;
-          if (isSubagentActive(r.status)) active++;
-        }
-      }
-      return { total, active };
-    },
-    shallowEqual,
-  );
 
   const [showSearch, setShowSearch] = useState(false);
   const [searchQ, setSearchQ] = useState("");
@@ -117,7 +120,8 @@ const ChatHeader = memo(function ChatHeader({
       .catch(() => setSearchRes([]));
   };
 
-  const title = convTitle(conv, meId);
+  const title =
+    isPaDm && personalAgent?.display_name ? personalAgent.display_name : convTitle(conv, meId);
 
   return (
     <>
@@ -130,7 +134,17 @@ const ChatHeader = memo(function ChatHeader({
         >
           <ChevronLeftIcon size={20} />
         </button>
-        {conv.kind === "dm" && conv.peer && !conv.peer.is_bot ? (
+        {isPaDm && conv.peer ? (
+          <Avatar
+            size="sm"
+            userId={conv.peer.id}
+            name={title}
+            avatarVersion={conv.peer.avatar_version}
+            hasAvatar={conv.peer.has_avatar}
+          >
+            {isPaActive && wsReady && <i className="online-dot" />}
+          </Avatar>
+        ) : conv.kind === "dm" && conv.peer && !conv.peer.is_bot ? (
           <Avatar
             size="sm"
             userId={conv.peer.id}
@@ -158,110 +172,141 @@ const ChatHeader = memo(function ChatHeader({
         )}
         <div className={cx("chat-head-main")}>
           <div className={cx("chat-title")}>
-            {title}
-            {conv.kind === "dm" && isSupervisorUser(conv.peer) && (
-              <span className="sup-inline-badge" style={{ marginLeft: 6 }}>
-                主管
+            <span className={cx("chat-title-text")}>{title}</span>
+            {isPaDm && (
+              <span className="sup-inline-badge" data-testid="pa-header-badge">
+                <span>
+                  <span className={cx("pa-badge-prefix")}>个人 </span>Agent
+                </span>
               </span>
+            )}
+            {!isPaDm && conv.kind === "dm" && isSupervisorUser(conv.peer) && (
+              <span className="sup-inline-badge">主管</span>
             )}
           </div>
           <div className={cx("chat-status")}>
-            {conv.kind === "self"
-              ? "在你的设备间同步消息与文件"
-              : conv.kind === "dm"
-                ? isSupervisorUser(conv.peer)
-                  ? isLocalSupDm && !wsReady
-                    ? "机器主管 · 本机离线直连（纯文本）"
-                    : peerOnline || isLocalSupDm
-                      ? isLocalSupDm
-                        ? "机器主管 · 本机在线"
-                        : "机器主管 · 在线"
-                      : "机器主管 · 离线"
-                  : conv.peer?.is_bot
-                    ? "机器人"
-                    : peerOnline
-                      ? "在线"
-                      : conv.peer?.last_seen_at
-                        ? `最后在线 ${new Date(conv.peer.last_seen_at).toLocaleString()}`
-                        : "离线"
-                : `${conv.member_count} 名成员`}
+            {isPaDm
+              ? isPaActive
+                ? wsReady
+                  ? paHostLabel
+                    ? `跨设备在线 · ${paHostLabel}`
+                    : "跨设备在线"
+                  : "离线 · 重连中"
+                : "个人 Agent · 已停用"
+              : conv.kind === "self"
+                ? "在你的设备间同步消息与文件"
+                : conv.kind === "dm"
+                  ? isSupervisorUser(conv.peer)
+                    ? isLocalSupDm && !wsReady
+                      ? "机器主管 · 本机离线直连（纯文本）"
+                      : peerOnline || isLocalSupDm
+                        ? isLocalSupDm
+                          ? "机器主管 · 本机在线"
+                          : "机器主管 · 在线"
+                        : "机器主管 · 离线"
+                    : conv.peer?.is_bot
+                      ? "机器人"
+                      : peerOnline
+                        ? "在线"
+                        : conv.peer?.last_seen_at
+                          ? `最后在线 ${new Date(conv.peer.last_seen_at).toLocaleString()}`
+                          : "离线"
+                  : `${conv.member_count} 名成员`}
           </div>
         </div>
 
-        {activeConvHasSupervisor && (
-          <>
+        <div className={cx("chat-head-actions")}>
+          {isPaDm && (
             <button
               type="button"
-              className={cx("icon-btn chat-head-btn sup-head-btn")}
-              title="查看推理记录"
-              data-testid="chat-subagents-btn"
-              onClick={() =>
-                onOpenSupDrawer({
-                  open: true,
-                  tab: "subagents",
-                  runId: null,
-                })
-              }
+              className={cx("icon-btn chat-head-btn")}
+              title="个人 Agent 设置与模型"
+              aria-label="个人 Agent 设置与模型"
+              data-testid="chat-pa-settings-btn"
+              onClick={openPersonalAgentModelSettings}
             >
-              <CpuIcon size={15} />
-              <span>推理记录</span>
-            </button>
-            {activeSupervisorHost && conv.kind === "dm" && (
-              <button
-                type="button"
-                className={cx("icon-btn chat-head-btn")}
-                title="内置 Agent 配置"
-                aria-label="内置 Agent 配置"
-                data-testid="chat-supervisor-config-btn"
-                onClick={onOpenSupConfig}
-              >
-                <GearIcon />
-              </button>
-            )}
-          </>
-        )}
-
-        {meetingBase &&
-          conv.kind !== "self" &&
-          !readonly &&
-          !(
-            conv.kind === "dm" &&
-            (conv.peer?.is_bot ||
-              conv.peer?.account_kind === "bot" ||
-              conv.peer?.account_kind === "supervisor" ||
-              Boolean(activeSupervisor))
-          ) && (
-            <button
-              type="button"
-              className={cx("icon-btn chat-head-btn chat-head-label-btn")}
-              title="发起会议"
-              aria-label="发起会议"
-              onClick={onStartMeeting}
-            >
-              <VideoIcon size={15} />
-              <span>发起会议</span>
+              <GearIcon />
             </button>
           )}
-        <button
-          className={cx("icon-btn chat-head-btn")}
-          title="搜索聊天记录"
-          aria-label="搜索聊天记录"
-          onClick={() => {
-            setShowSearch((v) => !v);
-            setSearchQ("");
-            setSearchRes(null);
-          }}
-        >
-          <SearchIcon size={16} />
-        </button>
-        <button
-          className={cx("icon-btn chat-head-btn")}
-          title={conv.kind === "group" ? "群聊信息" : "会话详情与文件"}
-          aria-label={conv.kind === "group" ? "群聊信息" : "会话详情与文件"}
-          onClick={onToggleInfo}
-        >
-          ⋯
-        </button>
+
+          {!isPaDm && activeConvHasSupervisor && (
+            <>
+              {!paEnabled && (
+                <button
+                  type="button"
+                  className={cx("icon-btn chat-head-btn sup-head-btn")}
+                  title="查看推理记录"
+                  data-testid="chat-subagents-btn"
+                  onClick={() =>
+                    onOpenSupDrawer({
+                      open: true,
+                      tab: "subagents",
+                      runId: null,
+                    })
+                  }
+                >
+                  <CpuIcon size={15} />
+                  <span>推理记录</span>
+                </button>
+              )}
+              {activeSupervisorHost && conv.kind === "dm" && (
+                <button
+                  type="button"
+                  className={cx("icon-btn chat-head-btn")}
+                  title="内置 Agent 配置"
+                  aria-label="内置 Agent 配置"
+                  data-testid="chat-supervisor-config-btn"
+                  onClick={onOpenSupConfig}
+                >
+                  <GearIcon />
+                </button>
+              )}
+            </>
+          )}
+
+          {meetingBase &&
+            !isPaDm &&
+            conv.kind !== "self" &&
+            !readonly &&
+            !(
+              conv.kind === "dm" &&
+              (conv.peer?.is_bot ||
+                conv.peer?.account_kind === "bot" ||
+                conv.peer?.account_kind === "supervisor" ||
+                Boolean(activeSupervisor))
+            ) && (
+              <button
+                type="button"
+                className={cx("icon-btn chat-head-btn chat-head-label-btn")}
+                title="发起会议"
+                aria-label="发起会议"
+                onClick={onStartMeeting}
+              >
+                <VideoIcon size={15} />
+                <span>发起会议</span>
+              </button>
+            )}
+          <button
+            className={cx("icon-btn chat-head-btn")}
+            title="搜索聊天记录"
+            aria-label="搜索聊天记录"
+            onClick={() => {
+              setShowSearch((v) => !v);
+              setSearchQ("");
+              setSearchRes(null);
+            }}
+          >
+            <SearchIcon size={16} />
+          </button>
+          <button
+            className={cx("icon-btn chat-head-btn")}
+            title={conv.kind === "group" ? "群聊信息" : "会话详情与文件"}
+            aria-label={conv.kind === "group" ? "群聊信息" : "会话详情与文件"}
+            onClick={onToggleInfo}
+          >
+            ⋯
+          </button>
+        </div>
       </header>
 
       {conv.kind === "group" && (

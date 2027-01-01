@@ -1,7 +1,13 @@
 import { useMemo, useState } from "react";
-import { auth, friends } from "../api";
+import { auth, friends, getServer } from "../api";
 import { useShallow } from "zustand/react/shallow";
-import { setState, useAppStore } from "../store";
+import {
+  isPersonalAgentUser,
+  personalAgentAccountKeyOf,
+  selectPersonalAgent,
+  setState,
+  useAppStore,
+} from "../store";
 import type { FriendView, UserPublic } from "../types";
 import { openConversation } from "../ws";
 import Avatar from "./Avatar";
@@ -83,13 +89,20 @@ export async function reloadContacts() {
 }
 
 export default function ContactsPanel() {
-  const { conversations, friends: friendList, requests, online } = useAppStore(
+  const { me, conversations, friends: friendList, requests, online, personalAgent, personalAgentAccountKey } = useAppStore(
     useShallow((s) => ({
+      me: s.me,
       conversations: s.conversations,
       friends: s.friends,
       requests: s.requests,
       online: s.online,
+      personalAgent: s.personalAgent,
+      personalAgentAccountKey: s.personalAgentAccountKey,
     })),
+  );
+  const pa = selectPersonalAgent(
+    { personalAgent, personalAgentAccountKey },
+    personalAgentAccountKeyOf(getServer(), me?.id),
   );
   const [q, setQ] = useState("");
   const [results, setResults] = useState<UserPublic[] | null>(null);
@@ -285,45 +298,54 @@ export default function ContactsPanel() {
                   </div>
                   {g.friends.map((f) => {
                     const u = f.user;
+                    const isPaUser = isPersonalAgentUser(pa, u.id);
                     return (
                       <div className={cx("row contact-row-card")} key={u.id}>
                         <Avatar
                           userId={u.id}
-                          name={u.display_name}
+                          name={isPaUser && pa?.display_name ? pa.display_name : u.display_name}
                           avatarVersion={u.avatar_version}
                           hasAvatar={u.has_avatar}
                         >
                           {online[u.id] && <i className={cx("online-dot")} />}
                         </Avatar>
                         <div className={cx("contact-meta")}>
-                          <div className={cx("contact-name")}>{u.display_name}</div>
+                          <div className={cx("contact-name")}>
+                            {isPaUser && pa?.display_name ? pa.display_name : u.display_name}
+                          </div>
                           <div className={cx("contact-sub muted")}>
                             @{u.username} ·{" "}
-                            {isSupervisorUser(u)
-                              ? online[u.id]
-                                ? "机器主管 · 在线"
-                                : "机器主管 · 离线"
-                              : u.is_bot
-                                ? "机器人"
-                                : online[u.id]
-                                  ? "在线"
-                                  : "离线"}
+                            {isPaUser
+                              ? pa?.enabled
+                                ? "个人 Agent"
+                                : "个人 Agent · 已停用"
+                              : isSupervisorUser(u)
+                                ? online[u.id]
+                                  ? "机器主管 · 在线"
+                                  : "机器主管 · 离线"
+                                : u.is_bot
+                                  ? "机器人"
+                                  : online[u.id]
+                                    ? "在线"
+                                    : "离线"}
                           </div>
                         </div>
                         <div className={cx("contact-row-ops")}>
                           <button className={cx("primary contact-dm-btn")} onClick={() => openDm(u)}>
                             发消息
                           </button>
-                          <button
-                            type="button"
-                            className={cx("danger contact-del-btn")}
-                            title="删除好友"
-                            aria-label={`删除好友 ${u.display_name}`}
-                            onClick={() => removeFriend(u)}
-                          >
-                            <TrashIcon size={14} />
-                            <span className={cx("contact-del-txt")}>删除</span>
-                          </button>
+                          {!isPaUser && (
+                            <button
+                              type="button"
+                              className={cx("danger contact-del-btn")}
+                              title="删除好友"
+                              aria-label={`删除好友 ${u.display_name}`}
+                              onClick={() => removeFriend(u)}
+                            >
+                              <TrashIcon size={14} />
+                              <span className={cx("contact-del-txt")}>删除</span>
+                            </button>
+                          )}
                         </div>
                       </div>
                     );

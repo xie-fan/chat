@@ -13,7 +13,7 @@ import {
   useAppStore,
 } from "../../store";
 import { readThemeChoice } from "../../theme";
-import { stopWs } from "../../ws";
+import { stopWs, takePendingMeSection } from "../../ws";
 import Avatar from "../Avatar";
 import { LazyFallback } from "../ChunkErrorBoundary";
 import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
@@ -47,9 +47,23 @@ export default function MePanel() {
   const paSettingsJump = useAppSelector((s) => s.personalAgentSettingsJump);
   const accountKey = personalAgentAccountKeyOf(getServer(), me?.id);
   const personalAgent = useAppSelector((s) => selectPersonalAgent(s, accountKey));
-  const [jumpTarget, setJumpTarget] = useState<{ id: string; seq: number } | null>(() =>
-    paSettingsJump > 0 ? { id: "personal-agent", seq: paSettingsJump } : null,
-  );
+  const [jumpTarget, setJumpTarget] = useState<{ id: string; seq: number } | null>(() => {
+    const pending = takePendingMeSection();
+    if (pending) return pending;
+    return paSettingsJump > 0 ? { id: "personal-agent", seq: paSettingsJump } : null;
+  });
+  useEffect(() => {
+    const onSection = () => {
+      const pending = takePendingMeSection();
+      if (!pending) return;
+      setJumpTarget((prev) => ({
+        id: pending.id,
+        seq: Math.max((prev?.seq ?? 0) + 1, pending.seq),
+      }));
+    };
+    window.addEventListener("chat:me-section", onSection);
+    return () => window.removeEventListener("chat:me-section", onSection);
+  }, []);
   useEffect(() => {
     if (paSettingsJump <= 0) return;
     setJumpTarget((prev) => ({

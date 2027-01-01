@@ -52,20 +52,22 @@ let lastSave: Promise<boolean> = Promise.resolve(true);
 
 // 持久化的登录标识只用于选择本机凭据。附件等浏览器请求需要的 access 仅保留在内存中。
 export async function saveNativeLogin(account: NativeAccount, credentials: StoredAuth): Promise<StoredAuth> {
+  if (!__IS_DESKTOP_TARGET__) throw new Error("原生服务仅在桌面客户端可用");
   const login = await ordered(() => invoke<string>("native_save_login", { account, credentials }));
   return { access: "", refresh: login, user: credentials.user };
 }
 
 export function nativeAccess() {
-  return current?.access;
+  return __IS_DESKTOP_TARGET__ ? current?.access : undefined;
 }
 
 export async function waitNativeReady(): Promise<void> {
+  if (!__IS_DESKTOP_TARGET__) return;
   await current?.ready;
 }
 
 export function updateNativeAccess(access: string) {
-  if (current) current.access = access;
+  if (__IS_DESKTOP_TARGET__ && current) current.access = access;
 }
 
 async function invoke<T>(command: string, payload?: Record<string, unknown>): Promise<T> {
@@ -86,6 +88,7 @@ function ordered<T>(action: () => Promise<T>): Promise<T> {
 }
 
 export async function bootNative() {
+  if (!__IS_DESKTOP_TARGET__) return null;
   restored = null;
   trayGeneration = undefined;
   resume = await ordered(() => invoke<ResumeState | null>("native_boot"));
@@ -93,12 +96,14 @@ export async function bootNative() {
 }
 
 export async function restoreNative(account: NativeAccount, login: string) {
+  if (!__IS_DESKTOP_TARGET__) return null;
   const result = await ordered(() => invoke<Restored | null>("native_restore", { account, login }));
   restored = { account, snapshot: result?.snapshot };
   return result;
 }
 
 export function takeNativeResume(userId: string) {
+  if (!__IS_DESKTOP_TARGET__) return null;
   const saved = resume;
   resume = null;
   if (saved?.userId !== userId) return null;
@@ -107,23 +112,26 @@ export function takeNativeResume(userId: string) {
 }
 
 export function takeTrayActivation(generation: number) {
+  if (!__IS_DESKTOP_TARGET__) return false;
   const match = generation === trayGeneration;
   trayGeneration = undefined;
   return match;
 }
 
 export function takeNativeSnapshot(server: string, userId: string) {
+  if (!__IS_DESKTOP_TARGET__) return undefined;
   const saved = restored;
   restored = null;
   if (saved?.account.server === server && saved.account.userId === userId) return saved.snapshot;
 }
 
 export function forgetNative(account: NativeAccount, login: string, logout = false) {
-  if (!nativeDesktop) return;
+  if (!__IS_DESKTOP_TARGET__ || !nativeDesktop) return;
   void ordered(() => invoke("native_forget", { account, login, logout })).catch(console.error);
 }
 
 export function attachNative(account: NativeAccount, login: string, generation: number, handle: (e: CoreEvent) => void) {
+  if (!__IS_DESKTOP_TARGET__) return Promise.resolve();
   const id = newClientId();
   const ready = ordered(async () => {
     if (!__IS_DESKTOP_TARGET__ || current?.id !== id) return;
@@ -138,7 +146,7 @@ export function attachNative(account: NativeAccount, login: string, generation: 
 }
 
 export function stopNative() {
-  if (!current) return;
+  if (!__IS_DESKTOP_TARGET__ || !current) return;
   const { id } = current;
   current = null;
   void ordered(() => invoke("native_stop", { id })).catch(console.error);
@@ -149,6 +157,7 @@ export function nativeAttached() {
 }
 
 export async function nativeCall<T>(method: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (!__IS_DESKTOP_TARGET__) throw new Error("原生服务仅在桌面客户端可用");
   const bound = current;
   if (!bound) throw new Error("未连接本机服务");
   await bound.ready;
@@ -157,6 +166,7 @@ export async function nativeCall<T>(method: string, args: Record<string, unknown
 }
 
 export function nativeQueue(clientId: string, item?: Outgoing) {
+  if (!__IS_DESKTOP_TARGET__) return Promise.resolve();
   const id = current?.id;
   if (!id) return Promise.reject(new Error("登录会话已切换"));
   // 拷贝本次操作的快照，避免异步提交前被附件上传或手动重试改写。
@@ -165,12 +175,14 @@ export function nativeQueue(clientId: string, item?: Outgoing) {
 }
 
 export function nativeHoldBatch(batchId: string, hold: boolean) {
+  if (!__IS_DESKTOP_TARGET__) return Promise.resolve();
   const id = current?.id;
   if (!id) return Promise.resolve();
   return ordered(() => invoke<void>("native_hold_batch", { id, batchId, hold }));
 }
 
 export function nativeSaveSnapshot(snapshot: string) {
+  if (!__IS_DESKTOP_TARGET__) return;
   const id = current?.id;
   if (!id) return;
   lastSave = ordered(() => invoke("native_snapshot", { id, snapshot })).then(() => true, (error) => {
@@ -180,6 +192,7 @@ export function nativeSaveSnapshot(snapshot: string) {
 }
 
 export async function nativeJson(path: string, init: RequestInit | undefined, timeoutMs: number) {
+  if (!__IS_DESKTOP_TARGET__) throw new Error("原生服务仅在桌面客户端可用");
   const result = await nativeCall<{ status: number; body: string; grant_version?: string }>("request", {
     path, method: init?.method ?? "GET", body: init?.body ?? null, timeoutMs,
   });

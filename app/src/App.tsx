@@ -66,8 +66,8 @@ export default function App() {
     if (!meId) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listenForNotificationClicks((id) => {
-      if (!disposed && getState().me) openConversationFromNotification(id);
+    void listenForNotificationClicks((id, jump) => {
+      if (!disposed && getState().me) openConversationFromNotification(id, jump);
     }, meId).then((stop) => {
       if (disposed) stop?.();
       else {
