@@ -61,7 +61,8 @@ services:
         condition: service_healthy
 
   # 个人 Agent 常驻进程（默认不随 `docker compose up` 启动，保持旧 Chat 零配置可启动；
-  # 在 .env 配置 AGENT_MASTER_KEY / AGENT_SERVICE_TOKEN 并设 COMPOSE_PROFILES=agent 或用 --profile agent 启用）
+  # 在 .env 配置 AGENT_MASTER_KEY / AGENT_SERVICE_TOKEN 并设 COMPOSE_PROFILES=agent 或用 --profile agent 启用；
+  # 私有 Go SDK 构建通过 gitignored docker-compose.override.yml 挂载 BuildKit secret `agent_sdk_deploy_key`，见 README）
   agent:
     profiles: ["agent"]
     build:

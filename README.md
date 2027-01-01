@@ -75,7 +75,21 @@ Android FCM 后台私聊通知（可选）：把 [Firebase 服务账号 JSON 密
    # 或在 .env 取消注释 COMPOSE_PROFILES=agent 后，继续使用 docker compose up -d --build / ./scripts/run.sh
    ```
 3. **Go 独立进程与网络隔离**：`server` 仅在内网监听 `AGENT_INTERNAL_BIND`（Compose 内默认 `0.0.0.0:8081`，不映射到宿主机 `ports`；`/internal/agent/*` 不挂载到公开 `/v1`）。若将 `chat-agentd` 作为宿主机独立进程运行，请将 `server` 设为 `AGENT_INTERNAL_BIND=127.0.0.1:8081`，Go 进程配置 `AGENT_INTERNAL_URL=http://127.0.0.1:8081` 与同一 `AGENT_SERVICE_TOKEN`（可选 `AGENT_LEASE_TTL_SECS`、`AGENT_MAX_CONCURRENCY`、`AGENT_LOG_LEVEL`）；客户端始终只连接 `chat-server`。
-4. **SDK 提交可取前提**：`agentd/go.mod` 固定依赖 `github.com/xie-fan/agent v0.0.0-20261230064226-29e965a59c84`。正式构建 `agent` 镜像与运行 CI 前，该提交须先推送至远端可公开拉取；本地尚未公开前，仅可在本地构建镜像时设置 `AGENT_LOCAL_SDK_PROXY=true` 并传入 `--build-context sdk_proxy=<GOMODCACHE>/cache/download`，不要向 `agentd/go.mod` 添加本地 `replace`。
+4. **私有 Go SDK 拉取方式**：`agentd/go.mod` 固定依赖 `github.com/xie-fan/agent v0.0.0-20261230064226-29e965a59c84`（不要向 `agentd/go.mod` 添加本地 `replace`）：
+   - **生产/部署机（推荐，保持 SDK 私有）**：在部署机**仓库目录与 `secrets/` 之外**独立生成专用只读 Deploy Key（切勿复用 CI 密钥，也勿放入 `secrets/` 或镜像构建上下文），并在仓库根目录创建已被 `.gitignore` 忽略的 `docker-compose.override.yml` 挂载 BuildKit secret `agent_sdk_deploy_key`（仅在 `agentd/Dockerfile` 的 `go mod download` 步骤临时使用，沿用 CI 固定 GitHub `ssh-ed25519` 主机指纹，拉取后立即清理并执行 `go mod verify`，密钥不进入镜像层、日志、源码或运行时容器）：
+     ```yaml
+     services:
+       agent:
+         build:
+           secrets:
+             - agent_sdk_deploy_key
+
+     secrets:
+       agent_sdk_deploy_key:
+         file: /path/outside/repo/agent_sdk_deploy_ed25519
+     ```
+     配置完成后，常规 `docker compose --profile agent up -d --build`（或在 `.env` 启用 `COMPOSE_PROFILES=agent` 后执行 `docker compose up -d --build` / `./scripts/run.sh`）会自动复用；未启用 `agent` 时无需该文件与密钥。
+   - **本地代理 / 公开回落**：本地已有已校验模块缓存时可设 `AGENT_LOCAL_SDK_PROXY=true` 并传入 `--build-context sdk_proxy=<GOMODCACHE>/cache/download`；若 SDK 公开且未配置上述两项，自动回落默认 `go mod download && go mod verify`。
 5. **配置主模型与语音转写（STT）**：
    - 管理员在客户端「管理 → 模型与权限」（`/v1/admin/personal-agent/*`）添加供应商、模型与普通用户授权：对话/摘要模型（`llm`）支持 `openai_chat`、`openai_responses`、`gemini`；语音转写模型（`stt`，可选）支持 `openai_stt`、`gemini`。
    - 用户在客户端「设置 → 个人 Agent」（`/v1/personal-agent`）开启开关，选择已授权的主模型、摘要模型（默认跟随主模型）与语音转写模型；在「设置 → 本机与 Harness」管理本机工具与 Harness 接入授权。

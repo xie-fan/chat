@@ -7,3 +7,7 @@ server/target
 data/
 secrets/
 app/src-tauri/target
+.env
+.env.*
+docker-compose.override.yml
+docker-compose.override.yaml
