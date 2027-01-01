@@ -1,7 +1,8 @@
 # PR 与推 main 都跑：前端 tsc + vitest + Web 体积预算、Host Runtime/Headless CLI、
 # 服务端 cargo test（需要 Postgres 17，测试库自动建删）与 Go agentd vet + race test。
 # release.yml 发版时也通过 workflow_call 复用此工作流；客户端/Android 打包仅在 release.yml 执行。
-# 只用 GitHub 免费 runner；无 secrets 依赖，fork 的 PR 也能跑。
+# 只用 GitHub 免费 runner；test 与 host-runtime-windows 无 secrets 依赖（fork PR 可跑），
+# agentd 仅在同仓受信任事件使用只读 Deploy Key（AGENT_SDK_DEPLOY_KEY）拉取私有 SDK，外部 fork PR 自动跳过。
 name: ci
 
 on:
@@ -9,6 +10,9 @@ on:
   push:
     branches: [main]
   workflow_call:
+    secrets:
+      AGENT_SDK_DEPLOY_KEY:
+        required: true
 
 permissions:
   contents: read
@@ -60,15 +64,49 @@ jobs:
         run: cargo test --locked
 
   agentd:
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_call' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.x"
-          cache: true
-          cache-dependency-path: agentd/go.sum
+          cache: false
+      - name: 预拉取 agentd Go 依赖（私有 SDK 只读校验）
+        env:
+          AGENT_SDK_DEPLOY_KEY: ${{ secrets.AGENT_SDK_DEPLOY_KEY }}
+          GOPRIVATE: github.com/xie-fan/agent
+        run: |
+          set -euo pipefail
+          if [ -z "${AGENT_SDK_DEPLOY_KEY:-}" ]; then
+            echo "::error::secrets.AGENT_SDK_DEPLOY_KEY 未配置：无法拉取私有 Go SDK（github.com/xie-fan/agent）"
+            exit 1
+          fi
+          tmp_ssh=$(mktemp -d "${RUNNER_TEMP:-/tmp}/agent-sdk-ssh.XXXXXX")
+          cleanup() {
+            rm -rf "$tmp_ssh"
+          }
+          trap cleanup EXIT
+          chmod 700 "$tmp_ssh"
+          key_file="$tmp_ssh/id_ed25519"
+          known_hosts="$tmp_ssh/known_hosts"
+          (
+            umask 077
+            key_clean=$(printf '%s' "$AGENT_SDK_DEPLOY_KEY" | tr -d '\r')
+            printf '%s\n' "$key_clean" > "$key_file"
+          )
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$known_hosts"
+          chmod 600 "$key_file" "$known_hosts"
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_SSH_COMMAND="ssh -i '$key_file' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile='$known_hosts' -o GlobalKnownHostsFile=/dev/null"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="url.ssh://git@github.com/xie-fan/agent.insteadOf"
+          export GIT_CONFIG_VALUE_0="https://github.com/xie-fan/agent"
+          go -C agentd mod download
+          go -C agentd mod verify
       - name: Go agentd 静态检查与竞态测试
+        env:
+          GOPRIVATE: github.com/xie-fan/agent
         run: |
           go -C agentd vet ./...
           go -C agentd test -race ./...

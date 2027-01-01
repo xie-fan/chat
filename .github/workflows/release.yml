@@ -142,6 +142,8 @@ jobs:
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
+    secrets:
+      AGENT_SDK_DEPLOY_KEY: ${{ secrets.AGENT_SDK_DEPLOY_KEY }}
 
   tag:
     needs: [gate, test]
