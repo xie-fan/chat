@@ -1,5 +1,6 @@
 import { ApiError, convs, msgs, personalAgentApi, session } from "../../api";
 import { newClientId } from "../../clientId";
+import { nativeDesktop } from "../../nativeCore";
 import { applyRefreshed, applySyncMessages, getState, pushToast, setState } from "../../store";
 import { contiguousSeq } from "../../syncCoordinator";
 import type { AiBatchContext, AiContext, MessageView } from "../../types";
@@ -131,7 +132,12 @@ export async function cancelPersonalAgentBatch(
       localItems.length > 0 &&
       expectedCount != null &&
       localItems.length === expectedCount &&
-      localItems.every((item) => item.attemptCount === 0 && !item.unconfirmed);
+      localItems.every(
+        (item) =>
+          item.attemptCount === 0 &&
+          !item.unconfirmed &&
+          (!nativeDesktop || Boolean(item.stagedLocalPath)),
+      );
     if (strictlyUnsentOffline) {
       discardOutboxBatch(batchId);
       return { status: "cancelled" };

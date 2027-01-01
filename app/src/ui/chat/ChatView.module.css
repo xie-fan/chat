@@ -68,15 +68,16 @@
   outline: 2px dashed var(--pending-outline);
   outline-offset: 2px; }
 .msg-sending {
-  display: inline-flex; align-items: center; gap: 5px; margin-top: 4px;
+  display: flex; align-items: center; gap: 5px; margin-top: 6px;
   font-size: 11px; color: var(--text-muted);
 }
+.msg-row.mine .msg-sending { justify-content: flex-end; }
 .msg-sending-spinner {
   width: 10px; height: 10px; border-radius: 50%;
   border: 1.6px solid var(--border-strong); border-top-color: var(--accent-fg);
   display: inline-block; flex-shrink: 0;
 }
-.send-fail { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 4px; font-size: 12px; color: var(--danger-fg); max-width: 100%; }
+.send-fail { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 6px; font-size: 12px; color: var(--danger-fg); max-width: 100%; }
 .msg-row.mine .send-fail { justify-content: flex-end; }
 .send-fail button { font-size: 12px; padding: 2px 9px; border-radius: 7px; }
 .pa-retry-bar {
@@ -255,7 +256,7 @@
   padding: 4px 10px; font-size: 12px; max-width: 220px;
 }
 .pf-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 120px; }
-.pf-chip i { color: var(--muted); font-style: normal; }
+.pf-chip i { color: var(--muted); font-style: normal; white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .pf-chip b { cursor: pointer; color: var(--muted); font-weight: normal; }
 .pf-chip b:hover { color: var(--danger-fg); }
 .bubble-wrap { position: relative; display: inline-block; max-width: 100%; }

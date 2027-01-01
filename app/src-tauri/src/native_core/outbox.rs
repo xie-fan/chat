@@ -46,7 +46,13 @@ pub struct Batch {
     pub next: Option<i64>,
 }
 
-pub fn due(store: &Store, account: &Account, connected_at: i64, now: i64) -> Result<Batch, String> {
+pub fn due(
+    store: &Store,
+    account: &Account,
+    connected_at: i64,
+    now: i64,
+    held_batches: &HashSet<String>,
+) -> Result<Batch, String> {
     let mut batch = Batch {
         frames: vec![],
         events: vec![],
@@ -56,6 +62,12 @@ pub fn due(store: &Store, account: &Account, connected_at: i64, now: i64) -> Res
     for mut item in store.pending(account)? {
         let conv = text(&item["convId"]).to_owned();
         if item["status"] == "failed" || blocked.contains(&conv) {
+            continue;
+        }
+        if item["aiContext"]["batch"]["id"]
+            .as_str()
+            .is_some_and(|bid| held_batches.contains(bid))
+        {
             continue;
         }
         if item["stagedLocalPath"].is_string() {
@@ -165,6 +177,9 @@ pub fn handle_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn no_held() -> HashSet<String> {
+        HashSet::new()
+    }
     #[test]
     fn repeated_disconnects_exhaust_one_final_probe() {
         let store = Store::open(std::path::Path::new(":memory:")).unwrap();
@@ -175,9 +190,9 @@ mod tests {
         let item = json!({"clientMsgId":"id","convId":"c","optimistic":{}});
         store.save_item(&account, "id", &item).unwrap();
         for clock in 1..=MAX_ATTEMPTS as i64 + 1 {
-            assert_eq!(due(&store, &account, clock, clock).unwrap().frames.len(), 1);
+            assert_eq!(due(&store, &account, clock, clock, &no_held()).unwrap().frames.len(), 1);
         }
-        let expired = due(&store, &account, 100, 100).unwrap();
+        let expired = due(&store, &account, 100, 100, &no_held()).unwrap();
         assert!(expired.frames.is_empty());
         assert_eq!(expired.events.len(), 1);
         assert_eq!(store.pending(&account).unwrap()[0]["status"], "failed");
@@ -192,9 +207,9 @@ mod tests {
         };
         let item = json!({"clientMsgId":"id","convId":"c","content":"hello","optimistic":{}});
         store.save_item(&account, "id", &item).unwrap();
-        let first = due(&store, &account, 10, 11).unwrap().frames.remove(0);
-        assert!(due(&store, &account, 10, 12).unwrap().frames.is_empty());
-        let retry = due(&store, &account, 13, 14).unwrap().frames.remove(0);
+        let first = due(&store, &account, 10, 11, &no_held()).unwrap().frames.remove(0);
+        assert!(due(&store, &account, 10, 12, &no_held()).unwrap().frames.is_empty());
+        let retry = due(&store, &account, 13, 14, &no_held()).unwrap().frames.remove(0);
         assert_eq!(first["client_msg_id"], retry["client_msg_id"]);
         assert_ne!(first["request_id"], retry["request_id"]);
         let mut error =
@@ -202,7 +217,7 @@ mod tests {
         assert_eq!(handle_error(&store, &account, &error).unwrap(), None);
         error["request_id"] = retry["request_id"].clone();
         assert!(handle_error(&store, &account, &error).unwrap().is_some());
-        assert!(due(&store, &account, 15, 16).unwrap().frames.is_empty());
+        assert!(due(&store, &account, 15, 16, &no_held()).unwrap().frames.is_empty());
     }
 
     #[test]
@@ -232,7 +247,7 @@ mod tests {
         store.save_item(&account, "cm-a2", &batch_a_last).unwrap();
         store.save_item(&account, "cm-b1", &batch_b_first).unwrap();
 
-        let first = due(&store, &account, 10, 11).unwrap().frames;
+        let first = due(&store, &account, 10, 11, &no_held()).unwrap().frames;
         assert_eq!(first.len(), 2);
         assert_eq!(first[0]["client_msg_id"], "cm-a2");
         assert_eq!(first[0]["reply_to_id"], "msg-prev");
@@ -243,7 +258,7 @@ mod tests {
         );
 
         // 断线重连后立即原样重放（client_msg_id 与 ai_context.batch 均不变）
-        let replayed = due(&store, &account, 20, 21).unwrap().frames;
+        let replayed = due(&store, &account, 20, 21, &no_held()).unwrap().frames;
         assert_eq!(replayed.len(), 2);
         assert_eq!(replayed[0]["client_msg_id"], "cm-a2");
         assert_eq!(
@@ -271,5 +286,146 @@ mod tests {
         let b_row = remaining.iter().find(|r| r["clientMsgId"] == "cm-b1").unwrap();
         assert_eq!(a_row["status"], "failed");
         assert_eq!(b_row["status"], "sending");
+    }
+
+    #[test]
+    fn held_batch_pauses_only_target_batch_and_resumes_on_unhold() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let account = Account {
+            server: "http://localhost".into(),
+            user_id: "a".into(),
+        };
+        let other_account = Account {
+            server: "http://localhost".into(),
+            user_id: "b".into(),
+        };
+        store
+            .save_item(
+                &account,
+                "cm-a1",
+                &json!({
+                    "clientMsgId": "cm-a1",
+                    "convId": "dm-pa",
+                    "content": "末项",
+                    "attachment": {"id": "att-a1"},
+                    "aiContext": {"batch": {"id": "batch-a", "index": 1, "count": 2}},
+                    "optimistic": {"id": "client:cm-a1"}
+                }),
+            )
+            .unwrap();
+        store
+            .save_item(
+                &account,
+                "cm-b0",
+                &json!({
+                    "clientMsgId": "cm-b0",
+                    "convId": "dm-pa",
+                    "content": "",
+                    "attachment": {"id": "att-b0"},
+                    "aiContext": {"batch": {"id": "batch-b", "index": 0, "count": 2}},
+                    "optimistic": {"id": "client:cm-b0"}
+                }),
+            )
+            .unwrap();
+        store
+            .save_item(
+                &other_account,
+                "cm-other",
+                &json!({
+                    "clientMsgId": "cm-other",
+                    "convId": "dm-other",
+                    "content": "隔离账号消息",
+                    "optimistic": {"id": "client:cm-other"}
+                }),
+            )
+            .unwrap();
+
+        let mut held = HashSet::from(["batch-a".to_string()]);
+        let first = due(&store, &account, 10, 11, &held).unwrap().frames;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["client_msg_id"], "cm-b0");
+        assert_eq!(
+            store
+                .pending(&account)
+                .unwrap()
+                .iter()
+                .find(|r| r["clientMsgId"] == "cm-a1")
+                .unwrap()["attemptCount"]
+                .as_u64()
+                .unwrap_or(0),
+            0
+        );
+
+        // 解除暂停后立即按原 client_msg_id 与批次元数据续发，且不影响隔离账号
+        held.remove("batch-a");
+        let resumed = due(&store, &account, 10, 12, &held).unwrap().frames;
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0]["client_msg_id"], "cm-a1");
+        assert_eq!(
+            resumed[0]["ai_context"]["batch"],
+            json!({"id": "batch-a", "index": 1, "count": 2})
+        );
+        let other_frames = due(&store, &other_account, 10, 12, &held).unwrap().frames;
+        assert_eq!(other_frames.len(), 1);
+        assert_eq!(other_frames[0]["client_msg_id"], "cm-other");
+    }
+
+    #[test]
+    fn transient_internal_error_backs_off_without_losing_batch_metadata() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let account = Account {
+            server: "http://localhost".into(),
+            user_id: "a".into(),
+        };
+        store
+            .save_item(
+                &account,
+                "cm-t1",
+                &json!({
+                    "clientMsgId": "cm-t1",
+                    "convId": "dm-pa",
+                    "content": "核对",
+                    "replyToId": "msg-r",
+                    "attachment": {"id": "att-t1"},
+                    "aiContext": {"batch": {"id": "batch-t", "index": 1, "count": 2}},
+                    "optimistic": {"id": "client:cm-t1"}
+                }),
+            )
+            .unwrap();
+
+        let sent1 = due(&store, &account, 10, 11, &no_held()).unwrap().frames;
+        assert_eq!(sent1.len(), 1);
+        // 首次 internal 错误进入 backoff，不立即失败
+        let ev = handle_error(
+            &store,
+            &account,
+            &json!({
+                "code": "internal",
+                "message": "temporary db error",
+                "request_id": sent1[0]["request_id"],
+                "client_msg_id": "cm-t1"
+            }),
+        )
+        .unwrap();
+        assert_eq!(ev, None);
+        let row = &store.pending(&account).unwrap()[0];
+        assert_eq!(row["status"], "backoff");
+        assert_eq!(
+            row["aiContext"]["batch"],
+            json!({"id": "batch-t", "index": 1, "count": 2})
+        );
+        let deadline = row["deadline"].as_i64().unwrap();
+        assert!(due(&store, &account, 10, deadline - 1, &no_held())
+            .unwrap()
+            .frames
+            .is_empty());
+        let sent2 = due(&store, &account, 10, deadline, &no_held()).unwrap().frames;
+        assert_eq!(sent2.len(), 1);
+        assert_eq!(sent2[0]["client_msg_id"], "cm-t1");
+        assert_eq!(sent2[0]["reply_to_id"], "msg-r");
+        assert_eq!(
+            sent2[0]["ai_context"]["batch"],
+            json!({"id": "batch-t", "index": 1, "count": 2})
+        );
     }
 }

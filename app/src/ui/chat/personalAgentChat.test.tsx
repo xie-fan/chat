@@ -19,6 +19,7 @@ const mockApi = vi.hoisted(() => ({
   msgsRefresh: vi.fn(),
   convsMessages: vi.fn(),
   filesUpload: vi.fn(),
+  filesAccess: vi.fn(),
 }));
 
 const mockWs = vi.hoisted(() => ({
@@ -37,7 +38,7 @@ vi.mock("../../api", async (importOriginal) => {
   return {
     ...actual,
     convs: { ...actual.convs, messages: mockApi.convsMessages },
-    files: { ...actual.files, upload: mockApi.filesUpload },
+    files: { ...actual.files, upload: mockApi.filesUpload, access: mockApi.filesAccess },
     msgs: { ...actual.msgs, refresh: mockApi.msgsRefresh },
     personalAgentApi: {
       ...actual.personalAgentApi,
@@ -71,6 +72,7 @@ import {
 } from "./personalAgentChat";
 import MessageRow from "./MessageRow";
 import VoiceRecorder from "./VoiceRecorder";
+import AttachmentImage from "./AttachmentImage";
 
 function makeMsg(overrides: Partial<MessageView> = {}): MessageView {
   return {
@@ -232,6 +234,37 @@ describe("cancelPersonalAgentBatch & retryPersonalAgentFailedInput", () => {
     const fail = await cancelPersonalAgentBatch("dm-pa", "b-3");
     expect(fail.status).toBe("error");
     expect(mockWs.holdOutboxBatch).toHaveBeenCalledWith("b-3", false);
+
+    // 离线时若本地批次已有发送尝试（如原生端已发并失败），不可静默跳过服务端取消
+    setState({ wsReady: false });
+    mockWs.getOutboxBatchItems.mockReturnValueOnce([
+      {
+        convId: "dm-pa",
+        clientMsgId: "cm-0",
+        content: "",
+        aiContext: { batch: { id: "b-4", index: 0, count: 2 } },
+        optimistic: makeMsg({ id: "client:cm-0", seq: 0 }),
+        localOrder: 1,
+        attemptCount: 1,
+        status: "failed",
+      },
+      {
+        convId: "dm-pa",
+        clientMsgId: "cm-1",
+        content: "末项",
+        aiContext: { batch: { id: "b-4", index: 1, count: 2 } },
+        optimistic: makeMsg({ id: "client:cm-1", seq: 0 }),
+        localOrder: 2,
+        attemptCount: 1,
+        status: "failed",
+      },
+    ]);
+    mockApi.cancelBatch.mockRejectedValueOnce(new Error("网络断开"));
+    const offlineAttempted = await cancelPersonalAgentBatch("dm-pa", "b-4");
+    expect(offlineAttempted.status).toBe("error");
+    expect(mockApi.cancelBatch).toHaveBeenCalledWith("b-4");
+    expect(mockWs.discardOutboxBatch).not.toHaveBeenCalledWith("b-4");
+    expect(mockWs.holdOutboxBatch).toHaveBeenCalledWith("b-4", false);
   });
 
   it("deduplicates double-click retry and clears retry marker across local and remote message_updated", async () => {
@@ -497,6 +530,45 @@ describe("MessageRow batch failure and personal agent retry UI", () => {
     });
     expect(getState().tab).toBe("me");
     expect(getState().personalAgentSettingsJump).toBe(1);
+    await act(async () => root.unmount());
+  });
+
+  it("retries attachment image access once wsReady recovers after an offline load failure", async () => {
+    setState({ wsReady: false });
+    mockApi.filesAccess
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ url: "http://127.0.0.1/v1/files/att-offline/thumb", expiresAt: Date.now() + 60_000 });
+    const root = createRoot(container);
+    const att = {
+      id: "att-offline",
+      file_name: "shot.png",
+      mime: "image/png",
+      size: 128,
+      has_thumb: true,
+      duration_ms: null,
+      width: 100,
+      height: 100,
+    };
+    await act(async () => {
+      root.render(<AttachmentImage attachment={att} fallback={<div data-testid="img-fb">ph</div>} />);
+    });
+    expect(container.querySelector('[data-testid="img-fb"]')).not.toBeNull();
+    expect(mockApi.filesAccess).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      setState({ wsReady: true });
+    });
+    expect(mockApi.filesAccess).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("img")?.getAttribute("src")).toBe("http://127.0.0.1/v1/files/att-offline/thumb");
+
+    // 已加载成功后再次断网重连不再重复拉取
+    await act(async () => {
+      setState({ wsReady: false });
+    });
+    await act(async () => {
+      setState({ wsReady: true });
+    });
+    expect(mockApi.filesAccess).toHaveBeenCalledTimes(2);
     await act(async () => root.unmount());
   });
 });

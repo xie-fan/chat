@@ -63,6 +63,7 @@ struct View {
     online: HashSet<String>,
     watermarks: HashMap<String, i64>,
     syncing: HashMap<String, socket::SyncJob>,
+    held_batches: HashSet<String>,
     notify: bool,
     preview: bool,
     machine: Option<String>,
@@ -445,6 +446,27 @@ pub async fn native_queue(
         s.store.remove_item(&s.account, &client_id)?;
     }
     s.queued.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn native_hold_batch(
+    core: State<'_, Core>,
+    id: String,
+    batch_id: String,
+    hold: bool,
+) -> Result<(), String> {
+    let s = core.current(&id)?;
+    let mut view = s.view.lock().unwrap();
+    if s.stopped() || view.id != id {
+        return Err("会话已切换".into());
+    }
+    if hold {
+        view.held_batches.insert(batch_id);
+    } else if view.held_batches.remove(&batch_id) {
+        drop(view);
+        s.queued.notify_one();
+    }
     Ok(())
 }
 

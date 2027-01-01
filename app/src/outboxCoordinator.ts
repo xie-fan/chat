@@ -1,5 +1,5 @@
 import { newClientId } from "./clientId";
-import { nativeDesktop, nativeQueue } from "./nativeCore";
+import { nativeDesktop, nativeHoldBatch, nativeQueue } from "./nativeCore";
 import type { AiContext, AttachmentView, MessageView } from "./types";
 
 export type OutboxStatus = "queued" | "sending" | "backoff" | "failed";
@@ -297,6 +297,7 @@ export class OutboxCoordinator {
       this.deps.onReuseFailed(item);
       return;
     }
+    item.attemptCount = Math.max(item.attemptCount, 1);
     this.failItem(item, message);
   }
 
@@ -554,8 +555,13 @@ export class OutboxCoordinator {
   }
 
   holdBatch(batchId: string, hold: boolean) {
-    if (hold) this.heldBatches.add(batchId);
-    else if (this.heldBatches.delete(batchId)) this.flush();
+    if (hold) {
+      this.heldBatches.add(batchId);
+      if (nativeDesktop) void nativeHoldBatch(batchId, true).catch(console.error);
+    } else if (this.heldBatches.delete(batchId)) {
+      if (nativeDesktop) void nativeHoldBatch(batchId, false).catch(console.error);
+      this.flush();
+    }
   }
 
   /** Retry all failed items in a batch, preserving each item's clientMsgId and batch metadata. */
@@ -572,10 +578,12 @@ export class OutboxCoordinator {
 
   /** Remove all remaining local unsent items of a cancelled/completed batch without affecting other batches. */
   discardBatch(batchId: string): Outgoing[] {
-    this.heldBatches.delete(batchId);
-    return this.getBatchItems(batchId)
+    const wasHeld = this.heldBatches.delete(batchId);
+    const removed = this.getBatchItems(batchId)
       .map((x) => this.discardSend(x.clientMsgId))
       .filter((x): x is Outgoing => Boolean(x));
+    if (wasHeld && nativeDesktop) void nativeHoldBatch(batchId, false).catch(console.error);
+    return removed;
   }
 
   /** Clear in-memory state and timers on logout / stopWs (preserves localStorage for next login). */

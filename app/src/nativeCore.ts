@@ -164,6 +164,12 @@ export function nativeQueue(clientId: string, item?: Outgoing) {
   return ordered(() => invoke<void>("native_queue", { id, clientId, item: copy }));
 }
 
+export function nativeHoldBatch(batchId: string, hold: boolean) {
+  const id = current?.id;
+  if (!id) return Promise.resolve();
+  return ordered(() => invoke<void>("native_hold_batch", { id, batchId, hold }));
+}
+
 export function nativeSaveSnapshot(snapshot: string) {
   const id = current?.id;
   if (!id) return;

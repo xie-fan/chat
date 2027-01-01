@@ -104,6 +104,8 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             native_core::native_queue,
             #[cfg(target_os = "windows")]
+            native_core::native_hold_batch,
+            #[cfg(target_os = "windows")]
             native_core::native_snapshot,
             #[cfg(target_os = "windows")]
             native_core::native_online,

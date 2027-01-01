@@ -113,7 +113,7 @@ async fn connected(
                 let batch = {
                     let view = s.view.lock().unwrap();
                     if s.stopped() { return Ok(()) }
-                    let batch = outbox::due(&s.store, &s.account, connected_at, now)?;
+                    let batch = outbox::due(&s.store, &s.account, connected_at, now, &view.held_batches)?;
                     for event in &batch.events { view.emit(event.clone()); }
                     batch
                 };

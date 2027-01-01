@@ -409,4 +409,31 @@ describe("OutboxCoordinator", () => {
 
     coord2.stop();
   });
+
+  it("marks attemptCount >= 1 on nativeFailure so failed native batch items are never treated as zero-attempt unsent", () => {
+    const errors: Array<{ id: string; error: string | undefined }> = [];
+    const coord = new OutboxCoordinator({
+      isOpen: () => true,
+      currentSocket: () => null,
+      sendFrame: vi.fn(),
+      onRestoreMessages: vi.fn(),
+      onItemError: (item, error) => errors.push({ id: item.clientMsgId, error }),
+      onReuseFailed: vi.fn(),
+    });
+    coord.restore("outbox:nf", "order:nf");
+    coord.enqueue({
+      convId: "dm-pa",
+      clientMsgId: "cm-n1",
+      content: "",
+      aiContext: { batch: { id: "batch-n", index: 0, count: 2 } },
+      optimistic: optimistic("cm-n1", "[图片]"),
+    });
+    expect(coord.find("cm-n1")?.attemptCount).toBe(0);
+
+    coord.nativeFailure("cm-n1", "发送超时，请重试", false);
+    expect(coord.find("cm-n1")?.status).toBe("failed");
+    expect(coord.find("cm-n1")?.attemptCount).toBe(1);
+    expect(errors).toEqual([{ id: "cm-n1", error: "发送超时，请重试" }]);
+    coord.stop();
+  });
 });
