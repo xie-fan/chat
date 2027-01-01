@@ -1,5 +1,6 @@
-# PR 与推 main 都跑：前端 tsc + vitest，服务端 cargo test（需要 Postgres，测试库自动建删）。
-# release.yml 推标签时也通过 workflow_call 复用这个 job。
+# PR 与推 main 都跑：前端 tsc + vitest + Web 体积预算、Host Runtime/Headless CLI、
+# 服务端 cargo test（需要 Postgres 17，测试库自动建删）与 Go agentd vet + race test。
+# release.yml 发版时也通过 workflow_call 复用此工作流；客户端/Android 打包仅在 release.yml 执行。
 # 只用 GitHub 免费 runner；无 secrets 依赖，fork 的 PR 也能跑。
 name: ci
 
@@ -48,16 +49,29 @@ jobs:
         with:
           workspaces: |
             server
-            app/src-tauri
             crates/host-runtime
             crates/host-cli
-      - name: Host Runtime 与 Headless CLI 测试
+      - name: Host Runtime 单测与 Headless CLI 构建
         run: |
-          cargo test --manifest-path crates/host-runtime/Cargo.toml
-          cargo check --manifest-path crates/host-cli/Cargo.toml
+          cargo test --locked --manifest-path crates/host-runtime/Cargo.toml
+          cargo build --locked --manifest-path crates/host-cli/Cargo.toml
       - name: 服务端集成与迁移测试
         working-directory: server
         run: cargo test --locked
+
+  agentd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: true
+          cache-dependency-path: agentd/go.sum
+      - name: Go agentd 静态检查与竞态测试
+        run: |
+          go -C agentd vet ./...
+          go -C agentd test -race ./...
 
   host-runtime-windows:
     runs-on: windows-latest
@@ -69,6 +83,6 @@ jobs:
             crates/host-runtime
             crates/host-cli
       - name: Windows Host Runtime 单测（含 Job Object 进程树回收）
-        run: cargo test --manifest-path crates/host-runtime/Cargo.toml
-      - name: Windows Headless CLI 检查
-        run: cargo check --manifest-path crates/host-cli/Cargo.toml
+        run: cargo test --locked --manifest-path crates/host-runtime/Cargo.toml
+      - name: Windows Headless CLI 构建
+        run: cargo build --locked --manifest-path crates/host-cli/Cargo.toml

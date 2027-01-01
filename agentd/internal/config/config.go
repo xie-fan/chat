@@ -17,44 +17,44 @@ const (
 	minLeaseTTLSecs    = 1
 	maxLeaseTTLSecs    = 600
 
-	defaultLeaseTTLSecs        = 60
-	defaultMaxConcurrency      = 8
-	defaultPollMin             = 300 * time.Millisecond
-	defaultPollMax             = 3 * time.Second
-	defaultHTTPTimeout         = 30 * time.Second
-	defaultModelTimeout        = 90 * time.Second
-	defaultShutdownTimeout     = 15 * time.Second
-	defaultMaxSteps            = 12
-	defaultModelRetryAttempts  = 3
-	defaultInternalRetryDelay  = 250 * time.Millisecond
-	defaultMaxImageBytes       = 10 << 20 // 10 MiB
-	defaultMaxAudioBytes       = 25 << 20 // 25 MiB
-	defaultMaxTextFileBytes    = 4 << 20  // 4 MiB
+	defaultLeaseTTLSecs       = 60
+	defaultMaxConcurrency     = 8
+	defaultPollMin            = 300 * time.Millisecond
+	defaultPollMax            = 3 * time.Second
+	defaultHTTPTimeout        = 30 * time.Second
+	defaultModelTimeout       = 90 * time.Second
+	defaultShutdownTimeout    = 15 * time.Second
+	defaultMaxSteps           = 12
+	defaultModelRetryAttempts = 3
+	defaultInternalRetryDelay = 250 * time.Millisecond
+	defaultMaxImageBytes      = 10 << 20 // 10 MiB
+	defaultMaxAudioBytes      = 25 << 20 // 25 MiB
+	defaultMaxTextFileBytes   = 4 << 20  // 4 MiB
 )
 
 // Config holds validated runtime settings for chat-agentd.
 type Config struct {
-	InternalURL          string
-	ServiceToken         string
-	WorkerID             string
-	LeaseTTL             time.Duration
-	MaxConcurrency       int
-	PollMin              time.Duration
-	PollMax              time.Duration
-	HTTPTimeout          time.Duration
-	ModelTimeout         time.Duration
-	ShutdownTimeout      time.Duration
-	MaxSteps             int
-	ModelRetryAttempts   int
-	InternalRetryDelay   time.Duration
-	CompactSoftTokens    int
-	CompactHardTokens    int
-	CompactKeepTokens    int
-	CompactKeepGroups    int
-	MaxImageBytes        int64
-	MaxAudioBytes        int64
-	MaxTextFileBytes     int64
-	LogLevel             slog.Level
+	InternalURL        string
+	ServiceToken       string
+	WorkerID           string
+	LeaseTTL           time.Duration
+	MaxConcurrency     int
+	PollMin            time.Duration
+	PollMax            time.Duration
+	HTTPTimeout        time.Duration
+	ModelTimeout       time.Duration
+	ShutdownTimeout    time.Duration
+	MaxSteps           int
+	ModelRetryAttempts int
+	InternalRetryDelay time.Duration
+	CompactSoftTokens  int
+	CompactHardTokens  int
+	CompactKeepTokens  int
+	CompactKeepGroups  int
+	MaxImageBytes      int64
+	MaxAudioBytes      int64
+	MaxTextFileBytes   int64
+	LogLevel           slog.Level
 }
 
 // LoadFromEnv loads and validates daemon configuration from environment variables.
