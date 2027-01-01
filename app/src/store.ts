@@ -107,6 +107,19 @@ import {
   type PresenceState,
 } from "./stores/presenceSlice";
 import {
+  createPersonalAgentSlice,
+  initialPersonalAgentState,
+  isNewerPersonalAgentView,
+  isPersonalAgentActiveDm,
+  isPersonalAgentDm,
+  isPersonalAgentEnabled,
+  isPersonalAgentUser,
+  personalAgentAccountKeyOf,
+  selectPersonalAgent,
+  type PersonalAgentState,
+  type PersonalAgentStatus,
+} from "./stores/personalAgentSlice";
+import {
   applySubagentStreamEvent,
   applySupervisorActivity,
   brainEventRecency,
@@ -191,6 +204,14 @@ export {
   sortHarnessMachines,
   upsertHarnessMessage,
   upsertHarnessMachine,
+  // Personal Agent helpers (reusable by T12a / T12b / T13)
+  personalAgentAccountKeyOf,
+  selectPersonalAgent,
+  isPersonalAgentDm,
+  isPersonalAgentActiveDm,
+  isPersonalAgentUser,
+  isPersonalAgentEnabled,
+  isNewerPersonalAgentView,
   // ACP helpers
   pendingAcpApprovalsCount,
   reconcileAcpSelection,
@@ -240,6 +261,8 @@ export type {
   PresenceState,
   ContactsState,
   HarnessState,
+  PersonalAgentState,
+  PersonalAgentStatus,
   AcpState,
   HostConfirmedRole,
   SupervisorState,
@@ -251,6 +274,7 @@ export type AppState = AuthShellState &
   PresenceState &
   ContactsState &
   HarnessState &
+  PersonalAgentState &
   AcpState &
   SupervisorState;
 
@@ -350,6 +374,7 @@ function initialAppState(): AppState {
     ...initialPresenceState(),
     ...initialContactsState(),
     ...initialHarnessState(),
+    ...initialPersonalAgentState(),
     ...initialAcpState(),
     ...initialSupervisorState(),
   };
@@ -403,6 +428,7 @@ export const useAppStore = create<AppState>()((...a) => ({
   ...createPresenceSlice<AppState>()(...a),
   ...createContactsSlice<AppState>()(...a),
   ...createHarnessSlice<AppState>()(...a),
+  ...createPersonalAgentSlice<AppState>()(...a),
   ...createAcpSlice<AppState>()(...a),
   ...createSupervisorSlice<AppState>()(...a),
 }));
@@ -425,12 +451,35 @@ function transformPatch(
 ): Partial<AppState> {
   let nextPatch = patch;
 
-  // 1. Absorb `me` avatar info automatically when `me` changes.
+  // 1. Absorb `me` avatar info automatically when `me` changes, and drop stale
+  //    account-scoped personal agent state on account switch / logout.
   if ("me" in nextPatch && nextPatch.me !== prev.me) {
     const baseAvatars = nextPatch.avatars ?? prev.avatars;
     const absorbed = absorbAvatarUsers(baseAvatars, [nextPatch.me]);
     if (absorbed !== baseAvatars) {
       nextPatch = { ...nextPatch, avatars: absorbed };
+    }
+    if (
+      nextPatch.me?.id !== prev.me?.id &&
+      !("personalAgent" in nextPatch) &&
+      !("personalAgentStatus" in nextPatch) &&
+      !("personalAgentAccountKey" in nextPatch)
+    ) {
+      nextPatch = { ...nextPatch, ...initialPersonalAgentState() };
+    }
+  }
+
+  const pa = nextPatch.personalAgent;
+  const paAgentUserId = pa?.agent_user_id;
+  if ("personalAgent" in nextPatch && pa && paAgentUserId) {
+    const baseAvatars = nextPatch.avatars ?? prev.avatars;
+    const curAv = baseAvatars[paAgentUserId];
+    const merged = mergeAvatar(curAv, { version: pa.avatar_version, has: pa.has_avatar });
+    if (curAv?.version !== merged.version || curAv?.has !== merged.has) {
+      nextPatch = {
+        ...nextPatch,
+        avatars: { ...baseAvatars, [paAgentUserId]: merged },
+      };
     }
   }
 

@@ -94,6 +94,7 @@ import type {
   InviteView,
   MessagesPage,
   MessageView,
+  PersonalAgentView,
   PrefUpdate,
   PushState,
   RequestsView,
@@ -102,6 +103,8 @@ import type {
   PinEntry,
   ServerInfo,
   StorageView,
+  UpdatePersonalAgentReq,
+  UserModelView,
   UserPublic,
 } from "./types";
 
@@ -248,6 +251,7 @@ export function removeServer(url: string): string {
     removeServerData(localStorage, scope);
     removeServerEntry(localStorage, norm);
     bootstrapFallbackServers.delete(norm);
+    personalAgentUnsupportedServers.delete(norm);
   } catch {}
   try {
     sessionStorage.removeItem(kickReasonKey(scope));
@@ -933,6 +937,9 @@ async function call<T>(path: string, init?: RequestInit, opts?: CallOptions): Pr
   return (await (nativeDesktop && init?.method ? whileActive(task) : task)).data;
 }
 
+/** 供按需加载的子模块（如管理员模型配置）复用统一鉴权、刷新与错误处理，避免增大初始 Web 包体。 */
+export const apiRequest = call;
+
 function parseGrantVersionHeader(res: Response): number | null {
   const rawVer = res.headers?.get?.("x-grant-version");
   if (!rawVer) return null;
@@ -1023,11 +1030,27 @@ function syncAccountProfile(u: UserPublic) {
 // ---------- bootstrap ----------
 // 按服务器记录是否缺少 GET /v1/bootstrap（404 降级后本会话不再重复请求）
 const bootstrapFallbackServers = new Set<string>();
+const personalAgentUnsupportedServers = new Set<string>();
 
 /** 测试用：清理按服务器记录的 /v1/bootstrap 404 降级缓存 */
 export function resetBootstrapFallback(srv?: string) {
   if (srv) bootstrapFallbackServers.delete(normalizeServerUrl(srv) ?? srv);
   else bootstrapFallbackServers.clear();
+}
+
+export function isPersonalAgentUnsupported(srv?: string): boolean {
+  const key = normalizeServerUrl(srv ?? getServer()) ?? (srv ?? getServer());
+  return personalAgentUnsupportedServers.has(key);
+}
+
+export function markPersonalAgentUnsupported(srv?: string): void {
+  const key = normalizeServerUrl(srv ?? getServer()) ?? (srv ?? getServer());
+  personalAgentUnsupportedServers.add(key);
+}
+
+export function resetPersonalAgentUnsupported(srv?: string): void {
+  if (srv) personalAgentUnsupportedServers.delete(normalizeServerUrl(srv) ?? srv);
+  else personalAgentUnsupportedServers.clear();
 }
 
 async function fetchLegacyBootstrap(includeAcp: boolean): Promise<BootstrapResult> {
@@ -1097,6 +1120,13 @@ export const bootstrap = {
   },
 };
 
+function avatarFormData(file: Blob): FormData {
+  const fd = new FormData();
+  const ext = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg";
+  fd.append("file", file, `avatar.${ext}`);
+  return fd;
+}
+
 // ---------- auth ----------
 export const auth = {
   register: (username: string, password: string, display_name?: string, inviteCode?: string) =>
@@ -1127,10 +1157,7 @@ export const auth = {
   },
   /** 上传已裁好的头像；字段名 file，返回更新后的本人资料 */
   uploadAvatar: async (file: Blob) => {
-    const fd = new FormData();
-    const ext = file.type === "image/png" ? "png" : file.type === "image/webp" ? "webp" : "jpg";
-    fd.append("file", file, `avatar.${ext}`);
-    const u = await call<UserPublic>("/users/me/avatar", { method: "PUT", body: fd }, { timeoutMs: 0 });
+    const u = await call<UserPublic>("/users/me/avatar", { method: "PUT", body: avatarFormData(file) }, { timeoutMs: 0 });
     syncAccountProfile(u);
     return u;
   },
@@ -1478,9 +1505,9 @@ export const admin = {
   createInvite: (body: CreateInviteReq) => post<InviteView>("/admin/invites", body),
   /** 撤销（幂等 204） */
   revokeInvite: (id: string) => del<void>(`/admin/invites/${id}`),
-  users: (q = "", offset = 0) =>
+  users: (q = "", offset = 0, opts?: { humanOnly?: boolean }) =>
     get<AdminUserView[]>(
-      `/admin/users?offset=${offset}${q ? `&q=${encodeURIComponent(q)}` : ""}`,
+      `/admin/users?offset=${offset}${q ? `&q=${encodeURIComponent(q)}` : ""}${opts?.humanOnly ? "&human_only=true" : ""}`,
     ),
   disable: (id: string) => post(`/admin/users/${id}/disable`),
   enable: (id: string) => post(`/admin/users/${id}/enable`),
@@ -2078,4 +2105,14 @@ export const harnessApi = {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
+};
+
+// 个人 Agent（M1）用户侧接口
+export const personalAgentApi = {
+  get: () => get<PersonalAgentView>("/personal-agent"),
+  update: (body: UpdatePersonalAgentReq) => put<PersonalAgentView>("/personal-agent", body),
+  models: () => get<UserModelView[]>("/personal-agent/models"),
+  uploadAvatar: (file: Blob) =>
+    call<PersonalAgentView>("/personal-agent/avatar", { method: "PUT", body: avatarFormData(file) }, { timeoutMs: 0 }),
+  removeAvatar: () => call<PersonalAgentView>("/personal-agent/avatar", { method: "DELETE" }),
 };

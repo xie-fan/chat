@@ -88,21 +88,28 @@ pub(super) async fn admin_users(
             .replace('_', "\\_");
         sqlx::query_as::<_, UserRow>(
             "SELECT * FROM users
-              WHERE username ILIKE '%' || $1 || '%' ESCAPE '\\'
-                 OR display_name ILIKE '%' || $1 || '%' ESCAPE '\\'
-              ORDER BY created_at LIMIT $2 OFFSET $3",
+              WHERE (NOT $4 OR account_kind = 'human')
+                AND (username ILIKE '%' || $1 || '%' ESCAPE '\\'
+                  OR display_name ILIKE '%' || $1 || '%' ESCAPE '\\')
+              ORDER BY created_at, id LIMIT $2 OFFSET $3",
         )
         .bind(esc)
         .bind(ADMIN_PAGE)
         .bind(q.offset.max(0))
+        .bind(q.human_only)
         .fetch_all(&st.pool)
         .await?
     } else {
-        sqlx::query_as::<_, UserRow>("SELECT * FROM users ORDER BY created_at LIMIT $1 OFFSET $2")
-            .bind(ADMIN_PAGE)
-            .bind(q.offset.max(0))
-            .fetch_all(&st.pool)
-            .await?
+        sqlx::query_as::<_, UserRow>(
+            "SELECT * FROM users
+              WHERE (NOT $3 OR account_kind = 'human')
+              ORDER BY created_at, id LIMIT $1 OFFSET $2",
+        )
+        .bind(ADMIN_PAGE)
+        .bind(q.offset.max(0))
+        .bind(q.human_only)
+        .fetch_all(&st.pool)
+        .await?
     };
     // 每人附件已用存储（V2 P2-1，MF1 修订）：同一 storage_path 只归最早一行的
     // 上传者计费——转发/记录克隆行 uploader=转发者但更晚，不会被计入其配额。

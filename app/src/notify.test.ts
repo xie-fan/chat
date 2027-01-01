@@ -1,4 +1,5 @@
 import { initialHarnessState } from "./stores/harnessSlice";
+import { initialPersonalAgentState } from "./stores/personalAgentSlice";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getServer, session } from "./api";
 import { accountIdOf } from "./servers";
@@ -86,6 +87,7 @@ function state(patch: Partial<AppState> = {}): AppState {
   return {
     me,
     ...initialHarnessState(),
+    ...initialPersonalAgentState(),
     drafts: {},
     conversations: [conv()],
     messages: {},

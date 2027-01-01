@@ -1,6 +1,7 @@
 import { bindStyles } from "../styles/cx";
 import styles from "./ChatScreen.module.css";
 import { Suspense, useEffect, useRef, useState } from "react";
+import { getServer } from "../api";
 import { revealDownloaded } from "../download";
 import {
   dismissToast,
@@ -14,7 +15,7 @@ import {
   resolveRenderedDark,
   toggleQuickTheme,
 } from "../theme";
-import { openConversation, openHarnessMachine, refreshHarnessMachines } from "../ws";
+import { openConversation, openHarnessMachine, refreshHarnessMachines, refreshPersonalAgent } from "../ws";
 import Avatar from "./Avatar";
 import { LazyFallback } from "./ChunkErrorBoundary";
 import { LazyErrorBoundary, retryableLazy } from "./LazyErrorBoundary";
@@ -93,11 +94,16 @@ export default function ChatScreen() {
   // 移动端系统侧滑返回 / Android 返回键 / 浏览器后退历史同步
   useEffect(() => bindBackHistory(), []);
 
-  // 登录或重连后同步机器列表、在场状态和未读数。
+  const paSyncedAccountRef = useRef<string | null>(null);
+  // 登录、切号或重连后同步机器列表、在场状态、未读数与个人 Agent 状态。
   useEffect(() => {
-    if (!wsReady) return;
+    if (!wsReady || !me?.id) return;
     void refreshHarnessMachines().catch(() => {});
-  }, [wsReady]);
+    const key = `${getServer()}|${me.id}`;
+    const force = paSyncedAccountRef.current === key;
+    paSyncedAccountRef.current = key;
+    void refreshPersonalAgent({ force }).catch(() => {});
+  }, [wsReady, me?.id]);
 
   return (
     <div className={cx("shell")} data-critical="shell">

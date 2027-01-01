@@ -1462,3 +1462,145 @@ export interface LocalMcpState {
   error: string | null;
   binding: LocalBinding | null;
 }
+
+// ---------- Personal Agent (M1) ----------
+
+export type PersonalAgentDefaultHarness =
+  | "auto"
+  | "antigravity"
+  | "codex"
+  | "pi"
+  | "deepseek"
+  | "claude";
+
+export interface PersonalAgentView {
+  enabled: boolean;
+  agent_user_id: string | null;
+  dm_id: string | null;
+  username: string | null;
+  display_name: string;
+  persona: string;
+  default_harness: PersonalAgentDefaultHarness | (string & {});
+  has_avatar: boolean;
+  avatar_version: number;
+  primary_model_id: string | null;
+  summary_model_id: string | null;
+  summary_follows_primary: boolean;
+  effective_summary_model_id: string | null;
+  stt_model_id: string | null;
+  updated_at: string | null;
+}
+
+export interface UpdatePersonalAgentReq {
+  enabled?: boolean;
+  display_name?: string;
+  persona?: string;
+  default_harness?: PersonalAgentDefaultHarness;
+  primary_model_id?: string | null;
+  summary_model_id?: string | null;
+  summary_follow_primary?: boolean;
+  stt_model_id?: string | null;
+}
+
+export type ModelProtocol = "openai_chat" | "openai_responses" | "gemini" | "openai_stt";
+export type ModelKind = "llm" | "stt";
+
+export interface ModelCapabilities {
+  vision: boolean;
+  tools: boolean;
+  streaming: boolean;
+  thinking: boolean;
+  audio_input: boolean;
+}
+
+export interface UserModelView {
+  id: string;
+  provider_id: string;
+  provider_name: string;
+  model_id: string;
+  display_name: string;
+  model_kind: ModelKind;
+  protocol: ModelProtocol | (string & {});
+  capabilities: ModelCapabilities;
+  context_limit: number;
+  max_output_tokens: number;
+}
+
+export interface AdminProviderView {
+  id: string;
+  name: string;
+  protocol: ModelProtocol | (string & {});
+  base_url: string;
+  has_api_key: boolean;
+  enabled: boolean;
+  extra_config: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateProviderReq {
+  name: string;
+  protocol: ModelProtocol;
+  base_url?: string;
+  api_key?: string;
+  enabled?: boolean;
+  extra_config?: Record<string, unknown>;
+}
+
+export interface UpdateProviderReq {
+  name?: string;
+  protocol?: ModelProtocol;
+  base_url?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  enabled?: boolean;
+  extra_config?: Record<string, unknown>;
+}
+
+export interface AdminModelView {
+  id: string;
+  provider_id: string;
+  provider_name: string;
+  provider_protocol: ModelProtocol | (string & {});
+  provider_enabled: boolean;
+  has_api_key: boolean;
+  model_id: string;
+  display_name: string;
+  model_kind: ModelKind;
+  protocol: ModelProtocol | (string & {});
+  capabilities: ModelCapabilities;
+  context_limit: number;
+  max_output_tokens: number;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateModelReq {
+  provider_id: string;
+  model_id: string;
+  display_name?: string;
+  model_kind: ModelKind;
+  protocol?: ModelProtocol;
+  capabilities?: ModelCapabilities;
+  context_limit: number;
+  max_output_tokens: number;
+  enabled?: boolean;
+}
+
+export interface UpdateModelReq {
+  model_id?: string;
+  display_name?: string;
+  model_kind?: ModelKind;
+  protocol?: ModelProtocol;
+  capabilities?: ModelCapabilities;
+  context_limit?: number;
+  max_output_tokens?: number;
+  enabled?: boolean;
+}
+
+export interface AdminUserGrantsView {
+  user_id: string;
+  model_ids: string[];
+  models: AdminModelView[];
+}

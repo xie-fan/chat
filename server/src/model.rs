@@ -951,11 +951,26 @@ pub struct StorageView {
     pub quota_bytes: Option<i64>,
 }
 
+fn deserialize_query_bool<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(d)?.as_deref() {
+        Some("1") | Some("true") | Some("TRUE") => Ok(true),
+        Some("0") | Some("false") | Some("FALSE") | Some("") | None => Ok(false),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "invalid boolean query value: {other}"
+        ))),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AdminUsersQuery {
     pub q: Option<String>,
     #[serde(default)]
     pub offset: i64,
+    #[serde(default, deserialize_with = "deserialize_query_bool")]
+    pub human_only: bool,
 }
 
 #[derive(Debug, Deserialize)]

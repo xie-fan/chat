@@ -1,15 +1,24 @@
 import { bindStyles } from "../../styles/cx";
 import styles from "./MePanel.module.css";
-import { useState } from "react";
-import { auth } from "../../api";
+import { Suspense, useState } from "react";
+import { auth, getServer } from "../../api";
 import { clearRecent } from "../../localCache";
 import { notifyEnabled } from "../../notify";
-import { pushToast, setState, useAppSelector, useAppStore } from "../../store";
+import {
+  personalAgentAccountKeyOf,
+  pushToast,
+  selectPersonalAgent,
+  setState,
+  useAppSelector,
+  useAppStore,
+} from "../../store";
 import { readThemeChoice } from "../../theme";
 import { stopWs } from "../../ws";
 import Avatar from "../Avatar";
+import { LazyFallback } from "../ChunkErrorBoundary";
+import { LazyErrorBoundary, retryableLazy } from "../LazyErrorBoundary";
 import SettingsShell from "../SettingsShell";
-import { BellIcon, BotIcon, CpuIcon, SlidersIcon, TerminalIcon, UserIcon } from "../icons";
+import { BellIcon, BotIcon, CpuIcon, SlidersIcon, SparklesIcon, TerminalIcon, UserIcon } from "../icons";
 import AccountSwitcherCard from "./AccountSwitcherCard";
 import AgentSettingsSection from "./AgentSettingsSection";
 import AutostartSetting from "./AutostartSetting";
@@ -26,13 +35,23 @@ import ThemeSetting from "./ThemeSetting";
 import UpdateSetting from "./UpdateSetting";
 
 const cx = bindStyles(styles);
+const PersonalAgentSettings = retryableLazy(() => import("./PersonalAgentSettings"));
 
-/** 设置中心：通用设置、账号与安全（含多账号切换）、消息通知、机器人接入、Agent 配置 */
+/** 设置中心：通用设置、账号与安全（含多账号切换）、个人 Agent、消息通知、机器人接入、Agent 配置 */
 export default function MePanel() {
   const me = useAppSelector((s) => s.me);
   const hostCount = useAppSelector((s) => s.acpHosts.length);
+  const paStatus = useAppSelector((s) => s.personalAgentStatus);
+  const accountKey = personalAgentAccountKeyOf(getServer(), me?.id);
+  const personalAgent = useAppSelector((s) => selectPersonalAgent(s, accountKey));
   const themeChoice = readThemeChoice(localStorage);
   const themeSummary = themeChoice === "dark" ? "深色" : themeChoice === "light" ? "浅色" : "跟随系统";
+  const paSummary =
+    paStatus === "unsupported"
+      ? "暂不支持"
+      : personalAgent?.enabled
+        ? personalAgent.display_name || "已启用"
+        : "未启用";
 
   return (
     <SettingsShell
@@ -70,6 +89,19 @@ export default function MePanel() {
           summary: me ? `@${me.username}` : undefined,
           icon: UserIcon,
           render: () => <AccountSection />,
+        },
+        {
+          id: "personal-agent",
+          label: "个人 Agent",
+          summary: paSummary,
+          icon: () => <SparklesIcon size={18} />,
+          render: () => (
+            <LazyErrorBoundary label="个人 Agent">
+              <Suspense fallback={<LazyFallback label="正在加载个人 Agent 设置…" />}>
+                <PersonalAgentSettings />
+              </Suspense>
+            </LazyErrorBoundary>
+          ),
         },
         {
           id: "notify",

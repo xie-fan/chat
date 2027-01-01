@@ -170,3 +170,143 @@ async fn admin_rules() {
         .unwrap();
     assert_eq!(r.status(), 200);
 }
+
+#[tokio::test]
+async fn admin_users_human_only_filter() {
+    let (_guard, base) = spawn_named_db(&format!("chat_t_adm_human_{}", uniq())).await;
+    let c = http();
+
+    // 顺序：admin -> 个人 Agent（bot）-> 普通机器人（bot）-> bob（human），确保非真人账号夹在分页中间
+    let admin = register(&base, &format!("ad_h_{}", uniq())).await;
+    let pa: Value = c
+        .put(format!("{base}/v1/personal-agent"))
+        .header("authorization", authz(&admin.access))
+        .json(&json!({"enabled": true, "display_name": "AgentFilterTarget"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pa_user_id = pa["agent_user_id"].as_str().unwrap().to_string();
+
+    let bot_res = c
+        .post(format!("{base}/v1/bots"))
+        .header("authorization", authz(&admin.access))
+        .json(&json!({
+            "username": format!("bot_h_{}", uniq()),
+            "display_name": "BotFilterTarget",
+            "webhook_url": ""
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bot_res.status(), 200);
+    let bot: Value = bot_res.json().await.unwrap();
+    let bot_id = bot["id"].as_str().unwrap().to_string();
+
+    let bob = register(&base, &format!("bob_h_{}", uniq())).await;
+
+    // 默认查询保留原有约定：返回全部账号（含个人 Agent 与机器人）
+    let all: Vec<Value> = c
+        .get(format!("{base}/v1/admin/users"))
+        .header("authorization", authz(&admin.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let all_ids: Vec<&str> = all.iter().map(|u| u["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        all_ids,
+        vec![
+            admin.id.as_str(),
+            pa_user_id.as_str(),
+            bot_id.as_str(),
+            bob.id.as_str()
+        ]
+    );
+
+    // human_only=true / 1：仅返回真人账号，先过滤再分页
+    for param in ["human_only=true", "human_only=1"] {
+        let humans: Vec<Value> = c
+            .get(format!("{base}/v1/admin/users?{param}"))
+            .header("authorization", authz(&admin.access))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids: Vec<&str> = humans.iter().map(|u| u["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec![admin.id.as_str(), bob.id.as_str()]);
+    }
+
+    // 分页：无 human_only 时 offset=1 落在个人 Agent；加 human_only=true 时 offset=1 落在 bob
+    let page_all: Vec<Value> = c
+        .get(format!("{base}/v1/admin/users?offset=1"))
+        .header("authorization", authz(&admin.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page_all[0]["id"].as_str().unwrap(), pa_user_id);
+
+    let page_human: Vec<Value> = c
+        .get(format!("{base}/v1/admin/users?offset=1&human_only=true"))
+        .header("authorization", authz(&admin.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let page_human_ids: Vec<&str> = page_human
+        .iter()
+        .map(|u| u["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(page_human_ids, vec![bob.id.as_str()]);
+
+    // 搜索路径同样遵循 human_only 先过滤再分页
+    let search_all: Vec<Value> = c
+        .get(format!("{base}/v1/admin/users?q=FilterTarget"))
+        .header("authorization", authz(&admin.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_all.len(), 2);
+
+    let search_human_none: Vec<Value> = c
+        .get(format!(
+            "{base}/v1/admin/users?q=FilterTarget&human_only=true"
+        ))
+        .header("authorization", authz(&admin.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(search_human_none.is_empty());
+
+    let search_human_bob: Vec<Value> = c
+        .get(format!(
+            "{base}/v1/admin/users?q={}&human_only=true",
+            bob.username
+        ))
+        .header("authorization", authz(&admin.access))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_human_bob.len(), 1);
+    assert_eq!(search_human_bob[0]["id"].as_str().unwrap(), bob.id);
+}

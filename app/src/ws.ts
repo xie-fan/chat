@@ -12,7 +12,11 @@ import {
   getServer,
   harnessApi,
   isDesktopShell,
+  isPersonalAgentUnsupported,
+  markPersonalAgentUnsupported,
   msgs,
+  personalAgentApi,
+  resetPersonalAgentUnsupported,
   serverScope,
   session,
   supervisors,
@@ -46,9 +50,11 @@ import {
   dropConversationCache,
   dropOptimistic,
   getState,
+  isNewerPersonalAgentView,
   isOwnMessage,
   isViewing,
   mergeConversationLists,
+  personalAgentAccountKeyOf,
   pushToast,
   replyPreview,
   resolveAck,
@@ -61,7 +67,7 @@ import {
 import { OutboxCoordinator, type Outgoing } from "./outboxCoordinator";
 import { contiguousSeq, SyncCoordinator } from "./syncCoordinator";
 import { attachNative, nativeCall, nativeDesktop, nativeHidden, stopNative, updateNativeAccess, type CoreEvent } from "./nativeCore";
-import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HarnessMessageView, HarnessMachineView, HostGrantView, MessageView, SupervisorView, WsOut } from "./types";
+import type { AiContext, AcpBootstrap, AcpHost, AttachmentView, BootstrapOptionalSection, BootstrapResult, ConversationView, HarnessMessageView, HarnessMachineView, HostGrantView, MessageView, PersonalAgentView, SupervisorView, WsOut } from "./types";
 
 let ws: WebSocket | null = null;
 let nativeOnline = false;
@@ -410,6 +416,9 @@ export function stopWs() {
   hostGrantsFetchGen++;
   hostGrantsFetchGenById.clear();
   hostGrantsLatestReqGenById.clear();
+  personalAgentAppliedGen = ++personalAgentReqGen;
+  personalAgentInflight = null;
+  closePersonalAgentChannel();
   pendingNotificationRead = null;
   // 只清内存：本地存的待发记录留给该账号下次登录
   revokeAllLocalPreviews();
@@ -441,6 +450,7 @@ export async function startWs() {
   stopped = false;
   wsGen = session(); // P1-10：绑定当前登录会话
   ensureReadSession();
+  openPersonalAgentChannel();
   if (nativeDesktop) {
     window.addEventListener("online", nativeNetworkAvailable);
     const gen = wsGen;
@@ -2138,6 +2148,8 @@ async function refreshByWhat(what: string) {
         appliedGen.me = gen;
         setState({ me });
       }
+    } else if (what === "personal_agent") {
+      await refreshPersonalAgent({ force: true, bumpRevision: true });
     }
   } catch (e) {
     console.warn("refresh failed", e);
@@ -2726,4 +2738,189 @@ export async function updateHarnessMachine(
       send_policy: patch.send_policy === undefined ? m.send_policy : updated.send_policy,
     }),
   }));
+}
+
+// ---------- 个人 Agent（M1）轻量状态同步 ----------
+
+const PA_SYNC_CHANNEL = "chat:personal_agent";
+let personalAgentReqGen = 0;
+let personalAgentAppliedGen = 0;
+let personalAgentInflight: {
+  sess: number;
+  accountKey: string;
+  promise: Promise<PersonalAgentView | null>;
+} | null = null;
+let personalAgentChannel: BroadcastChannel | null = null;
+
+function currentPersonalAgentAccountKey(): string | null {
+  return personalAgentAccountKeyOf(getServer(), getState().me?.id);
+}
+
+function openPersonalAgentChannel() {
+  if (personalAgentChannel || typeof BroadcastChannel === "undefined") return;
+  try {
+    const ch = new BroadcastChannel(PA_SYNC_CHANNEL);
+    ch.onmessage = (ev: MessageEvent) => {
+      const data = ev.data as { accountKey?: unknown; view?: PersonalAgentView } | null;
+      if (!data || typeof data.accountKey !== "string" || !data.view) return;
+      const curKey = currentPersonalAgentAccountKey();
+      if (!curKey || data.accountKey !== curKey) return;
+      const cur = getState();
+      const curView = cur.personalAgentAccountKey === curKey ? cur.personalAgent : null;
+      if (cur.personalAgentStatus === "ready" && !isNewerPersonalAgentView(curView, data.view)) return;
+      personalAgentAppliedGen = ++personalAgentReqGen;
+      setState({
+        personalAgent: data.view,
+        personalAgentAccountKey: curKey,
+        personalAgentStatus: "ready",
+        personalAgentError: "",
+      });
+    };
+    personalAgentChannel = ch;
+  } catch {}
+}
+
+function closePersonalAgentChannel() {
+  if (!personalAgentChannel) return;
+  try {
+    personalAgentChannel.close();
+  } catch {}
+  personalAgentChannel = null;
+}
+
+function broadcastPersonalAgentView(accountKey: string, view: PersonalAgentView) {
+  if (typeof BroadcastChannel === "undefined") return;
+  try {
+    if (personalAgentChannel) {
+      personalAgentChannel.postMessage({ accountKey, view });
+      return;
+    }
+    const ch = new BroadcastChannel(PA_SYNC_CHANNEL);
+    ch.postMessage({ accountKey, view });
+    ch.close();
+  } catch {}
+}
+
+/** 写入最新个人 Agent 视图并作废早先在途 GET，向同源其他窗口广播。 */
+export function applyPersonalAgentView(
+  view: PersonalAgentView,
+  opts?: { broadcast?: boolean; bumpRevision?: boolean },
+): void {
+  const accountKey = currentPersonalAgentAccountKey();
+  if (!accountKey) return;
+  personalAgentAppliedGen = ++personalAgentReqGen;
+  personalAgentInflight = null;
+  setState((s) => ({
+    personalAgent: view,
+    personalAgentAccountKey: accountKey,
+    personalAgentStatus: "ready",
+    personalAgentError: "",
+    ...(opts?.bumpRevision ? { personalAgentRevision: s.personalAgentRevision + 1 } : {}),
+  }));
+  if (opts?.broadcast !== false) broadcastPersonalAgentView(accountKey, view);
+}
+
+/** 拉取当前账号的个人 Agent 状态：兼容旧服 404、合并并发初次请求、按代次丢弃陈旧响应。 */
+export async function refreshPersonalAgent(opts?: {
+  force?: boolean;
+  bumpRevision?: boolean;
+  retryUnsupported?: boolean;
+}): Promise<PersonalAgentView | null> {
+  const sess = session();
+  const srv = getServer();
+  const accountKey = currentPersonalAgentAccountKey();
+  if (!accountKey) return null;
+  if (opts?.retryUnsupported) resetPersonalAgentUnsupported(srv);
+  if (isPersonalAgentUnsupported(srv)) {
+    setState({
+      personalAgent: null,
+      personalAgentAccountKey: accountKey,
+      personalAgentStatus: "unsupported",
+      personalAgentError: "",
+    });
+    return null;
+  }
+  if (
+    !opts?.force &&
+    personalAgentInflight &&
+    personalAgentInflight.sess === sess &&
+    personalAgentInflight.accountKey === accountKey
+  ) {
+    return personalAgentInflight.promise;
+  }
+  const reqGen = ++personalAgentReqGen;
+  const cur = getState();
+  if (cur.personalAgentStatus === "idle" || cur.personalAgentAccountKey !== accountKey) {
+    setState({
+      personalAgentAccountKey: accountKey,
+      personalAgentStatus: "loading",
+      personalAgentError: "",
+    });
+  }
+  let promise!: Promise<PersonalAgentView | null>;
+  promise = (async (): Promise<PersonalAgentView | null> => {
+    try {
+      const view = await personalAgentApi.get();
+      if (
+        sess !== session() ||
+        reqGen < personalAgentAppliedGen ||
+        currentPersonalAgentAccountKey() !== accountKey
+      ) {
+        return null;
+      }
+      personalAgentAppliedGen = reqGen;
+      setState((s) => ({
+        personalAgent: view,
+        personalAgentAccountKey: accountKey,
+        personalAgentStatus: "ready",
+        personalAgentError: "",
+        ...(opts?.bumpRevision ? { personalAgentRevision: s.personalAgentRevision + 1 } : {}),
+      }));
+      return view;
+    } catch (e) {
+      if (
+        sess !== session() ||
+        reqGen < personalAgentAppliedGen ||
+        currentPersonalAgentAccountKey() !== accountKey
+      ) {
+        return null;
+      }
+      if (e instanceof ApiError && e.status === 404) {
+        markPersonalAgentUnsupported(srv);
+        personalAgentAppliedGen = reqGen;
+        setState({
+          personalAgent: null,
+          personalAgentAccountKey: accountKey,
+          personalAgentStatus: "unsupported",
+          personalAgentError: "",
+        });
+        return null;
+      }
+      const msg = e instanceof Error ? e.message : "加载个人 Agent 状态失败";
+      setState((s) => {
+        const keep = s.personalAgentAccountKey === accountKey && s.personalAgent !== null;
+        return {
+          personalAgentAccountKey: accountKey,
+          personalAgentStatus: keep ? "ready" : "error",
+          personalAgentError: msg,
+        };
+      });
+      return null;
+    } finally {
+      if (personalAgentInflight?.promise === promise) personalAgentInflight = null;
+    }
+  })();
+  personalAgentInflight = { sess, accountKey, promise };
+  return promise;
+}
+
+/** 打开个人 Agent 唯一私聊；若会话目录尚未同步到该私聊则补一次目录刷新。 */
+export function openPersonalAgentDm(dmId?: string | null): void {
+  const s = getState();
+  const id = dmId ?? s.personalAgent?.dm_id;
+  if (!id) return;
+  openConversation(id);
+  if (!s.conversations.some((c) => c.id === id)) {
+    void refreshCatalogs().catch(() => {});
+  }
 }
