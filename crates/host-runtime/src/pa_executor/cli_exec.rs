@@ -234,6 +234,37 @@ impl HostRuntime {
         );
     }
 
+    fn finish_cli_canceled_before_start(
+        &self,
+        scope: &PersonalAgentScope,
+        op: &PaOperationRow,
+        summary: &str,
+    ) {
+        let ev = build_outbox_event(
+            scope,
+            op,
+            "canceled",
+            summary,
+            "",
+            json!({
+                "source": "host_cli",
+                "executor": op.executor,
+                "stopped": true,
+                "canceled_before_start": true,
+            }),
+        );
+        let _ = self.store.pa_finish_operation_with_event(
+            scope,
+            &op.operation_id,
+            "canceled",
+            Some(summary),
+            None,
+            None,
+            None,
+            &ev,
+        );
+    }
+
     pub(super) async fn execute_cli_harness_operation(
         &self,
         scope: &PersonalAgentScope,
@@ -298,7 +329,14 @@ impl HostRuntime {
                 .unwrap_or(&op.task_id)
         );
         let session_mutex = self.acquire_pa_session_mutex(&session_lock_key);
-        let _session_guard = session_mutex.lock().await;
+        let _session_guard = tokio::select! {
+            guard = session_mutex.lock() => guard,
+            _ = wait_cancel_signal(&mut cancel_rx) => {
+                let summary = format!("操作在等待会话锁期间已被取消（{}）", op.executor);
+                self.finish_cli_canceled_before_start(scope, op, &summary);
+                return;
+            }
+        };
 
         // 3. Validate kind & native session ID rules before doing any work.
         if op.kind == "create"
@@ -424,19 +462,25 @@ impl HostRuntime {
                 );
                 return;
             };
-            match pa_attachments::stage_operation_attachments(
-                &self.store,
-                &scope.server_url,
-                &host_token,
-                &op.task_id,
-                &op.operation_id,
-                &attachment_ids,
-                work_dir_raw,
-                settings,
-                &self.data_dir,
-            )
-            .await
-            {
+            let stage_res = tokio::select! {
+                res = pa_attachments::stage_operation_attachments(
+                    &self.store,
+                    &scope.server_url,
+                    &host_token,
+                    &op.task_id,
+                    &op.operation_id,
+                    &attachment_ids,
+                    work_dir_raw,
+                    settings,
+                    &self.data_dir,
+                ) => res,
+                _ = wait_cancel_signal(&mut cancel_rx) => {
+                    let summary = format!("操作在准备附件阶段已被取消（{}）", op.executor);
+                    self.finish_cli_canceled_before_start(scope, op, &summary);
+                    return;
+                }
+            };
+            match stage_res {
                 Ok(batch) => batch.files,
                 Err((code, msg)) => {
                     self.finish_cli_failure(
@@ -499,29 +543,7 @@ impl HostRuntime {
                 .is_some_and(|(latest, _)| latest.cancel_requested)
         {
             let summary = format!("操作在启动 {} 前已被取消", op.executor);
-            let ev = build_outbox_event(
-                scope,
-                op,
-                "canceled",
-                &summary,
-                "",
-                json!({
-                    "source": "host_cli",
-                    "executor": op.executor,
-                    "stopped": true,
-                    "canceled_before_start": true,
-                }),
-            );
-            let _ = self.store.pa_finish_operation_with_event(
-                scope,
-                &op.operation_id,
-                "canceled",
-                Some(&summary),
-                None,
-                None,
-                None,
-                &ev,
-            );
+            self.finish_cli_canceled_before_start(scope, op, &summary);
             return;
         }
         if let Err((code, msg)) = self.verify_live_execution_auth(scope, op) {

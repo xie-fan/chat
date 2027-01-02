@@ -21,6 +21,21 @@ use crate::personal_agent::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use tokio::sync::watch;
+
+async fn wait_cancel_signal(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    loop {
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
 
 const CREATE_UNSUPPORTED_MSG: &str = "Antigravity 桌面 App 当前不支持通过 Sidecar 在指定已有项目下新建会话（agentapi new-conversation 无目标项目参数），任务尚未启动。请先在 Antigravity 桌面端对应项目中新建会话，收到汇报后引用该消息即可接续。";
 
@@ -155,12 +170,42 @@ impl HostRuntime {
         );
     }
 
+    fn finish_antigravity_canceled_before_handoff(
+        &self,
+        scope: &PersonalAgentScope,
+        op: &PaOperationRow,
+        summary: &str,
+    ) {
+        pa_attachments::cleanup_operation_attachments(&self.store, &op.operation_id);
+        let payload = enforce_compact_json_budget(
+            json!({
+                "executor": "antigravity",
+                "stopped": true,
+                "canceled_before_start": true,
+            }),
+            MAX_PA_PAYLOAD_BYTES,
+        );
+        let result_str = serde_json::to_string(&payload).ok();
+        let ev = build_outbox_event(scope, op, "canceled", summary, "", payload);
+        let _ = self.store.pa_finish_operation_with_event(
+            scope,
+            &op.operation_id,
+            "canceled",
+            Some(summary),
+            result_str.as_deref(),
+            None,
+            None,
+            &ev,
+        );
+    }
+
     pub(super) async fn execute_antigravity_operation(
         &self,
         scope: &PersonalAgentScope,
         op: &PaOperationRow,
         req_val: &Value,
         settings: &PersonalAgentLocalSettings,
+        mut cancel_rx: watch::Receiver<bool>,
     ) {
         let work_dir = req_val
             .get("work_dir")
@@ -353,19 +398,28 @@ impl HostRuntime {
                 );
                 return;
             };
-            match pa_attachments::stage_operation_attachments(
-                &self.store,
-                &scope.server_url,
-                &host_token,
-                &op.task_id,
-                &op.operation_id,
-                &attachment_ids,
-                work_dir,
-                settings,
-                &self.data_dir,
-            )
-            .await
-            {
+            let stage_res = tokio::select! {
+                res = pa_attachments::stage_operation_attachments(
+                    &self.store,
+                    &scope.server_url,
+                    &host_token,
+                    &op.task_id,
+                    &op.operation_id,
+                    &attachment_ids,
+                    work_dir,
+                    settings,
+                    &self.data_dir,
+                ) => res,
+                _ = wait_cancel_signal(&mut cancel_rx) => {
+                    self.finish_antigravity_canceled_before_handoff(
+                        scope,
+                        op,
+                        "操作在准备附件阶段已被取消",
+                    );
+                    return;
+                }
+            };
+            match stage_res {
                 Ok(batch) => batch
                     .files
                     .into_iter()
@@ -395,30 +449,20 @@ impl HostRuntime {
         };
 
         // 7. Re-check cancel flag and live authorization right before side-effecting dispatch.
-        if let Ok(Some((latest, _))) = self.store.pa_get_operation(scope, &op.operation_id) {
-            if latest.cancel_requested {
-                pa_attachments::cleanup_operation_attachments(&self.store, &op.operation_id);
-                let summary = "操作在向 Antigravity 投递前已被取消".to_string();
-                let ev = build_outbox_event(
-                    scope,
-                    op,
-                    "canceled",
-                    &summary,
-                    "",
-                    json!({ "stopped": true, "canceled_before_start": true }),
-                );
-                let _ = self.store.pa_finish_operation_with_event(
-                    scope,
-                    &op.operation_id,
-                    "canceled",
-                    Some(&summary),
-                    None,
-                    None,
-                    None,
-                    &ev,
-                );
-                return;
-            }
+        if *cancel_rx.borrow()
+            || self
+                .store
+                .pa_get_operation(scope, &op.operation_id)
+                .ok()
+                .flatten()
+                .is_some_and(|(latest, _)| latest.cancel_requested)
+        {
+            self.finish_antigravity_canceled_before_handoff(
+                scope,
+                op,
+                "操作在向 Antigravity 投递前已被取消",
+            );
+            return;
         }
         if let Err((code, msg)) = self.verify_live_execution_auth(scope, op) {
             self.finish_antigravity_failure(
@@ -459,7 +503,31 @@ impl HostRuntime {
             attachments: staged_attachments,
         };
 
-        match self.sidecar_bridge().dispatch_job(job).await {
+        let dispatch_res = tokio::select! {
+            res = self.sidecar_bridge().dispatch_job(job) => Some(res),
+            _ = wait_cancel_signal(&mut cancel_rx) => None,
+        };
+        let Some(dispatch_outcome) = dispatch_res else {
+            if self.sidecar_bridge().cancel_pending_job(&op.operation_id) {
+                self.finish_antigravity_canceled_before_handoff(
+                    scope,
+                    op,
+                    "操作在向 Antigravity Sidecar 移交前已被取消",
+                );
+            } else if self.sidecar_bridge().is_handed_off(&op.operation_id) {
+                // Already handed off to Sidecar: never fabricate canceled or stopped: true.
+                let _ = self.store.pa_cancel_operation(scope, &op.operation_id, None);
+            } else {
+                self.finish_antigravity_canceled_before_handoff(
+                    scope,
+                    op,
+                    "操作在向 Antigravity Sidecar 移交前已被取消",
+                );
+            }
+            return;
+        };
+
+        match dispatch_outcome {
             Ok(res) if res.status == "dispatched" => {
                 // Dispatch receipt MUST stay `running` (waiting for desktop Hook), NEVER `completed`.
                 // Preserve exact Sidecar-delivered instruction verbatim (including `[Chat Attachments]`
@@ -544,15 +612,37 @@ impl HostRuntime {
                     }),
                 );
             }
-            Err(SidecarDispatchError::NotConnected | SidecarDispatchError::BridgeStopped) => {
-                self.finish_antigravity_failure(
+            Err(SidecarDispatchError::Canceled) => {
+                self.finish_antigravity_canceled_before_handoff(
                     scope,
                     op,
-                    true,
-                    "antigravity_sidecar_not_enabled",
-                    "Antigravity Sidecar 已断开或未启用，任务尚未启动",
-                    json!({ "native_session_id": native_session_id }),
+                    "操作在向 Antigravity Sidecar 移交前已被取消",
                 );
+            }
+            Err(SidecarDispatchError::NotConnected | SidecarDispatchError::BridgeStopped) => {
+                let canceled = *cancel_rx.borrow()
+                    || self
+                        .store
+                        .pa_get_operation(scope, &op.operation_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(latest, _)| latest.cancel_requested);
+                if canceled {
+                    self.finish_antigravity_canceled_before_handoff(
+                        scope,
+                        op,
+                        "操作在向 Antigravity Sidecar 移交前已被取消",
+                    );
+                } else {
+                    self.finish_antigravity_failure(
+                        scope,
+                        op,
+                        true,
+                        "antigravity_sidecar_not_enabled",
+                        "Antigravity Sidecar 已断开或未启用，任务尚未启动",
+                        json!({ "native_session_id": native_session_id }),
+                    );
+                }
             }
             Err(SidecarDispatchError::AgentApiUnavailable { code, message }) => {
                 self.finish_antigravity_failure(
@@ -729,5 +819,163 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err_conflict.0, "antigravity_project_conflict");
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_job_without_cancel_requested_or_signal_settles_as_canceled() {
+        use crate::antigravity::SIDECAR_ID;
+        use crate::auth::HostAuthStore;
+        use crate::daemon::HostRuntimeOptions;
+        use crate::http_client_for_url;
+        use crate::pa_executor::compute_pa_request_hash;
+        use crate::personal_agent::HarnessTogglePatch;
+        use crate::personal_agent::PersonalAgentLocalSettingsPatch;
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("host-data");
+        let sandbox = dir.path().join("sandbox");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(home_dir.join(".gemini").join("antigravity")).unwrap();
+
+        let rt = HostRuntime::with_data_dir(
+            data_dir,
+            HostRuntimeOptions {
+                home_dir_override: Some(home_dir.clone()),
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        let server_url = "http://127.0.0.1:3000";
+        let auth = HostAuthStore {
+            server_url: server_url.into(),
+            host_id: Some("host-ag-cancel".into()),
+            host_token: Some("chost_ag".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("AgHost".into()),
+            account_user_id: Some("owner-1".into()),
+        };
+        rt.set_auth(auth.clone());
+        rt.store
+            .sync_grants_for_host(
+                "host-ag-cancel",
+                1,
+                3600,
+                &[crate::store::GrantEntry {
+                    user_id: "owner-1".into(),
+                    role: "owner".into(),
+                }],
+            )
+            .unwrap();
+
+        let scope = PersonalAgentScope::new(server_url, "host-ag-cancel", "owner-1").unwrap();
+        let settings = rt
+            .update_personal_agent_settings(
+                &scope,
+                PersonalAgentLocalSettingsPatch {
+                    local_tools_enabled: Some(true),
+                    approval_mode: Some("allow_all".into()),
+                    allowed_roots: Some(vec![sandbox.to_string_lossy().into_owned()]),
+                    harnesses: Some(vec![HarnessTogglePatch {
+                        id: "antigravity".into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let ag_port = rt.sidecar_bridge().ensure_started().await.unwrap();
+        rt.install_antigravity_sidecar(Some(&home_dir), Some(true))
+            .await
+            .unwrap();
+        let bridge_desc: Value = serde_json::from_str(
+            &std::fs::read_to_string(rt.sidecar_bridge().config_path()).unwrap(),
+        )
+        .unwrap();
+        let ag_secret = bridge_desc["secret"].as_str().unwrap().to_string();
+        let ag_client = http_client_for_url(&format!("http://127.0.0.1:{ag_port}"));
+        let hb_res = ag_client
+            .post(format!("http://127.0.0.1:{ag_port}/sidecar/heartbeat"))
+            .bearer_auth(&ag_secret)
+            .json(&json!({
+                "sidecar_id": SIDECAR_ID,
+                "sidecar_version": "1",
+                "agentapi_available": true,
+                "agentapi_mode": "direct"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb_res.status().as_u16(), 200);
+
+        let task_id = Uuid::new_v4().to_string();
+        let op_id = Uuid::new_v4().to_string();
+        let req_val = json!({
+            "task_id": task_id,
+            "kind": "append",
+            "task_kind": "harness",
+            "executor": "antigravity",
+            "work_dir": sandbox.to_string_lossy(),
+            "native_session_id": "conv-ag-1",
+            "instruction": "continue task",
+            "params": {},
+            "attachment_ids": []
+        });
+        rt.store
+            .pa_submit_operation(
+                &scope,
+                &op_id,
+                &task_id,
+                "append",
+                "harness",
+                "antigravity",
+                &compute_pa_request_hash(&req_val),
+                &req_val.to_string(),
+                Some("conv-ag-1"),
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        let op = rt.store.pa_claim_for_execution(&scope, &op_id).unwrap().unwrap();
+
+        // Keep `cancel_requested == 0` in DB and never fire `cancel_tx`: only call `cancel_pending_job`.
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let rt_exec = rt.clone();
+        let scope_exec = scope.clone();
+        let op_exec = op.clone();
+        let req_exec = req_val.clone();
+        let settings_exec = settings.clone();
+        let exec_handle = tokio::spawn(async move {
+            rt_exec
+                .execute_antigravity_operation(&scope_exec, &op_exec, &req_exec, &settings_exec, cancel_rx)
+                .await;
+        });
+
+        // Wait until `dispatch_job` has queued the job and `cancel_pending_job` removes it pre-handoff
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !rt.sidecar_bridge().cancel_pending_job(&op_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancel_pending_job should remove queued job");
+
+        exec_handle.await.unwrap();
+
+        let (row, ev) = rt.store.pa_get_operation(&scope, &op_id).unwrap().unwrap();
+        assert_eq!(row.status, "canceled");
+        let ev = ev.expect("expected canceled outbox event");
+        assert_eq!(ev.kind, "canceled");
+        let payload: Value = serde_json::from_str(&ev.payload_json).unwrap();
+        assert_eq!(payload["canceled_before_start"], true);
+        assert_eq!(payload["stopped"], true);
+
+        rt.shutdown_all().await;
     }
 }

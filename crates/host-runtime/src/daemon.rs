@@ -7,6 +7,7 @@ use crate::antigravity::bridge::AntigravitySidecarBridge;
 use crate::antigravity::AntigravitySidecarStatus;
 use crate::auth::{HostAuthStore, HostCallbacks};
 use crate::dirs;
+use crate::pa_executor::PaCancelScopeFilter;
 use crate::personal_agent::{
     normalize_server_url, HarnessTogglePatch, LocalAccountScope, PersonalAgentLocalSettings,
     PersonalAgentLocalSettingsPatch, PersonalAgentProject, PersonalAgentScope,
@@ -107,6 +108,8 @@ pub struct HostRuntime {
     auth: Arc<Mutex<Option<HostAuthStore>>>,
     active_account: Arc<Mutex<Option<LocalAccountScope>>>,
     account_epoch: Arc<AtomicU64>,
+    conn_epoch: Arc<AtomicU64>,
+    account_transition_lock: Arc<Mutex<()>>,
     account_sync_lock: Arc<tokio::sync::Mutex<()>>,
     status: Arc<Mutex<PairStatus>>,
     callbacks: Arc<Mutex<Option<Arc<dyn HostCallbacks>>>>,
@@ -163,6 +166,8 @@ impl HostRuntime {
             auth: Arc::new(Mutex::new(auth_loaded)),
             active_account: Arc::new(Mutex::new(None)),
             account_epoch: Arc::new(AtomicU64::new(0)),
+            conn_epoch: Arc::new(AtomicU64::new(0)),
+            account_transition_lock: Arc::new(Mutex::new(())),
             account_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             status: Arc::new(Mutex::new(st)),
             callbacks: Arc::new(Mutex::new(None)),
@@ -492,7 +497,7 @@ impl HostRuntime {
         auth: &HostAuthStore,
         out_tx: &mpsc::Sender<Value>,
     ) -> bool {
-        self.handle_frame(text, auth, out_tx).await
+        self.handle_frame_fenced(text, auth, out_tx, None).await
     }
 
     pub fn install_id(&self) -> uuid::Uuid {
@@ -530,8 +535,15 @@ impl HostRuntime {
         let Some((active, auth)) = self.verify_desktop_session_in_memory()? else {
             return Ok(());
         };
+        let cur_hid = auth.host_id.as_deref().unwrap_or("");
+        if !cur_hid.is_empty()
+            && self
+                .store
+                .is_account_revoked(&auth.server_url, cur_hid, &active.user_id)?
+        {
+            return Err("当前账号已失去该宿主的本机操作权限".into());
+        }
         if let Some(meta) = self.store.grant_cache_meta()? {
-            let cur_hid = auth.host_id.as_deref().unwrap_or("");
             if !cur_hid.is_empty() && meta.host_id == cur_hid {
                 match self.store.grant_role(&active.user_id)?.as_deref() {
                     Some("owner") | Some("operator") => {}
@@ -583,6 +595,8 @@ impl HostRuntime {
         self.store.set_local_policy(&p)?;
         if !enabled {
             self.stop_ws_only();
+            self.cancel_active_pa_ops(PaCancelScopeFilter::All, "宿主机已关闭云端控制");
+            self.sidecar_bridge.stop();
         } else if self.status().paired {
             let _ = self.start_embedded();
         }
@@ -597,13 +611,102 @@ impl HostRuntime {
         self.auth.lock().unwrap().clone()
     }
 
-    fn clear_active_auth_state(&self, server_url: Option<String>) {
+    fn clear_active_auth_state_locked(&self, server_url: Option<String>) {
         *self.auth.lock().unwrap() = None;
         *self.status.lock().unwrap() = PairStatus {
             server_url,
             ..PairStatus::default()
         };
         self.engine.set_host_id("");
+    }
+
+    fn set_auth_locked(&self, auth: HostAuthStore) {
+        let changed = {
+            let cur = self.auth.lock().unwrap();
+            cur.as_ref().map(|a| (&a.server_url, &a.host_id))
+                != Some((&auth.server_url, &auth.host_id))
+        };
+        if changed {
+            let _ = self.store.clear_grant_cache();
+        }
+        if let Some(ref hid) = auth.host_id {
+            self.engine.set_host_id(hid.clone());
+        } else {
+            self.engine.set_host_id("");
+        }
+        {
+            let mut st = self.status.lock().unwrap();
+            st.paired = auth.paired();
+            st.server_url = Some(auth.server_url.clone());
+            st.host_id = auth.host_id.clone();
+            st.host_name = auth.host_name.clone();
+            st.last_error = None;
+        }
+        *self.auth.lock().unwrap() = Some(auth);
+    }
+
+    fn stop_ws_only_locked(&self) -> (u64, Option<watch::Sender<bool>>, Option<Option<String>>) {
+        let conn_gen = self.conn_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let old_stop = self.conn_stop.lock().unwrap().take();
+        *self.live_out_tx.lock().unwrap() = None;
+        self.engine.set_bridge(EngineBridge::default());
+        let was_online_hid = {
+            let mut st = self.status.lock().unwrap();
+            let was = st.online;
+            st.online = false;
+            was.then(|| st.host_id.clone())
+        };
+        (conn_gen, old_stop, was_online_hid)
+    }
+
+    fn finish_stop_ws_only(
+        &self,
+        old_stop: Option<watch::Sender<bool>>,
+        was_online_hid: Option<Option<String>>,
+    ) {
+        if let Some(tx) = old_stop {
+            let _ = tx.send(true);
+        }
+        if let Some(hid) = was_online_hid {
+            if let Some(cb) = self.callbacks() {
+                cb.on_status(false, hid);
+            }
+        }
+    }
+
+    fn cancel_outgoing_account_pa_ops(
+        &self,
+        next_account: Option<&LocalAccountScope>,
+        prev_account: Option<LocalAccountScope>,
+        prev_auth: Option<HostAuthStore>,
+    ) {
+        if next_account.is_none() {
+            self.cancel_active_pa_ops(PaCancelScopeFilter::All, "桌面端账号已退出登录");
+            self.sidecar_bridge.stop();
+        } else if let (Some(prev), Some(pa)) = (prev_account, prev_auth) {
+            if let Some(hid) = pa.host_id {
+                self.cancel_active_pa_ops(
+                    PaCancelScopeFilter::Accounts {
+                        server_url: prev.server_url,
+                        host_id: hid,
+                        user_ids: vec![prev.user_id],
+                    },
+                    "桌面端已切换账号",
+                );
+            }
+        }
+    }
+
+    fn is_connection_current(
+        &self,
+        conn_gen: u64,
+        acct_gen: u64,
+        stop_rx: &watch::Receiver<bool>,
+    ) -> bool {
+        self.conn_epoch.load(Ordering::SeqCst) == conn_gen
+            && self.account_epoch.load(Ordering::SeqCst) == acct_gen
+            && !*stop_rx.borrow()
+            && self.local_policy().cloud_control_enabled
     }
 
     fn try_load_verified_local_auth(
@@ -631,27 +734,42 @@ impl HostRuntime {
         &self,
         account: Option<LocalAccountScope>,
     ) -> Result<PairStatus, String> {
-        let same = *self.active_account.lock().unwrap() == account;
-        if same && (account.is_some() || self.current_auth().is_none()) {
-            return Ok(self.status());
-        }
-        self.account_epoch.fetch_add(1, Ordering::SeqCst);
-        self.stop_ws_only();
-        let _ = self.store.clear_grant_cache();
-        *self.active_account.lock().unwrap() = account.clone();
+        let (epoch, prev_account, prev_auth, old_stop, was_online_hid, has_auth) = {
+            let _guard = self.account_transition_lock.lock().unwrap();
+            let same = *self.active_account.lock().unwrap() == account;
+            if same && (account.is_some() || self.auth.lock().unwrap().is_none()) {
+                return Ok(self.status());
+            }
+            let prev_account = self.active_account.lock().unwrap().clone();
+            let prev_auth = self.auth.lock().unwrap().clone();
+            let epoch = self.account_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            let (_conn_gen, old_stop, was_online_hid) = self.stop_ws_only_locked();
+            let _ = self.store.clear_grant_cache();
+            *self.active_account.lock().unwrap() = account.clone();
 
-        let Some(acc) = account else {
-            self.clear_active_auth_state(None);
-            return Ok(self.status());
+            let has_auth = if let Some(ref acc) = account {
+                if let Some(auth) = self.try_load_verified_local_auth(acc)? {
+                    self.set_auth_locked(auth);
+                    true
+                } else {
+                    self.clear_active_auth_state_locked(Some(acc.server_url.clone()));
+                    false
+                }
+            } else {
+                self.clear_active_auth_state_locked(None);
+                false
+            };
+            (epoch, prev_account, prev_auth, old_stop, was_online_hid, has_auth)
         };
 
-        if let Some(auth) = self.try_load_verified_local_auth(&acc)? {
-            self.set_auth(auth);
-            if self.local_policy().cloud_control_enabled {
-                let _ = self.start_embedded();
-            }
-        } else {
-            self.clear_active_auth_state(Some(acc.server_url));
+        self.finish_stop_ws_only(old_stop, was_online_hid);
+        self.cancel_outgoing_account_pa_ops(account.as_ref(), prev_account, prev_auth);
+
+        if has_auth
+            && self.account_epoch.load(Ordering::SeqCst) == epoch
+            && self.local_policy().cloud_control_enabled
+        {
+            let _ = self.start_embedded();
         }
         Ok(self.status())
     }
@@ -666,43 +784,77 @@ impl HostRuntime {
         access_token: Option<&str>,
     ) -> Result<PairStatus, String> {
         let token = access_token.map(str::trim).filter(|s| !s.is_empty());
-        let same = *self.active_account.lock().unwrap() == account;
-        if same {
-            if account.is_none() {
-                if self.current_auth().is_none() {
+        let (same, epoch, prev_account, prev_auth, old_stop, was_online_hid, fast_loaded) = {
+            let _guard = self.account_transition_lock.lock().unwrap();
+            let same = *self.active_account.lock().unwrap() == account;
+            let cur_has_auth = self.auth.lock().unwrap().is_some();
+            if same {
+                if account.is_none() {
+                    if !cur_has_auth {
+                        return Ok(self.status());
+                    }
+                } else if cur_has_auth {
+                    return Ok(self.status());
+                } else if token.is_none() {
+                    drop(_guard);
+                    let _sync = self.account_sync_lock.lock().await;
                     return Ok(self.status());
                 }
-            } else if self.current_auth().is_some() {
-                return Ok(self.status());
-            } else if token.is_none() {
-                // If another call is currently verifying legacy migration for this same account,
-                // wait for it to finish so callers observe the converged PairStatus.
-                let _sync = self.account_sync_lock.lock().await;
-                return Ok(self.status());
             }
-        }
 
-        let epoch = self.account_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            let prev_account = self.active_account.lock().unwrap().clone();
+            let prev_auth = self.auth.lock().unwrap().clone();
+            let epoch = self.account_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            let (old_stop, was_online_hid) = if !same {
+                let (_cg, old_stop, was_online_hid) = self.stop_ws_only_locked();
+                let _ = self.store.clear_grant_cache();
+                *self.active_account.lock().unwrap() = account.clone();
+                (old_stop, was_online_hid)
+            } else {
+                (None, None)
+            };
+
+            let fast_loaded = if let Some(ref acc) = account {
+                if let Some(auth) = self.try_load_verified_local_auth(acc)? {
+                    self.set_auth_locked(auth);
+                    true
+                } else {
+                    self.clear_active_auth_state_locked(Some(acc.server_url.clone()));
+                    false
+                }
+            } else {
+                self.clear_active_auth_state_locked(None);
+                false
+            };
+            (
+                same,
+                epoch,
+                prev_account,
+                prev_auth,
+                old_stop,
+                was_online_hid,
+                fast_loaded,
+            )
+        };
+
         if !same {
-            self.stop_ws_only();
-            let _ = self.store.clear_grant_cache();
-            *self.active_account.lock().unwrap() = account.clone();
+            self.finish_stop_ws_only(old_stop, was_online_hid);
+            self.cancel_outgoing_account_pa_ops(account.as_ref(), prev_account, prev_auth);
+        } else if account.is_none() {
+            self.cancel_outgoing_account_pa_ops(None, prev_account, prev_auth);
         }
 
         let Some(acc) = account else {
-            self.clear_active_auth_state(None);
             return Ok(self.status());
         };
-
-        if let Some(auth) = self.try_load_verified_local_auth(&acc)? {
-            self.set_auth(auth);
-            if self.local_policy().cloud_control_enabled {
+        if fast_loaded {
+            if self.account_epoch.load(Ordering::SeqCst) == epoch
+                && self.local_policy().cloud_control_enabled
+            {
                 let _ = self.start_embedded();
             }
             return Ok(self.status());
         }
-
-        self.clear_active_auth_state(Some(acc.server_url.clone()));
 
         let Some(token) = token else {
             return Ok(self.status());
@@ -721,15 +873,21 @@ impl HostRuntime {
         }
 
         let _sync = self.account_sync_lock.lock().await;
-        if self.account_epoch.load(Ordering::SeqCst) != epoch {
-            return Ok(self.status());
-        }
-        if let Some(auth) = self.try_load_verified_local_auth(&acc)? {
-            self.set_auth(auth);
-            if self.local_policy().cloud_control_enabled {
-                let _ = self.start_embedded();
+        {
+            let _guard = self.account_transition_lock.lock().unwrap();
+            if self.account_epoch.load(Ordering::SeqCst) != epoch {
+                return Ok(self.status());
             }
-            return Ok(self.status());
+            if let Some(auth) = self.try_load_verified_local_auth(&acc)? {
+                self.set_auth_locked(auth);
+                drop(_guard);
+                if self.account_epoch.load(Ordering::SeqCst) == epoch
+                    && self.local_policy().cloud_control_enabled
+                {
+                    let _ = self.start_embedded();
+                }
+                return Ok(self.status());
+            }
         }
 
         let Some(mut legacy) = HostAuthStore::load_from(self.auth_file_path()).filter(|l| {
@@ -768,48 +926,34 @@ impl HostRuntime {
         .await
         .unwrap_or(false);
 
-        if self.account_epoch.load(Ordering::SeqCst) != epoch {
-            return Ok(self.status());
-        }
-        if !verified {
-            // Insufficient proof or verification unavailable: keep legacy `host-auth.json` untouched.
-            return Ok(self.status());
+        {
+            let _guard = self.account_transition_lock.lock().unwrap();
+            if self.account_epoch.load(Ordering::SeqCst) != epoch {
+                return Ok(self.status());
+            }
+            if !verified {
+                // Insufficient proof or verification unavailable: keep legacy `host-auth.json` untouched.
+                return Ok(self.status());
+            }
+
+            legacy.server_url = acc.server_url.clone();
+            legacy.account_user_id = Some(acc.user_id.clone());
+            self.store.set_account_host_auth(&acc, &legacy)?;
+            let _ = legacy.save_to(self.auth_file_path());
+            self.set_auth_locked(legacy);
         }
 
-        legacy.server_url = acc.server_url.clone();
-        legacy.account_user_id = Some(acc.user_id.clone());
-        self.store.set_account_host_auth(&acc, &legacy)?;
-        let _ = legacy.save_to(self.auth_file_path());
-        self.set_auth(legacy);
-        if self.local_policy().cloud_control_enabled {
+        if self.account_epoch.load(Ordering::SeqCst) == epoch
+            && self.local_policy().cloud_control_enabled
+        {
             let _ = self.start_embedded();
         }
         Ok(self.status())
     }
 
     pub fn set_auth(&self, auth: HostAuthStore) {
-        let changed = {
-            let cur = self.auth.lock().unwrap();
-            cur.as_ref().map(|a| (&a.server_url, &a.host_id))
-                != Some((&auth.server_url, &auth.host_id))
-        };
-        if changed {
-            let _ = self.store.clear_grant_cache();
-        }
-        if let Some(ref hid) = auth.host_id {
-            self.engine.set_host_id(hid.clone());
-        } else {
-            self.engine.set_host_id("");
-        }
-        {
-            let mut st = self.status.lock().unwrap();
-            st.paired = auth.paired();
-            st.server_url = Some(auth.server_url.clone());
-            st.host_id = auth.host_id.clone();
-            st.host_name = auth.host_name.clone();
-            st.last_error = None;
-        }
-        *self.auth.lock().unwrap() = Some(auth);
+        let _guard = self.account_transition_lock.lock().unwrap();
+        self.set_auth_locked(auth);
     }
 
     pub async fn pair(
@@ -821,8 +965,19 @@ impl HostRuntime {
         let auth =
             HostAuthStore::pair_with_code(&http_client_for_url(server_url), server_url, code, host_name)
                 .await?;
-        let _ = auth.save_to(self.auth_file_path());
-        self.set_auth(auth);
+        {
+            let _guard = self.account_transition_lock.lock().unwrap();
+            self.account_epoch.fetch_add(1, Ordering::SeqCst);
+            if let Some(ref hid) = auth.host_id {
+                let _ = self.store.clear_account_revoked(
+                    &auth.server_url,
+                    hid,
+                    auth.account_user_id.as_deref(),
+                );
+            }
+            let _ = auth.save_to(self.auth_file_path());
+            self.set_auth_locked(auth);
+        }
         Ok(self.status())
     }
 
@@ -846,74 +1001,108 @@ impl HostRuntime {
     ) -> Result<PairStatus, String> {
         let _ = HostAuthStore::validate_server_url(server_url)?;
         let norm_server = normalize_server_url(server_url);
-        let resolved_account = account_user_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                self.active_account()
-                    .filter(|a| a.server_url == norm_server)
-                    .map(|a| a.user_id)
-            });
-        if self.desktop_account_scoped && resolved_account.is_none() {
-            return Err("当前未登录账号，无法配对本机宿主".into());
-        }
-        self.account_epoch.fetch_add(1, Ordering::SeqCst);
-        let auth = HostAuthStore {
-            server_url: norm_server.clone(),
-            host_id: Some(host_id.trim().into()),
-            host_token: Some(host_token.trim().into()),
-            access_token: String::new(),
-            refresh_token: None,
-            host_name: host_name
+        let epoch = {
+            let _guard = self.account_transition_lock.lock().unwrap();
+            let resolved_account = account_user_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            account_user_id: resolved_account.clone(),
-        };
-        if let Some(ref uid) = resolved_account {
-            let scope = LocalAccountScope::new(&norm_server, uid)?;
-            self.store.set_account_host_auth(&scope, &auth)?;
-            *self.active_account.lock().unwrap() = Some(scope);
-        }
-        let should_write_legacy_file = if let Some(ref uid) = resolved_account {
-            match HostAuthStore::load_from(self.auth_file_path()) {
-                None => true,
-                Some(disk) => {
-                    normalize_server_url(&disk.server_url) == norm_server
-                        && disk.account_user_id.as_deref() == Some(uid.as_str())
-                }
+                .map(str::to_owned)
+                .or_else(|| {
+                    self.active_account
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .filter(|a| a.server_url == norm_server)
+                        .map(|a| a.user_id.clone())
+                });
+            if self.desktop_account_scoped && resolved_account.is_none() {
+                return Err("当前未登录账号，无法配对本机宿主".into());
             }
-        } else {
-            true
+            let epoch = self.account_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            let auth = HostAuthStore {
+                server_url: norm_server.clone(),
+                host_id: Some(host_id.trim().into()),
+                host_token: Some(host_token.trim().into()),
+                access_token: String::new(),
+                refresh_token: None,
+                host_name: host_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                account_user_id: resolved_account.clone(),
+            };
+            if let Some(ref uid) = resolved_account {
+                let scope = LocalAccountScope::new(&norm_server, uid)?;
+                self.store.set_account_host_auth(&scope, &auth)?;
+                *self.active_account.lock().unwrap() = Some(scope);
+            }
+            let should_write_legacy_file = if let Some(ref uid) = resolved_account {
+                match HostAuthStore::load_from(self.auth_file_path()) {
+                    None => true,
+                    Some(disk) => {
+                        normalize_server_url(&disk.server_url) == norm_server
+                            && disk.account_user_id.as_deref() == Some(uid.as_str())
+                    }
+                }
+            } else {
+                true
+            };
+            if should_write_legacy_file {
+                auth.save_to(self.auth_file_path())?;
+            }
+            let _ = self.store.clear_account_revoked(
+                &norm_server,
+                host_id,
+                resolved_account.as_deref(),
+            );
+            self.set_auth_locked(auth);
+            epoch
         };
-        if should_write_legacy_file {
-            auth.save_to(self.auth_file_path())?;
+        if self.account_epoch.load(Ordering::SeqCst) == epoch {
+            let _ = self.start_embedded();
         }
-        self.set_auth(auth);
-        let _ = self.start_embedded();
         Ok(self.status())
     }
 
     pub fn unpair(&self) -> Result<(), String> {
-        self.account_epoch.fetch_add(1, Ordering::SeqCst);
-        self.stop_ws_only();
-        self.cli_probe_cache.clear();
-        let _ = self.store.clear_grant_cache();
-        let active = self.active_account();
-        if let Some(ref acc) = active {
-            self.store.delete_account_host_auth(acc)?;
-            if let Some(disk) = HostAuthStore::load_from(self.auth_file_path()) {
-                if normalize_server_url(&disk.server_url) == acc.server_url
-                    && disk.account_user_id.as_deref() == Some(acc.user_id.as_str())
-                {
-                    HostAuthStore::clear_at(self.auth_file_path())?;
+        let (prev_auth, old_stop, was_online_hid) = {
+            let _guard = self.account_transition_lock.lock().unwrap();
+            let prev_auth = self.auth.lock().unwrap().clone();
+            let active = self.active_account.lock().unwrap().clone();
+            self.account_epoch.fetch_add(1, Ordering::SeqCst);
+            let (_cg, old_stop, was_online_hid) = self.stop_ws_only_locked();
+            self.cli_probe_cache.clear();
+            let _ = self.store.clear_grant_cache();
+            if let Some(ref acc) = active {
+                self.store.delete_account_host_auth(acc)?;
+                if let Some(disk) = HostAuthStore::load_from(self.auth_file_path()) {
+                    if normalize_server_url(&disk.server_url) == acc.server_url
+                        && disk.account_user_id.as_deref() == Some(acc.user_id.as_str())
+                    {
+                        HostAuthStore::clear_at(self.auth_file_path())?;
+                    }
                 }
+            } else if !self.desktop_account_scoped {
+                HostAuthStore::clear_at(self.auth_file_path())?;
             }
-        } else if !self.desktop_account_scoped {
-            HostAuthStore::clear_at(self.auth_file_path())?;
+            self.clear_active_auth_state_locked(active.map(|a| a.server_url));
+            (prev_auth, old_stop, was_online_hid)
+        };
+        self.finish_stop_ws_only(old_stop, was_online_hid);
+        if let Some(pa) = prev_auth {
+            if let Some(hid) = pa.host_id {
+                self.cancel_active_pa_ops(
+                    PaCancelScopeFilter::Host {
+                        server_url: pa.server_url,
+                        host_id: hid,
+                    },
+                    "宿主机已取消配对",
+                );
+            } else {
+                self.cancel_active_pa_ops(PaCancelScopeFilter::All, "宿主机已取消配对");
+            }
         }
-        self.clear_active_auth_state(active.map(|a| a.server_url));
+        self.sidecar_bridge.stop();
         Ok(())
     }
 
@@ -1150,44 +1339,65 @@ impl HostRuntime {
         if !self.local_policy().cloud_control_enabled {
             return Ok(());
         }
-        let has_auth = self.auth.lock().unwrap().is_some();
-        if !has_auth {
-            return Err("宿主机尚未配对".into());
-        }
-        self.stop_ws_only();
-        let bridge = self.sidecar_bridge.clone();
+        let (conn_gen, acct_gen, expected_account, stop_rx, done_tx, old_stop, was_online_hid) = {
+            let _guard = self.account_transition_lock.lock().unwrap();
+            if self.auth.lock().unwrap().is_none() {
+                return Err("宿主机尚未配对".into());
+            }
+            let (conn_gen, old_stop, was_online_hid) = self.stop_ws_only_locked();
+            let acct_gen = self.account_epoch.load(Ordering::SeqCst);
+            let expected_account = self.active_account.lock().unwrap().clone();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let (done_tx, done_rx) = watch::channel(false);
+            *self.conn_stop.lock().unwrap() = Some(stop_tx);
+            *self.conn_done.lock().unwrap() = Some(done_rx);
+            (
+                conn_gen,
+                acct_gen,
+                expected_account,
+                stop_rx,
+                done_tx,
+                old_stop,
+                was_online_hid,
+            )
+        };
+        self.finish_stop_ws_only(old_stop, was_online_hid);
+
+        let rt_bridge = self.clone();
         tokio::spawn(async move {
-            let _ = bridge.ensure_started().await;
+            if rt_bridge.conn_epoch.load(Ordering::SeqCst) != conn_gen
+                || rt_bridge.account_epoch.load(Ordering::SeqCst) != acct_gen
+                || !rt_bridge.local_policy().cloud_control_enabled
+            {
+                return;
+            }
+            let _ = rt_bridge.sidecar_bridge.ensure_started().await;
+            if rt_bridge.conn_epoch.load(Ordering::SeqCst) != conn_gen
+                || rt_bridge.account_epoch.load(Ordering::SeqCst) != acct_gen
+            {
+                if !rt_bridge.local_policy().cloud_control_enabled
+                    || rt_bridge.auth.lock().unwrap().is_none()
+                {
+                    rt_bridge.sidecar_bridge.stop();
+                }
+            }
         });
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let (done_tx, done_rx) = watch::channel(false);
-        *self.conn_stop.lock().unwrap() = Some(stop_tx);
-        *self.conn_done.lock().unwrap() = Some(done_rx);
 
         let rt = self.clone();
         tokio::spawn(async move {
-            rt.connection_loop(stop_rx).await;
+            rt.connection_loop(stop_rx, conn_gen, acct_gen, expected_account)
+                .await;
             let _ = done_tx.send(true);
         });
         Ok(())
     }
 
     pub fn stop_ws_only(&self) {
-        if let Some(tx) = self.conn_stop.lock().unwrap().take() {
-            let _ = tx.send(true);
-        }
-        *self.live_out_tx.lock().unwrap() = None;
-        let prev = {
-            let mut st = self.status.lock().unwrap();
-            let was = st.online;
-            st.online = false;
-            was.then(|| st.host_id.clone())
+        let (_conn_gen, old_stop, was_online_hid) = {
+            let _guard = self.account_transition_lock.lock().unwrap();
+            self.stop_ws_only_locked()
         };
-        if let Some(hid) = prev {
-            if let Some(cb) = self.callbacks() {
-                cb.on_status(false, hid);
-            }
-        }
+        self.finish_stop_ws_only(old_stop, was_online_hid);
     }
 
     pub fn stop(&self, keep_paired: bool) {
@@ -1210,6 +1420,7 @@ impl HostRuntime {
 
     pub async fn shutdown_all(&self) {
         self.stop_ws_only();
+        self.cancel_active_pa_ops(PaCancelScopeFilter::All, "宿主机已关闭");
         self.cli_probe_cache.clear();
         self.sidecar_bridge.stop();
         if let Some(tx) = self.bg_started.lock().unwrap().take() {
@@ -1250,6 +1461,16 @@ impl HostRuntime {
         if let Some(active) = self.active_account() {
             if sender_id.trim() != active.user_id {
                 return Err("发送者与当前桌面端登录账号不一致".into());
+            }
+        }
+        if let Some(auth) = self.current_auth() {
+            let cur_hid = auth.host_id.as_deref().unwrap_or("");
+            if !cur_hid.is_empty()
+                && self
+                    .store
+                    .is_account_revoked(&auth.server_url, cur_hid, sender_id.trim())?
+            {
+                return Err("当前账号无本机操作权限".into());
             }
         }
         let cached_role = self.store.grant_role(sender_id)?;
@@ -1312,7 +1533,27 @@ impl HostRuntime {
         self.engine.set_remote_supervisor_meta(Some(sup_val.clone()));
     }
 
+    #[cfg(test)]
     async fn handle_inbox_message(&self, v: &Value, out_tx: &mpsc::Sender<Value>) {
+        self.handle_inbox_message_fenced(v, out_tx, None).await;
+    }
+
+    async fn handle_inbox_message_fenced(
+        &self,
+        v: &Value,
+        out_tx: &mpsc::Sender<Value>,
+        conn_fence: Option<(u64, u64)>,
+    ) {
+        let is_current = || {
+            conn_fence.is_none_or(|(cg, ag)| {
+                self.conn_epoch.load(Ordering::SeqCst) == cg
+                    && self.account_epoch.load(Ordering::SeqCst) == ag
+                    && self.local_policy().cloud_control_enabled
+            })
+        };
+        if !is_current() {
+            return;
+        }
         let Some(conv_id) = v["conversation_id"].as_str() else {
             return;
         };
@@ -1364,7 +1605,7 @@ impl HostRuntime {
                         self.emit_reply_status(&reply, &reply.status, None, reply.error_text.as_deref());
                         let rt = self.clone();
                         tokio::spawn(async move {
-                            rt.sync_pending_reply(reply).await;
+                            rt.sync_pending_reply_fenced(reply, conn_fence).await;
                         });
                     }
                 }
@@ -1400,7 +1641,7 @@ impl HostRuntime {
             }))
             .await;
 
-        if !inserted || self.engine.remote_supervisor_disabled() {
+        if !inserted || self.engine.remote_supervisor_disabled() || !is_current() {
             return;
         }
 
@@ -1421,6 +1662,10 @@ impl HostRuntime {
     }
 
     pub async fn flush_ready_replies(&self) {
+        self.flush_ready_replies_fenced(None).await;
+    }
+
+    async fn flush_ready_replies_fenced(&self, conn_fence: Option<(u64, u64)>) {
         let ready = self
             .store
             .list_pending_replies_by_status(Some("ready"))
@@ -1429,7 +1674,14 @@ impl HostRuntime {
             if !self.status().online {
                 return;
             }
-            self.sync_pending_reply(r).await;
+            if let Some((cg, ag)) = conn_fence {
+                if self.conn_epoch.load(Ordering::SeqCst) != cg
+                    || self.account_epoch.load(Ordering::SeqCst) != ag
+                {
+                    return;
+                }
+            }
+            self.sync_pending_reply_fenced(r, conn_fence).await;
         }
     }
 
@@ -1451,9 +1703,53 @@ impl HostRuntime {
         }));
     }
 
+    fn is_reply_sync_current(
+        &self,
+        acct_gen: u64,
+        auth: &HostAuthStore,
+        conn_fence: Option<(u64, u64)>,
+    ) -> bool {
+        if self.account_epoch.load(Ordering::SeqCst) != acct_gen {
+            return false;
+        }
+        if let Some((cg, ag)) = conn_fence {
+            if self.conn_epoch.load(Ordering::SeqCst) != cg
+                || self.account_epoch.load(Ordering::SeqCst) != ag
+            {
+                return false;
+            }
+        }
+        self.auth.lock().unwrap().as_ref().is_some_and(|cur| {
+            normalize_server_url(&cur.server_url) == normalize_server_url(&auth.server_url)
+                && cur.host_id == auth.host_id
+                && cur.account_user_id == auth.account_user_id
+                && cur.host_token == auth.host_token
+        })
+    }
+
     pub async fn sync_pending_reply(&self, reply: PendingReply) {
-        let Some(auth) = self.auth.lock().unwrap().clone() else {
-            return;
+        self.sync_pending_reply_fenced(reply, None).await;
+    }
+
+    async fn sync_pending_reply_fenced(
+        &self,
+        reply: PendingReply,
+        conn_fence: Option<(u64, u64)>,
+    ) {
+        let (acct_gen, auth) = {
+            let _guard = self.account_transition_lock.lock().unwrap();
+            if let Some((cg, ag)) = conn_fence {
+                if self.conn_epoch.load(Ordering::SeqCst) != cg
+                    || self.account_epoch.load(Ordering::SeqCst) != ag
+                {
+                    return;
+                }
+            }
+            let acct_gen = self.account_epoch.load(Ordering::SeqCst);
+            let Some(auth) = self.auth.lock().unwrap().clone() else {
+                return;
+            };
+            (acct_gen, auth)
         };
         let Some(token) = auth.host_token.clone() else {
             return;
@@ -1462,6 +1758,9 @@ impl HostRuntime {
 
         let mut uploaded_att_id: Option<String> = None;
         if let Some(ref local_path) = reply.attachment_path {
+            if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
+                return;
+            }
             if let Ok(bytes) = std::fs::read(local_path) {
                 let fname = reply
                     .attachment_name
@@ -1485,6 +1784,9 @@ impl HostRuntime {
                     .send()
                     .await
                 {
+                    if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
+                        return;
+                    }
                     if resp.status().is_success() {
                         if let Ok(val) = resp.json::<Value>().await {
                             uploaded_att_id = val["id"].as_str().map(str::to_owned);
@@ -1492,6 +1794,10 @@ impl HostRuntime {
                     }
                 }
             }
+        }
+
+        if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
+            return;
         }
 
         let mut body = json!({
@@ -1519,12 +1825,18 @@ impl HostRuntime {
                     .await
                     .ok()
                     .and_then(|v| v["id"].as_str().map(str::to_owned));
+                if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
+                    return;
+                }
                 let _ = self
                     .store
                     .update_pending_reply_status(&reply.id, "synced", None, false);
                 self.emit_reply_status(&reply, "synced", server_msg_id.as_deref(), None);
             }
             Ok(resp) if resp.status().as_u16() == 403 || resp.status().as_u16() == 404 => {
+                if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
+                    return;
+                }
                 let err = format!("服务端拒绝发信 ({})", resp.status());
                 let _ = self.store.update_pending_reply_status(
                     &reply.id,
@@ -1535,6 +1847,9 @@ impl HostRuntime {
                 self.emit_reply_status(&reply, "local_only", None, Some(&err));
             }
             Ok(resp) => {
+                if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
+                    return;
+                }
                 let err = format!("补传失败 ({})", resp.status());
                 let _ = self
                     .store
@@ -1542,6 +1857,9 @@ impl HostRuntime {
                 self.emit_reply_status(&reply, "ready", None, Some(&err));
             }
             Err(e) => {
+                if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
+                    return;
+                }
                 let err = format!("网络异常：{e}");
                 let _ = self
                     .store
@@ -1551,19 +1869,35 @@ impl HostRuntime {
         }
     }
 
-    async fn connection_loop(&self, mut stop_rx: watch::Receiver<bool>) {
+    async fn connection_loop(
+        &self,
+        mut stop_rx: watch::Receiver<bool>,
+        conn_gen: u64,
+        acct_gen: u64,
+        expected_account: Option<LocalAccountScope>,
+    ) {
         let mut backoff = Duration::from_secs(1);
         loop {
-            if *stop_rx.borrow() || !self.local_policy().cloud_control_enabled {
+            if !self.is_connection_current(conn_gen, acct_gen, &stop_rx) {
                 break;
             }
-            let Some(mut auth) = self.auth.lock().unwrap().clone() else {
-                break;
+            let mut auth = {
+                let _guard = self.account_transition_lock.lock().unwrap();
+                if !self.is_connection_current(conn_gen, acct_gen, &stop_rx) {
+                    break;
+                }
+                let Some(a) = self.auth.lock().unwrap().clone() else {
+                    break;
+                };
+                a
             };
             let cb = self.callbacks();
             let ws_url = match acquire_ws_url(&mut auth, cb.as_deref()).await {
                 Ok(url) => url,
                 Err(err) => {
+                    if !self.is_connection_current(conn_gen, acct_gen, &stop_rx) {
+                        break;
+                    }
                     let msg = format!("获取连接凭证失败：{err}");
                     self.status.lock().unwrap().last_error = Some(msg);
                     if let Some(cb) = cb {
@@ -1579,18 +1913,63 @@ impl HostRuntime {
                     continue;
                 }
             };
-            *self.auth.lock().unwrap() = Some(auth.clone());
-            let outcome = self.run_connection(&auth, &ws_url, &mut stop_rx).await;
-            *self.live_out_tx.lock().unwrap() = None;
-            self.status.lock().unwrap().online = false;
-            self.engine.set_bridge(EngineBridge::default());
-            if let Some(cb) = self.callbacks() {
-                cb.on_status(false, auth.host_id.clone());
+            {
+                let _guard = self.account_transition_lock.lock().unwrap();
+                if !self.is_connection_current(conn_gen, acct_gen, &stop_rx) {
+                    break;
+                }
+                let cur_matches = self.auth.lock().unwrap().as_ref().is_some_and(|cur| {
+                    normalize_server_url(&cur.server_url) == normalize_server_url(&auth.server_url)
+                        && cur.account_user_id == auth.account_user_id
+                        && (cur.host_id.is_none() || cur.host_id == auth.host_id)
+                });
+                if !cur_matches {
+                    break;
+                }
+                *self.auth.lock().unwrap() = Some(auth.clone());
+                if let Some(ref hid) = auth.host_id {
+                    self.engine.set_host_id(hid.clone());
+                    let mut st = self.status.lock().unwrap();
+                    if st.host_id.is_none() {
+                        st.host_id = Some(hid.clone());
+                    }
+                }
+            }
+            let outcome = self
+                .run_connection(
+                    &auth,
+                    &ws_url,
+                    &mut stop_rx,
+                    conn_gen,
+                    acct_gen,
+                    expected_account.as_ref(),
+                )
+                .await;
+            let did_cleanup = {
+                let _guard = self.account_transition_lock.lock().unwrap();
+                if self.conn_epoch.load(Ordering::SeqCst) == conn_gen
+                    && self.account_epoch.load(Ordering::SeqCst) == acct_gen
+                {
+                    *self.live_out_tx.lock().unwrap() = None;
+                    self.status.lock().unwrap().online = false;
+                    self.engine.set_bridge(EngineBridge::default());
+                    true
+                } else {
+                    false
+                }
+            };
+            if did_cleanup
+                && self.conn_epoch.load(Ordering::SeqCst) == conn_gen
+                && self.account_epoch.load(Ordering::SeqCst) == acct_gen
+            {
+                if let Some(cb) = self.callbacks() {
+                    cb.on_status(false, auth.host_id.clone());
+                }
             }
             match outcome {
                 ConnOutcome::Stop => break,
                 ConnOutcome::Reconnect { was_ready } => {
-                    if !self.local_policy().cloud_control_enabled {
+                    if !self.is_connection_current(conn_gen, acct_gen, &stop_rx) {
                         break;
                     }
                     if was_ready {
@@ -1613,14 +1992,26 @@ impl HostRuntime {
         auth: &HostAuthStore,
         ws_url: &str,
         stop_rx: &mut watch::Receiver<bool>,
+        conn_gen: u64,
+        acct_gen: u64,
+        expected_account: Option<&LocalAccountScope>,
     ) -> ConnOutcome {
+        if !self.is_connection_current(conn_gen, acct_gen, stop_rx) {
+            return ConnOutcome::Stop;
+        }
         let (socket, _) = match tokio_tungstenite::connect_async(ws_url).await {
             Ok(pair) => pair,
             Err(err) => {
+                if !self.is_connection_current(conn_gen, acct_gen, stop_rx) {
+                    return ConnOutcome::Stop;
+                }
                 self.status.lock().unwrap().last_error = Some(format!("WebSocket 连接失败：{err}"));
                 return ConnOutcome::Reconnect { was_ready: false };
             }
         };
+        if !self.is_connection_current(conn_gen, acct_gen, stop_rx) {
+            return ConnOutcome::Stop;
+        }
         let (mut sink, mut stream) = socket.split();
         let mut hello = auth.host_hello_with_install_id(self.install_id(), dirs::roots(), None);
         if let Some(obj) = hello.as_object_mut() {
@@ -1628,11 +2019,14 @@ impl HostRuntime {
                 "desktop_account_scoped".into(),
                 json!(self.desktop_account_scoped),
             );
-            if let Some(active) = self.active_account() {
+            if let Some(active) = expected_account {
                 obj.insert("active_account_user_id".into(), json!(active.user_id));
             }
         }
         if let Err(err) = sink.send(WsMessage::Text(hello.to_string().into())).await {
+            if !self.is_connection_current(conn_gen, acct_gen, stop_rx) {
+                return ConnOutcome::Stop;
+            }
             self.status.lock().unwrap().last_error = Some(format!("发送 host_hello 失败：{err}"));
             return ConnOutcome::Reconnect { was_ready: false };
         }
@@ -1650,7 +2044,14 @@ impl HostRuntime {
                     }
                 }
                 Some(value) = out_rx.recv() => {
+                    if !self.is_connection_current(conn_gen, acct_gen, stop_rx) {
+                        let _ = sink.send(WsMessage::Close(None)).await;
+                        return ConnOutcome::Stop;
+                    }
                     if let Err(err) = sink.send(WsMessage::Text(value.to_string().into())).await {
+                        if !self.is_connection_current(conn_gen, acct_gen, stop_rx) {
+                            return ConnOutcome::Stop;
+                        }
                         self.status.lock().unwrap().last_error = Some(format!("WebSocket 发送失败：{err}"));
                         return ConnOutcome::Reconnect { was_ready };
                     }
@@ -1658,7 +2059,11 @@ impl HostRuntime {
                 _ = pa_outbox_tick.tick(), if was_ready => {
                     let rt = self.clone();
                     tokio::spawn(async move {
-                        rt.flush_pa_outbox().await;
+                        if rt.conn_epoch.load(Ordering::SeqCst) == conn_gen
+                            && rt.account_epoch.load(Ordering::SeqCst) == acct_gen
+                        {
+                            rt.flush_pa_outbox().await;
+                        }
                     });
                 }
                 frame = stream.next() => match frame {
@@ -1668,18 +2073,71 @@ impl HostRuntime {
                         }
                     }
                     Some(Ok(WsMessage::Text(text))) => {
-                        if self.handle_frame(&text, auth, &out_tx).await {
+                        if self
+                            .handle_frame_fenced(&text, auth, &out_tx, Some((conn_gen, acct_gen)))
+                            .await
+                        {
+                            while let Ok(value) = out_rx.try_recv() {
+                                let _ = sink.send(WsMessage::Text(value.to_string().into())).await;
+                            }
                             let _ = sink.send(WsMessage::Close(None)).await;
                             return ConnOutcome::Stop;
                         }
-                        if !was_ready && self.status.lock().unwrap().online {
+                        if !was_ready
+                            && self.is_connection_current(conn_gen, acct_gen, stop_rx)
+                            && self.status.lock().unwrap().online
+                        {
                             was_ready = true;
                         }
                     }
                     Some(Ok(WsMessage::Close(frame))) => {
                         let code_u16 = frame.as_ref().map(|f| u16::from(f.code));
                         if code_u16.is_some_and(is_fatal_ws_close_code) {
-                            self.status.lock().unwrap().last_error = Some("宿主连接被服务端拒绝，请重新配对".into());
+                            if self.is_connection_current(conn_gen, acct_gen, stop_rx) {
+                                let hid = auth
+                                    .host_id
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| self.engine.host_id());
+                                if !hid.is_empty() {
+                                    let _ = self.store.mark_account_revoked(
+                                        &auth.server_url,
+                                        &hid,
+                                        None,
+                                    );
+                                    if let Some(active) = self.active_account() {
+                                        let _ = self.store.mark_account_revoked(
+                                            &auth.server_url,
+                                            &hid,
+                                            Some(&active.user_id),
+                                        );
+                                    }
+                                    if let Some(ref uid) = auth.account_user_id {
+                                        let _ = self.store.mark_account_revoked(
+                                            &auth.server_url,
+                                            &hid,
+                                            Some(uid),
+                                        );
+                                    }
+                                    self.cancel_active_pa_ops(
+                                        PaCancelScopeFilter::Host {
+                                            server_url: auth.server_url.clone(),
+                                            host_id: hid,
+                                        },
+                                        "宿主连接被服务端拒绝",
+                                    );
+                                } else {
+                                    self.cancel_active_pa_ops(
+                                        PaCancelScopeFilter::All,
+                                        "宿主连接被服务端拒绝",
+                                    );
+                                }
+                                let _ = self.store.clear_grant_cache();
+                                self.sidecar_bridge.stop();
+                                self.status.lock().unwrap().last_error =
+                                    Some("宿主连接被服务端拒绝，请重新配对".into());
+                            }
                             return ConnOutcome::Stop;
                         }
                         return ConnOutcome::Reconnect { was_ready };
@@ -1693,7 +2151,12 @@ impl HostRuntime {
         }
     }
 
-    fn install_online_bridge(&self, auth: &HostAuthStore, out_tx: &mpsc::Sender<Value>) {
+    fn install_online_bridge(
+        &self,
+        auth: &HostAuthStore,
+        out_tx: &mpsc::Sender<Value>,
+        conn_fence: Option<(u64, u64)>,
+    ) {
         let tx_act = out_tx.clone();
         let rt_reply = self.clone();
         let base_url = auth.server_url.trim_end_matches('/').to_string();
@@ -1706,7 +2169,7 @@ impl HostRuntime {
             on_sync_reply: Some(Arc::new(move |reply| {
                 let rt = rt_reply.clone();
                 Box::pin(async move {
-                    rt.sync_pending_reply(reply).await;
+                    rt.sync_pending_reply_fenced(reply, conn_fence).await;
                 })
             })),
             fetch_recent: Some(Arc::new(move |conv_id, limit| {
@@ -1732,12 +2195,33 @@ impl HostRuntime {
         });
     }
 
+    #[cfg(test)]
     async fn handle_frame(
         &self,
         text: &str,
         auth: &HostAuthStore,
         out_tx: &mpsc::Sender<Value>,
     ) -> bool {
+        self.handle_frame_fenced(text, auth, out_tx, None).await
+    }
+
+    async fn handle_frame_fenced(
+        &self,
+        text: &str,
+        auth: &HostAuthStore,
+        out_tx: &mpsc::Sender<Value>,
+        conn_fence: Option<(u64, u64)>,
+    ) -> bool {
+        let is_conn_current = || {
+            conn_fence.is_none_or(|(cg, ag)| {
+                self.conn_epoch.load(Ordering::SeqCst) == cg
+                    && self.account_epoch.load(Ordering::SeqCst) == ag
+                    && self.local_policy().cloud_control_enabled
+            })
+        };
+        if !is_conn_current() {
+            return true;
+        }
         let Ok(v) = serde_json::from_str::<Value>(text) else {
             return false;
         };
@@ -1748,29 +2232,45 @@ impl HostRuntime {
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| auth.host_id.clone());
-                if let Some(ref h) = hid {
-                    self.engine.set_host_id(h.clone());
-                    let mut guard = self.auth.lock().unwrap();
-                    if let Some(ref mut a) = *guard {
-                        if a.host_id.is_none() {
-                            a.host_id = Some(h.clone());
+                {
+                    let _guard = self.account_transition_lock.lock().unwrap();
+                    if !is_conn_current() {
+                        return true;
+                    }
+                    if let Some(ref h) = hid {
+                        self.engine.set_host_id(h.clone());
+                        let mut guard = self.auth.lock().unwrap();
+                        if let Some(ref mut a) = *guard {
+                            if a.host_id.is_none() {
+                                a.host_id = Some(h.clone());
+                            }
                         }
                     }
+                    {
+                        let mut st = self.status.lock().unwrap();
+                        st.online = true;
+                        st.host_id = hid.clone();
+                        st.last_error = None;
+                    }
+                    *self.live_out_tx.lock().unwrap() = Some(out_tx.clone());
+                    self.install_online_bridge(auth, out_tx, conn_fence);
                 }
-                {
-                    let mut st = self.status.lock().unwrap();
-                    st.online = true;
-                    st.host_id = hid.clone();
-                    st.last_error = None;
-                }
-                *self.live_out_tx.lock().unwrap() = Some(out_tx.clone());
-                self.install_online_bridge(auth, out_tx);
                 if let Some(ref h) = hid {
                     self.push_all_personal_agent_syncs(&auth.server_url, h, out_tx);
                     let rt_probe = self.clone();
                     let srv_url = auth.server_url.clone();
                     let hid_clone = h.clone();
                     tokio::spawn(async move {
+                        let is_still_current = || {
+                            conn_fence.is_none_or(|(cg, ag)| {
+                                rt_probe.conn_epoch.load(Ordering::SeqCst) == cg
+                                    && rt_probe.account_epoch.load(Ordering::SeqCst) == ag
+                                    && rt_probe.local_policy().cloud_control_enabled
+                            })
+                        };
+                        if !is_still_current() {
+                            return;
+                        }
                         let mut changed = false;
                         if let Some(acc) = rt_probe.active_account() {
                             if acc.server_url == normalize_server_url(&srv_url) {
@@ -1793,6 +2293,7 @@ impl HostRuntime {
                             }
                         }
                         if changed
+                            && is_still_current()
                             && rt_probe.current_auth().is_some_and(|a| {
                                 normalize_server_url(&a.server_url) == normalize_server_url(&srv_url)
                                     && a.host_id.as_deref() == Some(hid_clone.as_str())
@@ -1802,16 +2303,27 @@ impl HostRuntime {
                         }
                     });
                 }
-                if let Some(cb) = self.callbacks() {
-                    cb.on_status(true, hid);
+                if is_conn_current() {
+                    if let Some(cb) = self.callbacks() {
+                        cb.on_status(true, hid);
+                    }
                 }
                 let rt = self.clone();
                 tokio::spawn(async move {
-                    rt.flush_ready_replies().await;
+                    if conn_fence.is_some_and(|(cg, ag)| {
+                        rt.conn_epoch.load(Ordering::SeqCst) != cg
+                            || rt.account_epoch.load(Ordering::SeqCst) != ag
+                    }) {
+                        return;
+                    }
+                    rt.flush_ready_replies_fenced(conn_fence).await;
                     rt.flush_pa_outbox().await;
                 });
             }
             "host_grants_sync" => {
+                if !is_conn_current() {
+                    return true;
+                }
                 let ver = v["grants_version"].as_i64().unwrap_or(1);
                 let ttl_secs = v["ttl_secs"].as_i64().unwrap_or(24 * 3600);
                 let current_hid = self.engine.host_id();
@@ -1840,6 +2352,21 @@ impl HostRuntime {
                 let _ = self
                     .store
                     .sync_grants_for_host(sync_hid, ver, ttl_secs, &entries);
+                for entry in &entries {
+                    if matches!(entry.role.as_str(), "owner" | "operator") {
+                        let _ = self.store.clear_account_revoked(
+                            &auth.server_url,
+                            sync_hid,
+                            Some(&entry.user_id),
+                        );
+                    } else {
+                        let _ = self.store.mark_account_revoked(
+                            &auth.server_url,
+                            sync_hid,
+                            Some(&entry.user_id),
+                        );
+                    }
+                }
                 // 桌面登录模式下，当前账号一旦被停用或失去 owner/operator 授权，立即断开旧会话。
                 if let Some(active) = self.active_account() {
                     let still_allowed = active.server_url == normalize_server_url(&auth.server_url)
@@ -1848,22 +2375,89 @@ impl HostRuntime {
                                 && matches!(e.role.as_str(), "owner" | "operator")
                         });
                     if !still_allowed {
-                        self.status.lock().unwrap().last_error =
-                            Some("当前账号的宿主授权已撤销或账号已停用".into());
+                        let _ = self.store.mark_account_revoked(
+                            &auth.server_url,
+                            sync_hid,
+                            Some(&active.user_id),
+                        );
+                        if !sync_hid.is_empty() {
+                            self.cancel_active_pa_ops(
+                                PaCancelScopeFilter::Accounts {
+                                    server_url: auth.server_url.clone(),
+                                    host_id: sync_hid.to_string(),
+                                    user_ids: vec![active.user_id],
+                                },
+                                "当前账号的宿主授权已撤销或账号已停用",
+                            );
+                        }
+                        self.flush_pa_outbox().await;
+                        {
+                            let _guard = self.account_transition_lock.lock().unwrap();
+                            if !is_conn_current() {
+                                return true;
+                            }
+                            self.status.lock().unwrap().last_error =
+                                Some("当前账号的宿主授权已撤销或账号已停用".into());
+                        }
                         return true;
                     }
+                } else if !sync_hid.is_empty() {
+                    // 无头 CLI 模式：仅取消失去 owner/operator 授权的用户名下的活跃操作，不影响其他有效用户。
+                    let active_users = self
+                        .store
+                        .pa_list_active_operation_users(&auth.server_url, sync_hid)
+                        .unwrap_or_default();
+                    let revoked_users: Vec<String> = active_users
+                        .into_iter()
+                        .filter(|uid| {
+                            !entries.iter().any(|e| {
+                                e.user_id == *uid
+                                    && matches!(e.role.as_str(), "owner" | "operator")
+                            })
+                        })
+                        .collect();
+                    for uid in &revoked_users {
+                        let _ = self.store.mark_account_revoked(
+                            &auth.server_url,
+                            sync_hid,
+                            Some(uid),
+                        );
+                    }
+                    if !revoked_users.is_empty() {
+                        self.cancel_active_pa_ops(
+                            PaCancelScopeFilter::Accounts {
+                                server_url: auth.server_url.clone(),
+                                host_id: sync_hid.to_string(),
+                                user_ids: revoked_users,
+                            },
+                            "当前账号的宿主授权已撤销",
+                        );
+                        self.flush_pa_outbox().await;
+                        if !is_conn_current() {
+                            return true;
+                        }
+                    }
                 }
-                if !sync_hid.is_empty() {
+                if !sync_hid.is_empty() && is_conn_current() {
                     self.resume_readonly_accepted_ops(&auth.server_url, sync_hid);
                 }
             }
             "pa_task_event_ack" => {
+                if !is_conn_current() {
+                    return true;
+                }
                 self.handle_pa_task_event_ack(&v, auth);
             }
             "pa_op_settled" => {
+                if !is_conn_current() {
+                    return true;
+                }
                 self.handle_pa_op_settled(&v, auth);
             }
             "supervisor_config_sync" => {
+                if !is_conn_current() {
+                    return true;
+                }
                 if let Some(sup) = v.get("supervisor") {
                     self.apply_supervisor_config_sync(sup);
                 } else {
@@ -1871,9 +2465,15 @@ impl HostRuntime {
                 }
             }
             "supervisor_inbox_msg" => {
-                self.handle_inbox_message(&v, out_tx).await;
+                if !is_conn_current() {
+                    return true;
+                }
+                self.handle_inbox_message_fenced(&v, out_tx, conn_fence).await;
             }
             "rpc_call" | "rpc_req" => {
+                if !is_conn_current() {
+                    return true;
+                }
                 let allow_personal_agent = kind == "rpc_call";
                 let reply_type = if allow_personal_agent {
                     "rpc_result"
@@ -1897,6 +2497,16 @@ impl HostRuntime {
                 let rt = self.clone();
                 let tx = out_tx.clone();
                 tokio::spawn(async move {
+                    let is_still_current = || {
+                        conn_fence.is_none_or(|(cg, ag)| {
+                            rt.conn_epoch.load(Ordering::SeqCst) == cg
+                                && rt.account_epoch.load(Ordering::SeqCst) == ag
+                                && rt.local_policy().cloud_control_enabled
+                        })
+                    };
+                    if !is_still_current() {
+                        return;
+                    }
                     let resp = match rt
                         .handle_rpc_with_dialect(&method, params, allow_personal_agent)
                         .await
@@ -1914,16 +2524,65 @@ impl HostRuntime {
                             "error": err,
                         }),
                     };
-                    let _ = tx.send(resp).await;
+                    if is_still_current() {
+                        let _ = tx.send(resp).await;
+                    }
                 });
             }
             "host_revoked" | "kicked" | "force_logout" => {
+                if !is_conn_current() {
+                    return true;
+                }
                 let reason = v["reason"].as_str().unwrap_or("revoked");
-                self.status.lock().unwrap().last_error = Some(format!("宿主连接已终止：{reason}"));
-                let _ = self.store.clear_grant_cache();
+                let hid = auth
+                    .host_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.engine.host_id());
+                if !hid.is_empty() {
+                    let _ = self
+                        .store
+                        .mark_account_revoked(&auth.server_url, &hid, None);
+                    if let Some(active) = self.active_account() {
+                        let _ = self.store.mark_account_revoked(
+                            &auth.server_url,
+                            &hid,
+                            Some(&active.user_id),
+                        );
+                    }
+                    if let Some(ref uid) = auth.account_user_id {
+                        let _ = self
+                            .store
+                            .mark_account_revoked(&auth.server_url, &hid, Some(uid));
+                    }
+                    self.cancel_active_pa_ops(
+                        PaCancelScopeFilter::Host {
+                            server_url: auth.server_url.clone(),
+                            host_id: hid,
+                        },
+                        reason,
+                    );
+                } else {
+                    self.cancel_active_pa_ops(PaCancelScopeFilter::All, reason);
+                }
+                self.flush_pa_outbox().await;
+                {
+                    let _guard = self.account_transition_lock.lock().unwrap();
+                    if !is_conn_current() {
+                        return true;
+                    }
+                    self.sidecar_bridge.stop();
+                    self.status.lock().unwrap().last_error =
+                        Some(format!("宿主连接已终止：{reason}"));
+                    let _ = self.store.clear_grant_cache();
+                }
                 return true;
             }
             "host_superseded" => {
+                if !is_conn_current() {
+                    return true;
+                }
                 self.status.lock().unwrap().last_error = Some("宿主连接已被新连接接管".into());
                 return true;
             }
@@ -3763,5 +4422,767 @@ mod tests {
         assert_eq!(ok_count, 1);
         assert_eq!(err_count, 3);
         assert_eq!(rt.store.config().unwrap().config_version, 1);
+    }
+
+    #[tokio::test]
+    async fn h15_slow_account_a_ticket_ws_and_reply_sync_cannot_clobber_account_b_and_cli_token_mode_works() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        struct StatusEvents(Arc<Mutex<Vec<(bool, Option<String>)>>>);
+        impl HostCallbacks for StatusEvents {
+            fn on_status(&self, online: bool, host_id: Option<String>) {
+                self.0.lock().unwrap().push((online, host_id));
+            }
+            fn on_local_event(&self, _event: Value) {}
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let a_ticket_started = Arc::new(Notify::new());
+        let release_a_ticket = Arc::new(Notify::new());
+        let ws_hellos = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let reply_posts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let a_started_srv = a_ticket_started.clone();
+        let release_a_srv = release_a_ticket.clone();
+        let ws_hellos_srv = ws_hellos.clone();
+        let reply_posts_srv = reply_posts.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let a_started = a_started_srv.clone();
+                let release_a = release_a_srv.clone();
+                let hellos = ws_hellos_srv.clone();
+                let posts = reply_posts_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek_buf = [0u8; 512];
+                    let pn = stream.peek(&mut peek_buf).await.unwrap_or(0);
+                    let peek_str = String::from_utf8_lossy(&peek_buf[..pn]);
+                    if peek_str.starts_with("GET /v1/ws") {
+                        let first_line = peek_str.lines().next().unwrap_or("").to_string();
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let hello_msg = ws.next().await;
+                        if let Some(Ok(WsMessage::Text(txt))) = hello_msg {
+                            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                hellos.lock().unwrap().push(val);
+                            }
+                        }
+                        let hid = if first_line.contains("ticket=ticket-b") {
+                            "host-b"
+                        } else if first_line.contains("ticket=ticket-cli") {
+                            "host-cli-discovered"
+                        } else {
+                            "host-a"
+                        };
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                json!({ "type": "host_ready", "host_id": hid })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(msg)) = ws.next().await {
+                            if matches!(msg, WsMessage::Close(_)) {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let lower = req.to_ascii_lowercase();
+                    if req.starts_with("POST /v1/acp/hosts/ws-ticket ") {
+                        let body = if lower.contains("authorization: bearer chost_a") {
+                            a_started.notify_one();
+                            release_a.notified().await;
+                            json!({ "ticket": "ticket-a", "host_id": "host-a" }).to_string()
+                        } else if lower.contains("authorization: bearer chost_b") {
+                            json!({ "ticket": "ticket-b", "host_id": "host-b" }).to_string()
+                        } else {
+                            json!({ "ticket": "ticket-cli", "host_id": "host-cli-discovered" })
+                                .to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("POST /v1/host-runtime/messages ") {
+                        posts.lock().unwrap().push(req);
+                        let body = json!({ "id": "smsg-posted" }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.path().to_path_buf(),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        let status_log = Arc::new(Mutex::new(Vec::new()));
+        rt.set_callbacks(Arc::new(StatusEvents(status_log.clone())));
+
+        rt.pair_local_for_account(&base, "host-a", "chost_a", Some("HostA"), Some("user-a"))
+            .unwrap();
+        rt.pair_local_for_account(&base, "host-b", "chost_b", Some("HostB"), Some("user-b"))
+            .unwrap();
+        rt.set_active_account(None).unwrap();
+
+        // Start Account A (ticket request stalls inside mock server)
+        let acc_a = LocalAccountScope::new(&base, "user-a").unwrap();
+        rt.set_active_account(Some(acc_a)).unwrap();
+        a_ticket_started.notified().await;
+
+        // While A's acquire_ws_url is in flight, switch to Account B
+        let acc_b = LocalAccountScope::new(&base, "user-b").unwrap();
+        rt.set_active_account(Some(acc_b.clone())).unwrap();
+
+        // Wait for Account B to become online
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = rt.status();
+                if st.online && st.host_id.as_deref() == Some("host-b") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("Account B should connect cleanly");
+
+        // Now release Account A's slow ticket response -> MUST be discarded by conn_epoch/account_epoch
+        release_a_ticket.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let st_after = rt.status();
+        assert!(st_after.online);
+        assert_eq!(st_after.host_id.as_deref(), Some("host-b"));
+        assert_eq!(rt.active_account().as_ref(), Some(&acc_b));
+        assert_eq!(
+            rt.current_auth().and_then(|a| a.account_user_id).as_deref(),
+            Some("user-b")
+        );
+        assert!(rt.live_out_tx_clone().is_some());
+        // No host-a hello should have been sent, and no offline callback for host-a after host-b came online
+        {
+            let hellos = ws_hellos.lock().unwrap();
+            assert!(
+                hellos.iter().all(|h| h["active_account_user_id"] == "user-b"),
+                "stale Account A should not connect WS: {hellos:?}"
+            );
+            let logs = status_log.lock().unwrap();
+            let b_online_idx = logs
+                .iter()
+                .position(|(on, hid)| *on && hid.as_deref() == Some("host-b"))
+                .unwrap();
+            assert!(
+                !logs[b_online_idx + 1..].iter().any(|(on, _)| !*on),
+                "stale Account A exit must not emit offline status after B connected: {logs:?}"
+            );
+        }
+
+        // Stale handle_frame_fenced with old (conn_gen=0, acct_gen=0) cannot mutate B or fire RPC/revocation
+        let (stale_tx, mut stale_rx) = mpsc::channel(8);
+        let auth_a = HostAuthStore {
+            server_url: base.clone(),
+            host_id: Some("host-a".into()),
+            host_token: Some("chost_a".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("HostA".into()),
+            account_user_id: Some("user-a".into()),
+        };
+        assert!(
+            rt.handle_frame_fenced(
+                &json!({ "type": "host_revoked", "reason": "stale_a" }).to_string(),
+                &auth_a,
+                &stale_tx,
+                Some((0, 0)),
+            )
+            .await
+        );
+        assert!(rt.status().online);
+        assert_eq!(rt.status().host_id.as_deref(), Some("host-b"));
+        assert!(!rt.store.is_account_revoked(&base, "host-b", "user-b").unwrap());
+
+        assert!(
+            rt.handle_frame_fenced(
+                &json!({ "type": "rpc_call", "req_id": "stale-rpc", "method": "host_status", "params": {} }).to_string(),
+                &auth_a,
+                &stale_tx,
+                Some((0, 0)),
+            )
+            .await
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(stale_rx.try_recv().is_err());
+
+        // Stale sync_pending_reply_fenced cannot post or emit when conn_fence is stale
+        let pending = PendingReply {
+            id: "pr-stale".into(),
+            conversation_id: "conv-1".into(),
+            source_client_msg_id: "cm-1".into(),
+            reply_to_server_msg_id: Some("sm-1".into()),
+            reply_client_msg_id: "rcm-1".into(),
+            content: "stale reply".into(),
+            attachment_path: None,
+            attachment_name: None,
+            attachment_mime: None,
+            status: "ready".into(),
+            error_text: None,
+            attempts: 0,
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        rt.store.insert_pending_reply(&pending).unwrap();
+        rt.sync_pending_reply_fenced(pending.clone(), Some((0, 0)))
+            .await;
+        assert!(reply_posts.lock().unwrap().is_empty());
+        assert_eq!(
+            rt.store
+                .list_pending_replies_by_status(Some("ready"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        rt.shutdown_all().await;
+
+        // Headless CLI `--token` mode (`host_id: None` before acquire_ws_url -> populated on connect)
+        let cli_dir = tempdir().unwrap();
+        let cli_rt = HostRuntime::with_data_dir(
+            cli_dir.path().to_path_buf(),
+            HostRuntimeOptions::default(),
+        )
+        .unwrap();
+        cli_rt.set_auth(HostAuthStore {
+            server_url: base.clone(),
+            host_id: None,
+            host_token: Some("chost_cli".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("CliTokenHost".into()),
+            account_user_id: None,
+        });
+        cli_rt.start_embedded().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = cli_rt.status();
+                if st.online && st.host_id.as_deref() == Some("host-cli-discovered") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("CLI --token mode should discover host_id and go online");
+        assert_eq!(
+            cli_rt.current_auth().and_then(|a| a.host_id).as_deref(),
+            Some("host-cli-discovered")
+        );
+        cli_rt.shutdown_all().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn m22_persistent_revocation_blocks_switch_back_and_restart_until_reauthorized() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let server_url = "https://chat.example.com";
+
+        let rt = HostRuntime::with_data_dir(
+            data_dir.clone(),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt.set_cloud_control(false).unwrap();
+
+        let acc_a = LocalAccountScope::new(server_url, "user-a").unwrap();
+        let acc_b = LocalAccountScope::new(server_url, "user-b").unwrap();
+
+        rt.pair_local_for_account(server_url, "host-a", "chost_a", Some("HostA"), Some("user-a"))
+            .unwrap();
+        rt.pair_local_for_account(server_url, "host-b", "chost_b", Some("HostB"), Some("user-b"))
+            .unwrap();
+        rt.set_active_account(Some(acc_a.clone())).unwrap();
+        assert!(rt.verify_desktop_session_access().is_ok());
+
+        // Revoke via host_revoked frame
+        let (tx, _rx) = mpsc::channel(8);
+        let auth_a = rt.current_auth().unwrap();
+        assert!(
+            rt.handle_frame(
+                &json!({ "type": "host_revoked", "reason": "admin_revoked" }).to_string(),
+                &auth_a,
+                &tx,
+            )
+            .await
+        );
+        assert!(rt.verify_desktop_session_access().is_err());
+        let send_err = rt
+            .send_local_supervisor_message(
+                "conv-1",
+                "cmsg-1",
+                "user-a",
+                "User A",
+                "blocked?",
+                None,
+                None,
+                vec![],
+            )
+            .unwrap_err();
+        assert!(send_err.contains("权限"), "{send_err}");
+
+        // Switch A -> B -> A: B still works, switching back to A still rejects (never clears revocation)!
+        rt.set_active_account(Some(acc_b.clone())).unwrap();
+        assert!(rt.verify_desktop_session_access().is_ok());
+        rt.set_active_account(Some(acc_a.clone())).unwrap();
+        assert!(rt.verify_desktop_session_access().is_err());
+        assert!(rt
+            .send_local_supervisor_message(
+                "conv-1",
+                "cmsg-2",
+                "user-a",
+                "User A",
+                "still blocked?",
+                None,
+                None,
+                vec![],
+            )
+            .is_err());
+
+        // Reopen HostRuntime on same data_dir (desktop restart) -> A is STILL blocked!
+        rt.shutdown_all().await;
+        let weak_store = Arc::downgrade(&rt.store);
+        drop(rt);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak_store.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let rt2 = HostRuntime::with_data_dir(
+            data_dir.clone(),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt2.set_cloud_control(false).unwrap();
+        rt2.set_active_account(Some(acc_a.clone())).unwrap();
+        assert!(rt2.verify_desktop_session_access().is_err());
+        assert!(rt2
+            .send_local_supervisor_message(
+                "conv-1",
+                "cmsg-3",
+                "user-a",
+                "User A",
+                "blocked after restart?",
+                None,
+                None,
+                vec![],
+            )
+            .is_err());
+
+        // Fresh host_grants_sync granting owner clears revocation and restores access
+        let auth_a2 = rt2.current_auth().unwrap();
+        assert!(
+            !rt2
+                .handle_frame(
+                    &json!({
+                        "type": "host_grants_sync",
+                        "host_id": "host-a",
+                        "grants_version": 5,
+                        "ttl_secs": 3600,
+                        "grants": [{ "user_id": "user-a", "role": "owner" }]
+                    })
+                    .to_string(),
+                    &auth_a2,
+                    &tx,
+                )
+                .await
+        );
+        assert!(rt2.verify_desktop_session_access().is_ok());
+
+        // Test host_grants_sync denial persists across A -> B -> A as well
+        assert!(
+            rt2.handle_frame(
+                &json!({
+                    "type": "host_grants_sync",
+                    "host_id": "host-a",
+                    "grants_version": 6,
+                    "ttl_secs": 3600,
+                    "grants": [{ "user_id": "user-b", "role": "owner" }]
+                })
+                .to_string(),
+                &auth_a2,
+                &tx,
+            )
+            .await
+        );
+        rt2.set_active_account(Some(acc_b)).unwrap();
+        rt2.set_active_account(Some(acc_a.clone())).unwrap();
+        assert!(rt2.verify_desktop_session_access().is_err());
+
+        // Fresh pairing also clears revocation
+        rt2.pair_local_for_account(
+            server_url,
+            "host-a",
+            "chost_a_new",
+            Some("HostA"),
+            Some("user-a"),
+        )
+        .unwrap();
+        assert!(rt2.verify_desktop_session_access().is_ok());
+        rt2.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn h15_post_flush_pa_outbox_and_connection_exit_cannot_clobber_account_b() {
+        use crate::pa_executor::PaOutboxEvent;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let server_url = "https://chat.example.com";
+        let rt = HostRuntime::with_data_dir(
+            dir.path().to_path_buf(),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt.set_cloud_control(false).unwrap();
+
+        let acc_a = LocalAccountScope::new(server_url, "user-a").unwrap();
+        let acc_b = LocalAccountScope::new(server_url, "user-b").unwrap();
+        rt.pair_local_for_account(server_url, "host-a", "chost_a", Some("HostA"), Some("user-a"))
+            .unwrap();
+        rt.pair_local_for_account(server_url, "host-b", "chost_b", Some("HostB"), Some("user-b"))
+            .unwrap();
+        rt.set_active_account(Some(acc_a.clone())).unwrap();
+        let auth_a = rt.current_auth().unwrap();
+
+        // Prepare a capacity-1 mpsc channel pre-filled with 1 dummy frame so `flush_pa_outbox().await`
+        // suspends mid-send until we drain it after switching to Account B.
+        let (tx_a, mut rx_a) = mpsc::channel::<Value>(1);
+        tx_a.send(json!({ "type": "filler" })).await.unwrap();
+        {
+            let _guard = rt.account_transition_lock.lock().unwrap();
+            *rt.live_out_tx.lock().unwrap() = Some(tx_a.clone());
+        }
+
+        // Insert a pending outbox event for Account A so `flush_pa_outbox().await` attempts `out_tx.send(frame)`.
+        let scope_a = PersonalAgentScope::new(server_url, "host-a", "user-a").unwrap();
+        let op_req = json!({ "task_id": "t-flush-1", "executor": "read_file" });
+        let op_hash = crate::pa_executor::compute_pa_request_hash(&op_req);
+        rt.store
+            .pa_submit_operation(
+                &scope_a,
+                "op-flush-1",
+                "t-flush-1",
+                "create",
+                "local_tool",
+                "read_file",
+                &op_hash,
+                &op_req.to_string(),
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let ev = PaOutboxEvent {
+            event_id: "pa:op-flush-1:final".into(),
+            server_url: scope_a.server_url.clone(),
+            host_id: "host-a".into(),
+            account_user_id: "user-a".into(),
+            task_id: "t-flush-1".into(),
+            operation_id: "op-flush-1".into(),
+            kind: "completed".into(),
+            native_session_id: None,
+            native_turn_id: None,
+            summary: "done".into(),
+            content: "done".into(),
+            artifacts_json: "[]".into(),
+            payload_json: "{}".into(),
+            occurred_at: Utc::now().to_rfc3339(),
+            acked_at: None,
+            attempts: 0,
+            last_sent_at: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        rt.store
+            .pa_finish_operation_with_event(
+                &scope_a,
+                "op-flush-1",
+                "completed",
+                Some("done"),
+                None,
+                None,
+                None,
+                &ev,
+            )
+            .unwrap();
+
+        let conn_gen_a = rt.conn_epoch.load(Ordering::SeqCst);
+        let acct_gen_a = rt.account_epoch.load(Ordering::SeqCst);
+        let rt_rev = rt.clone();
+        let auth_a_clone = auth_a.clone();
+        let tx_a_clone = tx_a.clone();
+        let revoked_task = tokio::spawn(async move {
+            rt_rev
+                .handle_frame_fenced(
+                    &json!({ "type": "host_revoked", "reason": "stale_a_after_flush" })
+                        .to_string(),
+                    &auth_a_clone,
+                    &tx_a_clone,
+                    Some((conn_gen_a, acct_gen_a)),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Switch to Account B while A's `host_revoked` is suspended inside `flush_pa_outbox().await`
+        rt.set_active_account(Some(acc_b.clone())).unwrap();
+        let auth_b = rt.current_auth().unwrap();
+        let (tx_b, _rx_b) = mpsc::channel::<Value>(16);
+        rt.sidecar_bridge().ensure_started().await.unwrap();
+        assert!(rt.sidecar_bridge().runtime_snapshot().bridge_running);
+        assert!(
+            !rt.handle_frame(
+                &json!({ "type": "host_ready", "host_id": "host-b" }).to_string(),
+                &auth_b,
+                &tx_b,
+            )
+            .await
+        );
+        assert!(
+            !rt.handle_frame(
+                &json!({
+                    "type": "host_grants_sync",
+                    "host_id": "host-b",
+                    "grants_version": 1,
+                    "ttl_secs": 3600,
+                    "grants": [{ "user_id": "user-b", "role": "owner" }]
+                })
+                .to_string(),
+                &auth_b,
+                &tx_b,
+            )
+            .await
+        );
+
+        // Unblock A's `flush_pa_outbox().await`
+        let _ = rx_a.recv().await;
+        assert!(revoked_task.await.unwrap());
+
+        // Account B's sidecar_bridge, grant_cache, status, online, and live_out_tx MUST remain intact
+        assert!(rt.sidecar_bridge().runtime_snapshot().bridge_running);
+        assert_eq!(
+            rt.store.grant_cache_meta().unwrap().map(|m| m.host_id),
+            Some("host-b".to_string())
+        );
+        let st_b = rt.status();
+        assert!(st_b.online);
+        assert_eq!(st_b.host_id.as_deref(), Some("host-b"));
+        assert!(st_b.last_error.is_none(), "got last_error: {:?}", st_b.last_error);
+        assert!(rt.live_out_tx_clone().is_some());
+
+        // Now also test stale `host_grants_sync` (!still_allowed) post-`flush_pa_outbox().await`
+        rt.set_active_account(Some(acc_a.clone())).unwrap();
+        let (tx_a2, mut rx_a2) = mpsc::channel::<Value>(1);
+        tx_a2.send(json!({ "type": "filler" })).await.unwrap();
+        {
+            let _guard = rt.account_transition_lock.lock().unwrap();
+            *rt.live_out_tx.lock().unwrap() = Some(tx_a2.clone());
+        }
+        let op_req2 = json!({ "task_id": "t-flush-2", "executor": "read_file" });
+        let op_hash2 = crate::pa_executor::compute_pa_request_hash(&op_req2);
+        rt.store
+            .pa_submit_operation(
+                &scope_a,
+                "op-flush-2",
+                "t-flush-2",
+                "create",
+                "local_tool",
+                "read_file",
+                &op_hash2,
+                &op_req2.to_string(),
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let conn_gen_a2 = rt.conn_epoch.load(Ordering::SeqCst);
+        let acct_gen_a2 = rt.account_epoch.load(Ordering::SeqCst);
+        let rt_sync = rt.clone();
+        let auth_a_clone2 = auth_a.clone();
+        let tx_a2_clone = tx_a2.clone();
+        let grants_task = tokio::spawn(async move {
+            rt_sync
+                .handle_frame_fenced(
+                    &json!({
+                        "type": "host_grants_sync",
+                        "host_id": "host-a",
+                        "grants_version": 9,
+                        "ttl_secs": 3600,
+                        "grants": []
+                    })
+                    .to_string(),
+                    &auth_a_clone2,
+                    &tx_a2_clone,
+                    Some((conn_gen_a2, acct_gen_a2)),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        rt.set_active_account(Some(acc_b.clone())).unwrap();
+        assert!(
+            !rt.handle_frame(
+                &json!({ "type": "host_ready", "host_id": "host-b" }).to_string(),
+                &auth_b,
+                &tx_b,
+            )
+            .await
+        );
+        let _ = rx_a2.recv().await;
+        assert!(grants_task.await.unwrap());
+        let st_b2 = rt.status();
+        assert!(st_b2.online);
+        assert!(st_b2.last_error.is_none(), "got last_error: {:?}", st_b2.last_error);
+
+        // Also test `connection_loop` exit cleanup when Account B starts while A's WS is shutting down
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_base = format!("http://{}", ws_listener.local_addr().unwrap());
+        let a_ws_connected = Arc::new(tokio::sync::Notify::new());
+        let a_ws_connected_srv = a_ws_connected.clone();
+        let ws_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = ws_listener.accept().await else {
+                    break;
+                };
+                let notify_a = a_ws_connected_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek_buf = [0u8; 512];
+                    let pn = stream.peek(&mut peek_buf).await.unwrap_or(0);
+                    let peek_str = String::from_utf8_lossy(&peek_buf[..pn]);
+                    if peek_str.starts_with("GET /v1/ws") {
+                        let is_a = peek_str.contains("ticket=t-a");
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let _ = ws.next().await;
+                        let hid = if is_a { "host-ws-a" } else { "host-ws-b" };
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                json!({ "type": "host_ready", "host_id": hid })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        if is_a {
+                            notify_a.notify_one();
+                        }
+                        while let Some(Ok(msg)) = ws.next().await {
+                            if matches!(msg, WsMessage::Close(_)) {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let body = if req.contains("authorization: bearer chost_ws_a") {
+                        json!({ "ticket": "t-a", "host_id": "host-ws-a" }).to_string()
+                    } else {
+                        json!({ "ticket": "t-b", "host_id": "host-ws-b" }).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir2 = tempdir().unwrap();
+        let rt_ws = HostRuntime::with_data_dir(
+            dir2.path().to_path_buf(),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        let ws_acc_a = LocalAccountScope::new(&ws_base, "user-a").unwrap();
+        let ws_acc_b = LocalAccountScope::new(&ws_base, "user-b").unwrap();
+        rt_ws
+            .pair_local_for_account(&ws_base, "host-ws-a", "chost_ws_a", None, Some("user-a"))
+            .unwrap();
+        rt_ws
+            .pair_local_for_account(&ws_base, "host-ws-b", "chost_ws_b", None, Some("user-b"))
+            .unwrap();
+        rt_ws.set_active_account(Some(ws_acc_a)).unwrap();
+        a_ws_connected.notified().await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !rt_ws.status().online {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Rapid switch to B while A's connection_loop exits run_connection
+        rt_ws.set_active_account(Some(ws_acc_b)).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let st = rt_ws.status();
+                if st.online && st.host_id.as_deref() == Some("host-ws-b") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(rt_ws.status().online);
+        assert_eq!(rt_ws.status().host_id.as_deref(), Some("host-ws-b"));
+        assert!(rt_ws.live_out_tx_clone().is_some());
+
+        ws_srv.abort();
+        rt_ws.shutdown_all().await;
+        rt.shutdown_all().await;
     }
 }

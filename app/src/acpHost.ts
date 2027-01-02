@@ -427,25 +427,43 @@ export async function setCloudControlEnabled(enabled: boolean): Promise<LocalPol
   const lifecycleGen = hostLifecycleGen;
   const uid = currentUserId();
   const normServer = normalizeServer(getServer());
-  const policy = await hostBridge.setCloudControl(enabled);
-  if (!enabled) {
-    startedIdentity = null;
-  } else {
+  const isSuperseded = () =>
+    lifecycleGen !== hostLifecycleGen ||
+    appSession !== session() ||
+    normalizeServer(getServer()) !== normServer ||
+    (uid !== null && currentUserId() !== uid);
+  const canStartEmbedded = () => !isSuperseded() && (uid === null || !hostStopped);
+
+  return enqueueLifecycle(async () => {
+    if (isSuperseded()) {
+      return getLocalPolicy();
+    }
+    const policy = await hostBridge.setCloudControl(enabled);
+    if (!enabled) {
+      if (!isSuperseded()) {
+        startedIdentity = null;
+      }
+      return policy;
+    }
+    if (!canStartEmbedded()) {
+      return policy;
+    }
     const status = await hostBridge.pairStatus();
     if (
-      appSession === session() &&
-      lifecycleGen === hostLifecycleGen &&
-      (uid === null || (!hostStopped && currentUserId() === uid)) &&
-      normalizeServer(getServer()) === normServer &&
+      canStartEmbedded() &&
       status.paired &&
       status.host_id &&
       normalizeServer(status.server_url) === normServer
     ) {
-      await hostBridge.startEmbedded().catch(() => {});
+      setLocalAcpHostId(status.host_id, uid);
       startedIdentity = currentScopeId(uid);
+      await ensureHostEventBridge(lifecycleGen);
+      if (canStartEmbedded()) {
+        await hostBridge.startEmbedded().catch(() => {});
+      }
     }
-  }
-  return policy;
+    return policy;
+  });
 }
 
 export async function renameHostLocalFirst(hostId: string, name: string): Promise<AcpHost> {
