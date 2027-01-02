@@ -122,7 +122,12 @@ let hostGrantsFetchGen = 0;
 const hostGrantsFetchGenById = new Map<string, number>();
 const hostGrantsLatestReqGenById = new Map<string, number>();
 let wsGen = -1; // 建立连接时的会话代次快照；换代后旧 socket/异步回调一律作废
-let pendingNotificationRead: { id: string; session: number; minCatalogGen: number } | null = null;
+let pendingNotificationRead: {
+  id: string;
+  session: number;
+  minCatalogGen: number;
+  owner: string;
+} | null = null;
 let connectionAttempt = 0;
 let heartbeat: ReturnType<typeof setTimeout> | null = null;
 let pongDeadline: ReturnType<typeof setTimeout> | null = null;
@@ -175,12 +180,19 @@ let catalogStartedSession = -1;
 let catalogSession = -1;
 const pendingReads = new Map<string, { seq: number; sentAttempt?: number }>();
 
+const notificationOwner = (s: AppState) => `${serverScope()}:${s.me?.id ?? ""}`;
+
+function isPendingNotificationValid(s: AppState): boolean {
+  const p = pendingNotificationRead;
+  return Boolean(p && p.session === session() && p.owner === notificationOwner(s));
+}
+
 function ensureReadSession() {
   if (readSession === session()) return;
   readSession = session();
   readSeq.clear();
   pendingReads.clear();
-  if (pendingNotificationRead?.session !== readSession) pendingNotificationRead = null;
+  if (!isPendingNotificationValid(getState())) pendingNotificationRead = null;
 }
 
 function forgetConversation(convId: string) {
@@ -531,7 +543,12 @@ function applyConversationCatalog(s: AppState, remote: ConversationView[], gen: 
   for (const id of readSeq.keys()) removed.add(id);
   // 点击前发出的快照无法判定新群是否已加入，等点击后的目录确认。
   const notification = pendingNotificationRead;
-  if (notification && notification.id === s.activeConv && gen < notification.minCatalogGen) {
+  if (
+    notification &&
+    notification.id === s.activeConv &&
+    isPendingNotificationValid(s) &&
+    gen < notification.minCatalogGen
+  ) {
     removed.delete(notification.id);
   }
   // 合并本地未读前，用服务端原始水位补确认断线时丢失的 read_sync。
@@ -2798,9 +2815,15 @@ export function openConversation(id: string) {
 }
 
 export function openConversationFromNotification(id: string, jump?: NotificationJump) {
-  const known = getState().conversations.some((c) => c.id === id);
+  const s = getState();
+  const known = s.conversations.some((c) => c.id === id);
   const sess = session();
-  pendingNotificationRead = { id, session: sess, minCatalogGen: known ? appliedGen.conversations : domainGen + 1 };
+  pendingNotificationRead = {
+    id,
+    session: sess,
+    minCatalogGen: known ? appliedGen.conversations : domainGen + 1,
+    owner: notificationOwner(s),
+  };
   setState({
     activeConv: id,
     tab: "chats",
@@ -2820,7 +2843,7 @@ function flushNotificationRead() {
   const pending = pendingNotificationRead;
   if (!pending) return;
   const s = getState();
-  if (pending.session !== session() || !isViewing(s, pending.id)) {
+  if (!isPendingNotificationValid(s) || !isViewing(s, pending.id)) {
     pendingNotificationRead = null;
     return;
   }

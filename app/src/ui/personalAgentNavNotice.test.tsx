@@ -797,4 +797,55 @@ describe("T13c notify_silent and personal_agent_reminder matrix", () => {
       delete win.__TAURI_INTERNALS__;
     }
   });
+
+  it("attaches account-scoped serverUrl and userId to desktop personal_agent_reminder notifications (H-22)", async () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+    );
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    tauriInvoke.mockResolvedValue(true);
+    try {
+      setState({
+        tab: "me",
+        activeConv: null,
+        personalAgent: makePaView({ enabled: true }),
+        personalAgentAccountKey: personalAgentAccountKeyOf(getServer(), owner.id),
+        personalAgentStatus: "ready",
+      });
+      const sock = await connectWs();
+      sock.frame({
+        type: "personal_agent_reminder",
+        conversation_id: paDm.id,
+        message_id: "m-win-rem",
+        message_seq: 22,
+        task_id: "t-win-rem",
+        event_id: "ev-win-rem",
+        host_id: "host-1",
+        machine_id: machine.id,
+        title: "青岚",
+        summary: "请确认执行命令",
+        reason: "away_pending_approval",
+        reminded_at: "2027-01-01T00:06:00Z",
+      });
+      await vi.waitFor(() =>
+        expect(tauriInvoke).toHaveBeenCalledWith(
+          "show_chat_notification",
+          expect.objectContaining({
+            title: "青岚",
+            target: expect.objectContaining({
+              convId: paDm.id,
+              messageId: "m-win-rem",
+              messageSeq: 22,
+              serverUrl: getServer(),
+              userId: owner.id,
+            }),
+          }),
+        ),
+      );
+    } finally {
+      delete win.__TAURI_INTERNALS__;
+    }
+  });
 });

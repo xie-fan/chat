@@ -1,7 +1,7 @@
 import { bindStyles } from "../../styles/cx";
 import styles from "./MePanel.module.css";
 import { Suspense, useEffect, useState } from "react";
-import { acp, isDesktopShell, supervisors } from "../../api";
+import { acp, getServer, isDesktopShell, normalizeServerUrl, supervisors } from "../../api";
 import {
   getHostPairStatus,
   getLocalPolicy,
@@ -261,7 +261,9 @@ export default function AgentSettingsSection() {
     }
   };
 
+  const activeServer = normalizeServerUrl(getServer()) || getServer();
   const apiOrigin =
+    activeServer ||
     (typeof __CHAT_DEV_API_TARGET__ !== "undefined" && __CHAT_DEV_API_TARGET__) ||
     (typeof location !== "undefined" ? location.origin : "");
   const pairCliCmd = pairCode

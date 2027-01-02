@@ -397,6 +397,9 @@ impl Session {
                     session: generation,
                     message_id: Some(notice.message_id),
                     message_seq: notice.message_seq,
+                    server_url: crate::notifications::normalize_server_url(&self.account.server)
+                        .or_else(|| Some(self.account.server.clone())),
+                    user_id: Some(self.account.user_id.clone()),
                 };
                 tauri::async_runtime::spawn(async move {
                     let _ = crate::notifications::show_desktop(
@@ -468,6 +471,11 @@ impl Session {
                         session: generation,
                         message_id: None,
                         message_seq: None,
+                        server_url: crate::notifications::normalize_server_url(
+                            &self.account.server,
+                        )
+                        .or_else(|| Some(self.account.server.clone())),
+                        user_id: Some(self.account.user_id.clone()),
                     },
                 ))
             } else {

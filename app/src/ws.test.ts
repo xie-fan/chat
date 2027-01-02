@@ -808,6 +808,27 @@ describe("conversation catalogs and read receipts", () => {
       setServer(originalServer);
     }
   });
+
+  it.each(["account", "server"])("drops pending notification read when %s changes before catalog flush (H-22)", async (change) => {
+    const originalServer = getServer();
+    let finishCatalog!: (v: ConversationView[]) => void;
+    const socket = await open();
+    vi.mocked(convs.list).mockReturnValueOnce(new Promise((r) => { finishCatalog = r; }));
+    openConversationFromNotification("new-group");
+    expect(getState().activeConv).toBe("new-group");
+    try {
+      if (change === "account") {
+        setState({ me: { ...me, id: "second" } });
+      } else {
+        setServer("https://second.example.test");
+      }
+      finishCatalog([unread(7), unread(3, "new-group")]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads(socket)).toEqual([]);
+    } finally {
+      setServer(originalServer);
+    }
+  });
 });
 
 describe("leaveGroup", () => {

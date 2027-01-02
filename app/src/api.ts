@@ -361,6 +361,9 @@ export async function saveSession(r: AuthResponse, serverName?: string) {
   } catch {}
   sessionGen++; // 新登录 = 新会话
   boundIdentity = storedIdentity();
+  if (prev && prev === r.user.id && typeof window !== "undefined") {
+    window.dispatchEvent?.(new Event("chat:session-updated"));
+  }
 }
 export function activeCredentials() {
   return readAuth(localStorage, serverScope());

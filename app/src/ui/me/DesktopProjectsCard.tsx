@@ -133,22 +133,34 @@ export default function DesktopProjectsCard({
     }
   };
 
-  const handleRemoveProject = (targetId: string) => {
+  const handleRemoveProject = async (targetId: string) => {
     if (busy) return;
-    void onSaveProjects(projects.filter((p) => p.id !== targetId));
+    try {
+      await onSaveProjects(projects.filter((p) => p.id !== targetId));
+    } catch {
+      // 错误已由父级横幅展示
+    }
   };
 
-  const handlePromoteUnconfirmed = (target: PersonalAgentProject) => {
+  const handlePromoteUnconfirmed = async (target: PersonalAgentProject) => {
     if (busy) return;
-    void onSaveProjects(
-      projects.map((p) => (p.id === target.id ? { ...p, source: "manual" } : p)),
-    );
+    try {
+      await onSaveProjects(
+        projects.map((p) => (p.id === target.id ? { ...p, source: "manual" } : p)),
+      );
+    } catch {
+      // 错误已由父级横幅展示
+    }
   };
 
-  const handleConfirmCandidate = (candidate: DiscoveredProjectView) => {
+  const handleConfirmCandidate = async (candidate: DiscoveredProjectView) => {
     if (busy) return;
     const nextList = confirmDiscoveredCandidate(projects, candidate);
-    void onSaveProjects(nextList);
+    try {
+      await onSaveProjects(nextList);
+    } catch {
+      // 错误已由父级横幅展示
+    }
   };
 
   const renderProjectCard = (p: PersonalAgentProject, compactDir = false) => (
@@ -177,7 +189,7 @@ export default function DesktopProjectsCard({
             className={cx("lh-btn-sm lh-btn-danger")}
             aria-label={`移除项目 ${p.name}`}
             disabled={busy}
-            onClick={() => handleRemoveProject(p.id)}
+            onClick={() => void handleRemoveProject(p.id)}
           >
             <TrashIcon size={14} />
           </button>
@@ -409,7 +421,7 @@ export default function DesktopProjectsCard({
                     type="button"
                     className={cx("lh-btn-sm")}
                     disabled={busy}
-                    onClick={() => handlePromoteUnconfirmed(p)}
+                    onClick={() => void handlePromoteUnconfirmed(p)}
                   >
                     确认授权
                   </button>
@@ -417,7 +429,7 @@ export default function DesktopProjectsCard({
                     type="button"
                     className={cx("lh-btn-sm lh-btn-danger")}
                     disabled={busy}
-                    onClick={() => handleRemoveProject(p.id)}
+                    onClick={() => void handleRemoveProject(p.id)}
                   >
                     移除
                   </button>
@@ -474,7 +486,7 @@ export default function DesktopProjectsCard({
                       type="button"
                       className="primary"
                       disabled={busy}
-                      onClick={() => handleConfirmCandidate(cand)}
+                      onClick={() => void handleConfirmCandidate(cand)}
                     >
                       {matched ? "合并目录授权" : "确认授权"}
                     </button>

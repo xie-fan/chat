@@ -75,6 +75,17 @@ fn loopback_origin(value: &str) -> bool {
         && url.fragment().is_none()
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let lhs = a.get(i).copied().unwrap_or(0);
+        let rhs = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(lhs ^ rhs);
+    }
+    diff == 0
+}
+
 async fn authorize(State(state): State<LocalMcp>, mut req: Request, next: Next) -> Response {
     let headers = req.headers();
     let target = {
@@ -95,11 +106,13 @@ async fn authorize(State(state): State<LocalMcp>, mut req: Request, next: Next) 
             return error(StatusCode::FORBIDDEN, "仅允许本机请求");
         }
         if headers.get_all(header::AUTHORIZATION).iter().count() != 1
-            || headers
+            || !headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.strip_prefix("Bearer "))
-                != Some(rt.config.local_secret.as_str())
+                .is_some_and(|token| {
+                    constant_time_eq(token.as_bytes(), rt.config.local_secret.as_bytes())
+                })
         {
             return error(StatusCode::UNAUTHORIZED, "本机 MCP 密钥无效");
         }
@@ -199,7 +212,7 @@ async fn mcp(
             response_headers.insert(SESSION, key.parse().unwrap());
             json!({
                 "protocolVersion":"2025-03-26", "capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"chat-desktop","version":env!("CARGO_PKG_VERSION")},
+                "serverInfo":{"name":"chat-desktop","version":state.product_version.as_ref()},
                 "instructions":INSTRUCTIONS
             })
         }
@@ -1000,4 +1013,78 @@ async fn notify(state: &LocalMcp, target: &Target, args: &Notification) -> Resul
     }
     check()?;
     send(post("notify").json(&body)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_mcp::{Account, AccountMachineBinding};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn constant_time_eq_checks_exact_bytes_and_length() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret-1234", b"secret-1234"));
+        assert!(!constant_time_eq(b"secret-1234", b"secret-1235"));
+        assert!(!constant_time_eq(b"secret-1234", b"secret-123"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-1234"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(!constant_time_eq(b"a", b""));
+    }
+
+    #[tokio::test]
+    async fn initialize_reports_configured_product_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = LocalMcp::new_with_version(
+            dir.path().join("mcp.json"),
+            Arc::new(|| None),
+            None,
+            "0.17.0-test".into(),
+        )
+        .unwrap();
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let secret = {
+            let mut rt = state.inner.lock().unwrap();
+            let account = Account {
+                server_url: "http://127.0.0.1:18080".into(),
+                user_id: Uuid::new_v4(),
+            };
+            rt.config.port = port;
+            rt.config.bindings.insert(
+                account.key(),
+                AccountMachineBinding {
+                    machine_id: Uuid::new_v4(),
+                    machine_name: "PC".into(),
+                    machine_token: "ch_harn_machine".into(),
+                    enabled: true,
+                    auto_away_on_lock: true,
+                    auto_present_on_focus: true,
+                    host_id: None,
+                },
+            );
+            rt.active = Some(account);
+            rt.config.local_secret.clone()
+        };
+        let app = router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(socket, app).await;
+        });
+
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .bearer_auth(&secret)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Codex"}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["result"]["serverInfo"]["name"], "chat-desktop");
+        assert_eq!(body["result"]["serverInfo"]["version"], "0.17.0-test");
+    }
 }

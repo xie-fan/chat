@@ -3078,3 +3078,59 @@ async fn notify_mjs_separates_budgets_retries_and_distinguishes_timeout_vs_5xx_o
         "expected AbortError timeout warning on stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn antigravity_hook_upgrade_validation_surfaces_errors_and_allows_non_error_states() {
+    for (action, status) in [
+        ("skipped_installed", "installed"),
+        ("upgraded", "installed"),
+        ("skipped_not_installed", "not_installed"),
+    ] {
+        let ok = vec![OutdatedHookRefresh {
+            harness: "antigravity".into(),
+            action: action.into(),
+            status: status.into(),
+            error: None,
+        }];
+        assert!(
+            validate_hook_upgrade_results(&ok).is_ok(),
+            "{action}/{status} must succeed"
+        );
+    }
+
+    let err_status = vec![OutdatedHookRefresh {
+        harness: "antigravity".into(),
+        action: "error".into(),
+        status: "error".into(),
+        error: Some("hooks.json 中的 chat-notify 不是 Chat 托管配置，已保留原配置".into()),
+    }];
+    let msg = validate_hook_upgrade_results(&err_status).unwrap_err();
+    assert!(msg.contains("chat-notify"), "{msg}");
+
+    let err_action_only = vec![OutdatedHookRefresh {
+        harness: "antigravity".into(),
+        action: "error".into(),
+        status: "outdated".into(),
+        error: Some("写入 hooks.json 失败".into()),
+    }];
+    assert_eq!(
+        validate_hook_upgrade_results(&err_action_only).unwrap_err(),
+        "写入 hooks.json 失败"
+    );
+
+    // End-to-end check with real unmanaged hooks.json on disk
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    std::fs::write(
+        home.join(".gemini/config/hooks.json"),
+        json!({"chat-notify":{"Stop":[{"type":"command","command":"custom-user-hook"}]}})
+            .to_string(),
+    )
+    .unwrap();
+    let results = hooks::upgrade_outdated(&config, &home, &["antigravity".to_string()]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, "error");
+    assert!(validate_hook_upgrade_results(&results).is_err());
+}

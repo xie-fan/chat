@@ -215,14 +215,15 @@ impl HostAuthStore {
         Err("没有可用的 host token、refresh token 或旧版取票回调".into())
     }
 
-    pub async fn pair_with_code(
+    pub async fn pair_with_code_in(
         client: &Client,
+        data_dir: &Path,
         server_url: &str,
         code: &str,
         host_name: Option<&str>,
     ) -> Result<Self, String> {
         let base = Self::validate_server_url(server_url)?;
-        let install_id = crate::install_id();
+        let install_id = crate::install_id_in(data_dir);
         let resp = client
             .post(endpoint(&base, "/v1/acp/hosts/pair"))
             .json(&json!({
@@ -261,8 +262,17 @@ impl HostAuthStore {
             host_name: host_name.map(str::to_string),
             account_user_id: None,
         };
-        store.save()?;
+        store.save_to(data_dir.join("host-auth.json"))?;
         Ok(store)
+    }
+
+    pub async fn pair_with_code(
+        client: &Client,
+        server_url: &str,
+        code: &str,
+        host_name: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::pair_with_code_in(client, &crate::host_data_dir(), server_url, code, host_name).await
     }
 
     pub fn host_hello(&self, roots: Vec<String>, ip: Option<String>) -> Value {
@@ -299,6 +309,16 @@ pub async fn pair_with_code(
 ) -> Result<HostAuthStore, String> {
     let client = crate::http_client_for_url(server_url);
     HostAuthStore::pair_with_code(&client, server_url, code, host_name).await
+}
+
+pub async fn pair_with_code_at_dir(
+    data_dir: &Path,
+    server_url: &str,
+    code: &str,
+    host_name: Option<&str>,
+) -> Result<HostAuthStore, String> {
+    let client = crate::http_client_for_url(server_url);
+    HostAuthStore::pair_with_code_in(&client, data_dir, server_url, code, host_name).await
 }
 
 fn endpoint(base: &Url, suffix: &str) -> String {
@@ -438,5 +458,185 @@ mod tests {
                 & 0o777;
             assert_eq!(dir_mode, 0o700);
         }
+    }
+
+    #[tokio::test]
+    async fn m28_pair_with_code_in_uses_custom_data_dir_install_id_and_auth_path() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let custom_dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let captured_body = Arc::new(Mutex::new(None::<Value>));
+        let captured_srv = captured_body.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = captured_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                            let content_len: usize = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    if req.starts_with("POST /v1/acp/hosts/pair ") {
+                        *captured.lock().unwrap() = serde_json::from_str::<Value>(body_str).ok();
+                    }
+                    let resp_body = json!({
+                        "host_id": "host-m28-auth",
+                        "host_token": "chost_m28_auth",
+                        "access_token": "acc-m28",
+                        "refresh_token": "ref-m28",
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let expected_install = crate::install_id_in(custom_dir.path());
+        let other_install = crate::install_id_in(other_dir.path());
+        assert_ne!(expected_install, other_install);
+
+        let store = pair_with_code_at_dir(custom_dir.path(), &base, "CODE-M28", Some("CustomName"))
+            .await
+            .unwrap();
+        assert_eq!(store.host_id.as_deref(), Some("host-m28-auth"));
+        assert_eq!(store.host_token.as_deref(), Some("chost_m28_auth"));
+
+        let sent = captured_body.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["code"], "CODE-M28");
+        assert_eq!(sent["host_name"], "CustomName");
+        assert_eq!(sent["install_id"], expected_install.to_string());
+        assert_ne!(sent["install_id"], other_install.to_string());
+
+        let saved_path = custom_dir.path().join("host-auth.json");
+        assert!(saved_path.exists());
+        assert_eq!(HostAuthStore::load_from(&saved_path), Some(store));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn h24_acquire_ticket_prefers_host_token_independently_of_user_tokens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ws_ticket_hits = Arc::new(AtomicUsize::new(0));
+        let legacy_hits = Arc::new(AtomicUsize::new(0));
+        let ws_hits_srv = ws_ticket_hits.clone();
+        let legacy_hits_srv = legacy_hits.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ws_hits = ws_hits_srv.clone();
+                let legacy_hits = legacy_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req_lower = req.to_ascii_lowercase();
+                    if req.starts_with("POST /v1/acp/hosts/ws-ticket ") {
+                        ws_hits.fetch_add(1, Ordering::SeqCst);
+                        let ok = req_lower.contains("authorization: bearer chost_standalone_h24");
+                        let (status, body) = if ok {
+                            (
+                                "200 OK",
+                                json!({ "ticket": "ticket-h24", "host_id": "host-h24" })
+                                    .to_string(),
+                            )
+                        } else {
+                            ("401 Unauthorized", r#"{"error":"bad_host_token"}"#.to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        legacy_hits.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"error":"unexpected_legacy_call"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let client = crate::http_client_for_url(&base);
+
+        // Case 1: empty access_token & None refresh_token (standalone token mode)
+        let mut store_empty = HostAuthStore {
+            server_url: base.clone(),
+            host_id: None,
+            host_token: Some("chost_standalone_h24".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("Standalone".into()),
+            account_user_id: None,
+        };
+        let (ticket1, hid1) = store_empty.acquire_ticket(&client, None).await.unwrap();
+        assert_eq!(ticket1, "ticket-h24");
+        assert_eq!(hid1.as_deref(), Some("host-h24"));
+        assert_eq!(store_empty.host_id.as_deref(), Some("host-h24"));
+
+        // Case 2: stale/revoked user access_token & refresh_token (post owner password change)
+        let mut store_stale_user = HostAuthStore {
+            server_url: base.clone(),
+            host_id: Some("host-h24".into()),
+            host_token: Some("chost_standalone_h24".into()),
+            access_token: "revoked-user-jwt-after-password-change".into(),
+            refresh_token: Some("revoked-user-refresh-after-password-change".into()),
+            host_name: Some("Standalone".into()),
+            account_user_id: Some("user-1".into()),
+        };
+        let (ticket2, hid2) = store_stale_user.acquire_ticket(&client, None).await.unwrap();
+        assert_eq!(ticket2, "ticket-h24");
+        assert_eq!(hid2.as_deref(), Some("host-h24"));
+        assert_eq!(ws_ticket_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(legacy_hits.load(Ordering::SeqCst), 0);
+
+        srv.abort();
     }
 }

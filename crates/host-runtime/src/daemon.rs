@@ -970,9 +970,14 @@ impl HostRuntime {
         code: &str,
         host_name: Option<&str>,
     ) -> Result<PairStatus, String> {
-        let auth =
-            HostAuthStore::pair_with_code(&http_client_for_url(server_url), server_url, code, host_name)
-                .await?;
+        let auth = HostAuthStore::pair_with_code_in(
+            &http_client_for_url(server_url),
+            &self.data_dir,
+            server_url,
+            code,
+            host_name,
+        )
+        .await?;
         {
             let _guard = self.account_transition_lock.lock().unwrap();
             self.account_epoch.fetch_add(1, Ordering::SeqCst);
@@ -983,7 +988,6 @@ impl HostRuntime {
                     auth.account_user_id.as_deref(),
                 );
             }
-            let _ = auth.save_to(self.auth_file_path());
             self.set_auth_locked(auth);
         }
         Ok(self.status())
@@ -5807,5 +5811,155 @@ mod tests {
         assert!(map.contains_key("sess-2"));
         assert!(map.contains_key("sess-3"));
         assert_eq!(map.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn m28_runtime_pair_uses_data_dir_install_id_and_matches_host_hello() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let custom_dir = tempdir().unwrap();
+        let other_dir = tempdir().unwrap();
+        let expected_install = crate::install_id_in(custom_dir.path());
+        let other_install = crate::install_id_in(other_dir.path());
+        assert_ne!(expected_install, other_install);
+
+        let global_auth_path = crate::host_data_dir().join("host-auth.json");
+        let global_auth_before = std::fs::read(&global_auth_path).ok();
+
+        let pair_payload = Arc::new(Mutex::new(None::<Value>));
+        let hello_payload = Arc::new(Mutex::new(None::<Value>));
+        let hello_notify = Arc::new(tokio::sync::Notify::new());
+
+        let pair_payload_srv = pair_payload.clone();
+        let hello_payload_srv = hello_payload.clone();
+        let hello_notify_srv = hello_notify.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let pair_payload_srv = pair_payload_srv.clone();
+                let hello_payload_srv = hello_payload_srv.clone();
+                let hello_notify_srv = hello_notify_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek_buf = [0u8; 512];
+                    let pn = stream.peek(&mut peek_buf).await.unwrap_or(0);
+                    let peek_str = String::from_utf8_lossy(&peek_buf[..pn]);
+                    if peek_str.starts_with("GET /v1/ws") {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        if let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                            *hello_payload_srv.lock().unwrap() = serde_json::from_str(&txt).ok();
+                            hello_notify_srv.notify_one();
+                        }
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                json!({ "type": "host_ready", "host_id": "host-m28-rt" })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(msg)) = ws.next().await {
+                            if matches!(msg, WsMessage::Close(_)) {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                            let content_len: usize = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.starts_with("POST /v1/acp/hosts/pair ") {
+                        let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                        *pair_payload_srv.lock().unwrap() = serde_json::from_str(body_str).ok();
+                        let resp_body = json!({
+                            "host_id": "host-m28-rt",
+                            "host_token": "chost_m28_rt",
+                            "access_token": "acc-m28-rt",
+                            "refresh_token": "ref-m28-rt",
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("POST /v1/acp/hosts/ws-ticket ") {
+                        let resp_body = json!({
+                            "ticket": "ticket-m28-rt",
+                            "host_id": "host-m28-rt",
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let rt = HostRuntime::with_data_dir(custom_dir.path().to_path_buf(), Default::default())
+            .unwrap();
+        let st = rt.pair(&base, "PAIR-M28", Some("CustomRtHost")).await.unwrap();
+        assert!(st.paired);
+        assert_eq!(st.host_id.as_deref(), Some("host-m28-rt"));
+
+        let sent_pair = pair_payload.lock().unwrap().clone().unwrap();
+        assert_eq!(sent_pair["install_id"], expected_install.to_string());
+        assert_ne!(sent_pair["install_id"], other_install.to_string());
+        assert_ne!(
+            sent_pair["install_id"],
+            crate::install_id().to_string(),
+            "custom data_dir pairing install_id must be distinct from global host_data_dir()"
+        );
+
+        let custom_auth_path = custom_dir.path().join("host-auth.json");
+        assert!(custom_auth_path.exists());
+        let loaded = HostAuthStore::load_from(&custom_auth_path).unwrap();
+        assert_eq!(loaded.host_id.as_deref(), Some("host-m28-rt"));
+        assert_eq!(loaded.host_token.as_deref(), Some("chost_m28_rt"));
+        assert_eq!(std::fs::read(&global_auth_path).ok(), global_auth_before);
+
+        rt.start_embedded().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), hello_notify.notified())
+            .await
+            .expect("connection_loop should send host_hello");
+        let hello = hello_payload.lock().unwrap().clone().unwrap();
+        assert_eq!(hello["type"], "host_hello");
+        assert_eq!(hello["install_id"], expected_install.to_string());
+        assert_eq!(hello["install_id"], sent_pair["install_id"]);
+
+        srv.abort();
+        rt.shutdown_all().await;
     }
 }

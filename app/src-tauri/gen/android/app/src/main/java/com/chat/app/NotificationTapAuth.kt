@@ -59,15 +59,15 @@ internal object NotificationTapAuth {
     mac.init(SecretKeySpec(key, ALGORITHM))
     mac.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(conv.size).array())
     mac.update(conv)
+    mac.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(acct.size).array())
+    mac.update(acct)
     if (messageId != null) {
       val msg = messageId.toByteArray(Charsets.UTF_8)
-      mac.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(acct.size).array())
-      mac.update(acct)
       mac.update(1.toByte())
       mac.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(msg.size).array())
       return mac.doFinal(msg)
     }
-    return mac.doFinal(acct)
+    return mac.doFinal(byteArrayOf(0.toByte()))
   }
 
   internal fun matches(
