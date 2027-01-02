@@ -1,7 +1,8 @@
 # PR 与推 main 都跑：前端 tsc + vitest + Web 体积预算、Host Runtime/Headless CLI、
+# Tauri Shell 单测（Linux + Windows）、Android JVM 单测、
 # 服务端 cargo test（需要 Postgres 17，测试库自动建删）与 Go agentd vet + race test。
 # release.yml 发版时也通过 workflow_call 复用此工作流；客户端/Android 打包仅在 release.yml 执行。
-# 只用 GitHub 免费 runner；test 与 host-runtime-windows 无 secrets 依赖（fork PR 可跑），
+# 只用 GitHub 免费 runner；test、client-tests 与 host-runtime-windows 无 secrets 依赖（fork PR 可跑），
 # agentd 仅在同仓受信任事件使用只读 Deploy Key（AGENT_SDK_DEPLOY_KEY）拉取私有 SDK，外部 fork PR 自动跳过。
 name: ci
 
@@ -46,7 +47,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: 前端类型检查、单测与 Web 产物体积预算校验
+      - name: Frontend 类型检查、单测与 Web 产物体积预算校验
         working-directory: app
         run: pnpm exec tsc -b && pnpm test && pnpm build:web && pnpm check:budget
       - uses: Swatinem/rust-cache@v2
@@ -59,9 +60,50 @@ jobs:
         run: |
           cargo test --locked --manifest-path crates/host-runtime/Cargo.toml
           cargo build --locked --manifest-path crates/host-cli/Cargo.toml
-      - name: 服务端集成与迁移测试
+      - name: Server 集成与迁移测试
         working-directory: server
         run: cargo test --locked
+
+  client-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Frontend Web 构建（供 Tauri Shell 与 Android 校验使用）
+        working-directory: app
+        run: pnpm build:web
+      - name: 安装 Tauri Linux 系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - name: Tauri Shell 单测（Linux）
+        run: cargo test --locked --manifest-path app/src-tauri/Cargo.toml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: 生成 Tauri Android Gradle/Kotlin 胶水文件
+        run: |
+          rustup target add aarch64-linux-android
+          mkdir -p app/src-tauri/gen/android/app/src/main/java/com/chat/app/generated
+          TAURI_ANDROID_PROJECT_PATH="$PWD/app/src-tauri/gen/android" \
+          WRY_ANDROID_PACKAGE="com.chat.app" \
+          WRY_ANDROID_LIBRARY="chat_app_lib" \
+          WRY_ANDROID_KOTLIN_FILES_OUT_DIR="$PWD/app/src-tauri/gen/android/app/src/main/java/com/chat/app/generated" \
+          cargo check --locked --manifest-path app/src-tauri/Cargo.toml --target aarch64-linux-android
+      - name: Android JVM Unit Tests
+        working-directory: app/src-tauri/gen/android
+        run: ./gradlew :app:testArm64DebugUnitTest --console=plain
 
   agentd:
     if: ${{ github.event_name == 'push' || github.event_name == 'workflow_call' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
@@ -109,18 +151,32 @@ jobs:
           GOPRIVATE: github.com/xie-fan/agent
         run: |
           go -C agentd vet ./...
-          go -C agentd test -race ./...
+          go -C agentd test -v -race ./...
 
   host-runtime-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Windows Frontend Web 构建（供 Tauri Shell 编译嵌入）
+        working-directory: app
+        run: pnpm build:web
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             crates/host-runtime
             crates/host-cli
+            app/src-tauri
       - name: Windows Host Runtime 单测（含 Job Object 进程树回收）
         run: cargo test --locked --manifest-path crates/host-runtime/Cargo.toml
       - name: Windows Headless CLI 构建
         run: cargo build --locked --manifest-path crates/host-cli/Cargo.toml
+      - name: Windows Tauri Shell 单测
+        run: cargo test --locked --manifest-path app/src-tauri/Cargo.toml

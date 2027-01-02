@@ -895,9 +895,13 @@ async fn run_cli_version_probe(
     home_dir_override: Option<&Path>,
     probe_timeout: Duration,
     previous_same_fp: Option<&CliProbeSnapshot>,
+    seed_env: &[(String, String)],
 ) -> CliProbeSnapshot {
     let mut cmd = tokio::process::Command::new(&resolved.program);
     cmd.args(&resolved.prefix_args).arg("--version");
+    for (k, v) in seed_env {
+        cmd.env(k, v);
+    }
     for key in CLI_SCRUBBED_ENV_KEYS {
         cmd.env_remove(key);
     }
@@ -999,6 +1003,45 @@ pub(crate) async fn probe_cli_status(
     forbidden_dirs: &[PathBuf],
     home_dir_override: Option<&Path>,
 ) -> CliProbeSnapshot {
+    probe_cli_status_inner(
+        executor,
+        cache,
+        search_dirs_override,
+        forbidden_dirs,
+        home_dir_override,
+        &[],
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn probe_cli_status_with_seed_env(
+    executor: &str,
+    cache: &CliProbeCache,
+    search_dirs_override: Option<&[PathBuf]>,
+    forbidden_dirs: &[PathBuf],
+    home_dir_override: Option<&Path>,
+    seed_env: &[(String, String)],
+) -> CliProbeSnapshot {
+    probe_cli_status_inner(
+        executor,
+        cache,
+        search_dirs_override,
+        forbidden_dirs,
+        home_dir_override,
+        seed_env,
+    )
+    .await
+}
+
+async fn probe_cli_status_inner(
+    executor: &str,
+    cache: &CliProbeCache,
+    search_dirs_override: Option<&[PathBuf]>,
+    forbidden_dirs: &[PathBuf],
+    home_dir_override: Option<&Path>,
+    seed_env: &[(String, String)],
+) -> CliProbeSnapshot {
     let resolved = match resolve_cli_program(executor, search_dirs_override, forbidden_dirs) {
         Ok(r) => r,
         Err(err) => {
@@ -1045,6 +1088,7 @@ pub(crate) async fn probe_cli_status(
         home_dir_override,
         cache.probe_timeout,
         previous_same_fp.as_ref(),
+        seed_env,
     )
     .await;
     cache.put_if_gen(gen, executor, fp, snap.clone());

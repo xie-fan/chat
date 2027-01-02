@@ -1,4 +1,7 @@
 import java.util.Properties
+import org.gradle.api.tasks.testing.TestDescriptor
+import org.gradle.api.tasks.testing.TestResult
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 
 plugins {
     id("com.android.application")
@@ -60,6 +63,30 @@ android {
     }
     buildFeatures {
         buildConfig = true
+    }
+    testOptions {
+        unitTests.all { testTask ->
+            testTask.testLogging {
+                events("passed", "skipped", "failed")
+                exceptionFormat = TestExceptionFormat.FULL
+                showExceptions = true
+                showCauses = true
+                showStackTraces = true
+            }
+            testTask.afterSuite(
+                KotlinClosure2<TestDescriptor, TestResult, Unit>({ desc, result ->
+                    if (desc.parent == null) {
+                        println(
+                            "Android unit tests (${desc.displayName}): " +
+                                "${result.testCount} tests, " +
+                                "${result.successfulTestCount} passed, " +
+                                "${result.failedTestCount} failed, " +
+                                "${result.skippedTestCount} skipped"
+                        )
+                    }
+                })
+            )
+        }
     }
 }
 

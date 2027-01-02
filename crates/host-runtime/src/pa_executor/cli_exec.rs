@@ -538,6 +538,10 @@ impl HostRuntime {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(test)]
+        for (k, v) in self.cli_test_seed_env() {
+            cmd.env(k, v);
+        }
         for key in CLI_SCRUBBED_ENV_KEYS {
             cmd.env_remove(key);
         }
