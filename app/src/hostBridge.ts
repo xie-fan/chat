@@ -139,8 +139,6 @@ const desktopHostBridge = {
     }>("acp_host_info"),
 
   localPolicy: () => invoke<LocalPolicyView>("acp_host_local_policy"),
-  setLocalAllowAll: (enabled: boolean) =>
-    invoke<LocalPolicyView>("acp_host_set_local_allow_all", { enabled }),
   setCloudControl: (enabled: boolean) =>
     invoke<LocalPolicyView>("acp_host_set_cloud_control", { enabled }),
 

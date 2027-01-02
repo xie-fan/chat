@@ -408,17 +408,6 @@ export async function getLocalPolicy(): Promise<LocalPolicyView> {
   }
 }
 
-export async function getLocalAllowAll(): Promise<boolean> {
-  return (await getLocalPolicy()).allow_all_local;
-}
-
-export async function setLocalAllowAll(enabled: boolean): Promise<LocalPolicyView> {
-  if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
-    return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
-  }
-  return hostBridge.setLocalAllowAll(enabled);
-}
-
 export async function setCloudControlEnabled(enabled: boolean): Promise<LocalPolicyView> {
   if (!__IS_DESKTOP_TARGET__ || !isDesktopShell()) {
     return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };

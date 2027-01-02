@@ -70,6 +70,7 @@ services:
       dockerfile: Dockerfile
       args:
         LOCAL_SDK_PROXY: ${AGENT_LOCAL_SDK_PROXY:-false}
+        GOPROXY: ${AGENT_GOPROXY:-${GOPROXY:-}}
     restart: unless-stopped
     environment:
       AGENT_INTERNAL_URL: ${AGENT_INTERNAL_URL:-http://server:8081}
