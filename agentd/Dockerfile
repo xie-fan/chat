@@ -23,6 +23,7 @@ ARG GOPROXY
 RUN --mount=type=bind,from=sdk_proxy,target=/sdk-proxy \
     --mount=type=secret,id=agent_sdk_deploy_key,target=/run/secrets/agent_sdk_deploy_key,mode=0400,required=false \
     set -eu; \
+    if [ -z "${GOPROXY:-}" ]; then unset GOPROXY; fi; \
     if [ "$LOCAL_SDK_PROXY" = "true" ]; then \
       GOPROXY="file:///sdk-proxy,${GOPROXY:-https://proxy.golang.org,direct}" \
       GONOSUMDB="github.com/xie-fan/agent" \

@@ -6,6 +6,7 @@ src-tauri/target
 .env
 .env.local
 /docker-compose.override.yml
+/docker-compose.override.yaml
 /secrets/*
 !/secrets/.gitkeep
 

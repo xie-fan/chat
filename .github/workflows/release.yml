@@ -6,8 +6,8 @@
 #   2) 手动推 v* 标签：沿用老路径，标签必须等于 v+version，标签注解就是更新说明。
 # 去重：tag 已存在或 Release 已发布 → 不发版；已发布的 Release 绝不再被上传覆盖。
 # 链路：gate → test（复用 ci.yml）→ tag（仅自动路径）→ draft 建草稿 →
-# windows 打 NSIS+签名、ubuntu 打 Android APK、ubuntu-22.04 打 deb+AppImage，
-# 都传到草稿上 → publish 验齐 7 个产物后把草稿转公开（客户端只看 /releases/latest，
+# windows 打 NSIS+签名、ubuntu 打 Android APK、ubuntu-22.04 打 deb+AppImage、macos-15 打 universal DMG，
+# 都传到草稿上 → publish 验齐 8 个产物后把草稿转公开（客户端只看 /releases/latest，
 # 草稿对外不可见，半成品不会发出去）。
 # 需要的 Secrets 与排障见 docs/release-runners.md。
 name: release
