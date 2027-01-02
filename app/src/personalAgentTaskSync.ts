@@ -1,4 +1,4 @@
-import { getServer, msgs, session } from "./api";
+import { getServer, msgs, normalizeServerUrl, session } from "./api";
 import {
   isAndroidNotifyShell,
   notifyEnabled,
@@ -290,7 +290,8 @@ export function handlePersonalAgentReminder(
   const conv = s.conversations.find((c) => c.id === convId);
   if (conv && isMuted(conv)) return;
 
-  const acctId = accountIdOf(getServer(), s.me.id);
+  const rawServer = getServer();
+  const acctId = accountIdOf(rawServer, s.me.id);
   const dedupKeys = [`rem:${eventId}`, `msg:${msgId}`];
   const android = isAndroidNotifyShell();
   const fg = windowForeground();
@@ -324,6 +325,9 @@ export function handlePersonalAgentReminder(
     convId,
     messageId: msgId,
     messageSeq: seq,
+    ...(!android
+      ? { serverUrl: normalizeServerUrl(rawServer) ?? rawServer, userId: s.me.id }
+      : {}),
     tag: `chat-${convId}`,
     androidAccount: android ? acctId : undefined,
     androidMessageId: android ? msgId : undefined,

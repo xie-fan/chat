@@ -1,7 +1,7 @@
 import { initialHarnessState } from "./stores/harnessSlice";
 import { initialPersonalAgentState } from "./stores/personalAgentSlice";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearSession, getServer, session } from "./api";
+import { clearSession, getServer, normalizeServerUrl, saveSession, session, setServer } from "./api";
 import { accountIdOf } from "./servers";
 import {
   listenForNotificationClicks,
@@ -460,5 +460,115 @@ describe("native notifications", () => {
     clearSession();
     instances[0].onclick?.();
     expect(onWebOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("attaches and verifies serverUrl and userId for desktop notifications (H-22)", async () => {
+    const origServer = getServer();
+    try {
+      setServer("https://chat.example.com:8443/");
+      vi.stubGlobal("__TAURI_INTERNALS__", {});
+      vi.stubGlobal("navigator", { userAgent: "Windows NT 10.0" });
+      vi.stubGlobal("document", { hidden: true, hasFocus: () => false });
+      invoke.mockResolvedValue(true);
+
+      await notifyIncoming(state(), msg());
+      expect(invoke).toHaveBeenCalledWith("show_chat_notification", {
+        title: "C",
+        body: "Other: hello",
+        target: {
+          convId: "c",
+          session: session(),
+          serverUrl: "https://chat.example.com:8443",
+          userId: me.id,
+        },
+      });
+
+      invoke.mockClear();
+      invoke.mockResolvedValueOnce(undefined);
+      await notificationReady(me.id);
+      expect(invoke).toHaveBeenCalledExactlyOnceWith("notification_ready", {
+        session: session(),
+        serverUrl: "https://chat.example.com:8443",
+        userId: me.id,
+      });
+
+      const open = vi.fn();
+      const stop = vi.fn();
+      listen.mockResolvedValue(stop);
+      await listenForNotificationClicks(open, me.id);
+      const [, clicked] = listen.mock.calls[0];
+      // Mismatched userId or serverUrl must be rejected even if session matches
+      clicked({ payload: { convId: "c", session: session(), userId: "other-user", serverUrl: "https://chat.example.com:8443" } });
+      clicked({ payload: { convId: "c", session: session(), userId: me.id, serverUrl: "https://evil.example.com" } });
+      // Matching userId and normalized equivalent serverUrl must open
+      clicked({ payload: { convId: "c", session: session(), userId: me.id, serverUrl: "https://CHAT.EXAMPLE.COM:8443/" } });
+      expect(open.mock.calls).toEqual([["c"]]);
+    } finally {
+      setServer(origServer);
+    }
+  });
+
+  it("dispatches chat:session-updated on same-user renewal and re-binds Android click listener (H-24)", async () => {
+    const events = new EventTarget();
+    const dispatched: string[] = [];
+    const dispatchEvent = vi.fn((ev: Event) => {
+      dispatched.push(ev.type);
+      return events.dispatchEvent(ev);
+    });
+    vi.stubGlobal("window", {
+      __TAURI_INTERNALS__: {},
+      dispatchEvent,
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+    });
+    vi.stubGlobal("navigator", { userAgent: "Android" });
+
+    try {
+      // Initial login (prev === "") should NOT dispatch chat:session-updated
+      await saveSession({
+        user: me,
+        access_token: "a1",
+        refresh_token: "r1",
+        access_expires_in: 900,
+      });
+      expect(dispatched).not.toContain("chat:session-updated");
+
+      const channels: Array<{ onmessage: (msg: unknown) => void }> = [];
+      invoke.mockImplementation((_cmd: string, { channel }: { channel: { onmessage: (msg: unknown) => void } }) => {
+        channels.push(channel);
+        return Promise.resolve();
+      });
+
+      const open = vi.fn();
+      const stopOld = await listenForNotificationClicks(open, me.id);
+      expect(channels).toHaveLength(1);
+      channels[0].onmessage("before-pw-change");
+      expect(open.mock.calls).toEqual([["before-pw-change"]]);
+
+      // Password change: saveSession with same user.id bumps session() and dispatches chat:session-updated
+      dispatched.length = 0;
+      await saveSession({
+        user: me,
+        access_token: "a2",
+        refresh_token: "r2",
+        access_expires_in: 900,
+      });
+      expect(dispatched).toContain("chat:session-updated");
+
+      // Old listener channel ignores clicks after session() changed
+      channels[0].onmessage("stale-channel");
+      expect(open.mock.calls).toEqual([["before-pw-change"]]);
+
+      // Re-registering listener (as App.tsx does on chat:session-updated) binds new session()
+      stopOld?.();
+      const stopNew = await listenForNotificationClicks(open, me.id);
+      expect(channels).toHaveLength(2);
+      channels[1].onmessage("after-pw-change");
+      expect(open.mock.calls).toEqual([["before-pw-change"], ["after-pw-change"]]);
+      expect(normalizeServerUrl(getServer())).toBeTruthy();
+      stopNew?.();
+    } finally {
+      clearSession();
+    }
   });
 });

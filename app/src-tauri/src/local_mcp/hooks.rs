@@ -216,6 +216,16 @@ fn managed_command(hook: &Value) -> bool {
         .is_some_and(|cmd| cmd.to_ascii_lowercase().contains(HELPER))
 }
 
+fn is_managed_antigravity_entry(val: &Value) -> bool {
+    val.as_object().is_some_and(|obj| {
+        obj.values().any(|entries| {
+            entries
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(managed_command))
+        })
+    })
+}
+
 fn merge_json(
     root: &mut Value,
     harness: &Harness,
@@ -224,6 +234,16 @@ fn merge_json(
 ) -> Result<bool, String> {
     let root = root.as_object_mut().ok_or("JSON 顶层必须是对象")?;
     if harness.id == "antigravity" {
+        if let Some(existing) = root.get("chat-notify") {
+            if !is_managed_antigravity_entry(existing) {
+                if install {
+                    return Err(
+                        "hooks.json 中的 chat-notify 不是 Chat 托管配置，已保留原配置".into(),
+                    );
+                }
+                return Ok(false);
+            }
+        }
         let had_entry = root.remove("chat-notify").is_some();
         if install {
             root.insert(
@@ -986,5 +1006,81 @@ mod tests {
         assert!(commit(&changes).is_err());
         assert_eq!(fs::read_to_string(first).unwrap(), "before");
         assert_eq!(fs::read_to_string(second).unwrap(), "concurrent change");
+    }
+
+    #[test]
+    fn antigravity_merge_json_preserves_unmanaged_user_chat_notify_and_replaces_managed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config = dir.path().join("config");
+        let antigravity_harness = HARNESSES.iter().find(|h| h.id == "antigravity").unwrap();
+        let helper = config.join(HELPER);
+        let hooks_path = home.join(antigravity_harness.file);
+        fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+
+        // 1. User-owned "chat-notify" entry with custom command
+        let user_owned = json!({
+            "chat-notify": {
+                "Stop": [{"type": "command", "command": "/usr/local/bin/my-notify --done"}]
+            },
+            "other-hook": {
+                "Stop": [{"type": "command", "command": "keep-me"}]
+            }
+        });
+        let raw_user_owned = serde_json::to_string_pretty(&user_owned).unwrap();
+        fs::write(&hooks_path, &raw_user_owned).unwrap();
+
+        // Direct merge_json install must fail and leave root unmodified
+        let mut root = user_owned.clone();
+        let err = merge_json(&mut root, antigravity_harness, &helper, true).unwrap_err();
+        assert!(err.contains("chat-notify") && err.contains("托管"), "{err}");
+        assert_eq!(root, user_owned);
+
+        // Direct merge_json uninstall must return Ok(false) and leave root unmodified
+        let mut root_uninstall = user_owned.clone();
+        let managed = merge_json(&mut root_uninstall, antigravity_harness, &helper, false).unwrap();
+        assert!(!managed);
+        assert_eq!(root_uninstall, user_owned);
+
+        // change() install/uninstall & list() preserve hooks.json on disk
+        let install_err = change(&config, &home, "antigravity", true).unwrap_err();
+        assert!(install_err.contains("托管"), "{install_err}");
+        assert_eq!(fs::read_to_string(&hooks_path).unwrap(), raw_user_owned);
+        let statuses = change(&config, &home, "antigravity", false).unwrap();
+        assert_eq!(statuses[2].status, "error");
+        assert_eq!(fs::read_to_string(&hooks_path).unwrap(), raw_user_owned);
+
+        // Non-object or empty "chat-notify" is also treated as unmanaged and preserved
+        for non_managed in [json!("custom"), json!([]), json!({"Stop": []})] {
+            let mut v = json!({"chat-notify": non_managed});
+            let before = v.clone();
+            assert!(merge_json(&mut v, antigravity_harness, &helper, true).is_err());
+            assert_eq!(v, before);
+            assert!(!merge_json(&mut v, antigravity_harness, &helper, false).unwrap());
+            assert_eq!(v, before);
+        }
+
+        // 2. Chat-managed "chat-notify" is replaced on install and removed on uninstall
+        let managed_old = json!({
+            "chat-notify": {
+                "Stop": [{"type": "command", "command": "node \"/old/chat-hook-notify.mjs\" --old"}]
+            },
+            "other-hook": {
+                "Stop": [{"type": "command", "command": "keep-me"}]
+            }
+        });
+        fs::write(&hooks_path, serde_json::to_string_pretty(&managed_old).unwrap()).unwrap();
+        let upgraded = change(&config, &home, "antigravity", true).unwrap();
+        assert_eq!(upgraded[2].status, "installed");
+        let after_install = load_json(&hooks_path);
+        assert!(is_managed_antigravity_entry(&after_install["chat-notify"]));
+        assert_eq!(after_install["other-hook"], managed_old["other-hook"]);
+
+        let removed = change(&config, &home, "antigravity", false).unwrap();
+        assert_eq!(removed[2].status, "not_installed");
+        let after_remove = load_json(&hooks_path);
+        assert!(after_remove.get("chat-notify").is_none());
+        assert_eq!(after_remove["other-hook"], managed_old["other-hook"]);
     }
 }

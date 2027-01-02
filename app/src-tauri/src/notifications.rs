@@ -12,6 +12,31 @@ pub struct Target {
     pub(crate) message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) message_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) user_id: Option<String>,
+}
+
+#[allow(dead_code)]
+pub(crate) fn normalize_server_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut url = url::Url::parse(trimmed).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/').to_string();
+    url.set_path(&path);
+    Some(url.to_string().trim_end_matches('/').to_string())
 }
 
 #[cfg(target_os = "android")]
@@ -334,6 +359,16 @@ fn activation_url(target: Option<&Target>) -> String {
                 pairs.append_pair("seq", &seq.to_string());
             }
         }
+        if let (Some(srv), Some(uid)) = (
+            target.server_url.as_deref().and_then(normalize_server_url),
+            target
+                .user_id
+                .as_deref()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .map(|u| u.to_string()),
+        ) {
+            pairs.append_pair("srv", &srv).append_pair("uid", &uid);
+        }
     }
     url.into()
 }
@@ -351,6 +386,8 @@ fn parse_activation_url(raw: &str) -> Option<Option<Target>> {
     let mut session = None;
     let mut message_id = None;
     let mut message_seq = None;
+    let mut server_url = None;
+    let mut user_id = None;
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
             "conv" if conv.is_none() => conv = Some(uuid::Uuid::parse_str(&value).ok()?.to_string()),
@@ -363,6 +400,8 @@ fn parse_activation_url(raw: &str) -> Option<Option<Target>> {
                 }
                 message_seq = Some(seq);
             }
+            "srv" if server_url.is_none() => server_url = Some(normalize_server_url(&value)?),
+            "uid" if user_id.is_none() => user_id = Some(uuid::Uuid::parse_str(&value).ok()?.to_string()),
             _ => return None,
         }
     }
@@ -370,12 +409,14 @@ fn parse_activation_url(raw: &str) -> Option<Option<Target>> {
         return None;
     }
     match (conv, session) {
-        (None, None) if message_id.is_none() => Some(None),
-        (Some(conv_id), Some(session)) => Some(Some(Target {
+        (None, None) if message_id.is_none() && server_url.is_none() && user_id.is_none() => Some(None),
+        (Some(conv_id), Some(session)) if server_url.is_some() == user_id.is_some() => Some(Some(Target {
             conv_id,
             session,
             message_id,
             message_seq,
+            server_url,
+            user_id,
         })),
         _ => None,
     }
@@ -401,9 +442,49 @@ pub fn handle_windows_args(app: &AppHandle, args: Vec<String>) -> bool {
     false
 }
 
+#[cfg(target_os = "windows")]
+fn resolve_windows_pending(
+    pending: Option<Option<Target>>,
+    parked: bool,
+    session: u64,
+    server_url: Option<&str>,
+    user_id: Option<&str>,
+) -> Option<Option<Target>> {
+    let target_opt = pending?;
+    if parked {
+        return Some(target_opt);
+    }
+    let Some(mut target) = target_opt else {
+        return Some(None);
+    };
+    let expected_srv = server_url.and_then(normalize_server_url)?;
+    let expected_uid = user_id
+        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+        .map(|u| u.to_string())?;
+    let target_srv = target.server_url.as_deref().and_then(normalize_server_url)?;
+    let target_uid = target
+        .user_id
+        .as_deref()
+        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+        .map(|u| u.to_string())?;
+    if target_srv == expected_srv && target_uid == expected_uid {
+        target.server_url = Some(target_srv);
+        target.user_id = Some(target_uid);
+        target.session = session;
+        Some(Some(target))
+    } else {
+        None
+    }
+}
+
 #[cfg(desktop)]
 #[tauri::command]
-pub fn notification_ready(app: AppHandle, session: u64) {
+pub fn notification_ready(
+    app: AppHandle,
+    session: u64,
+    server_url: Option<String>,
+    user_id: Option<String>,
+) {
     #[cfg(target_os = "windows")]
     {
         let state = app.state::<WindowsActivation>();
@@ -412,18 +493,18 @@ pub fn notification_ready(app: AppHandle, session: u64) {
         let parked = std::mem::take(&mut state.parked);
         let pending = state.pending.take();
         drop(state);
-        if let Some(mut target) = pending {
-            // 仅进程冷启动需要重建代次。托盘唤醒时沿用旧代次，防止过期通知打开另一个账号。
-            if !parked {
-                if let Some(target) = target.as_mut() {
-                    target.session = session;
-                }
-            }
+        if let Some(target) = resolve_windows_pending(
+            pending,
+            parked,
+            session,
+            server_url.as_deref(),
+            user_id.as_deref(),
+        ) {
             activate(&app, target);
         }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = (app, session);
+    let _ = (app, session, server_url, user_id);
 }
 
 #[cfg(target_os = "windows")]
@@ -461,6 +542,8 @@ mod tests {
             session: 42,
             message_id: None,
             message_seq: None,
+            server_url: Some("HTTPS://Chat.Example.COM:443/sub/".into()),
+            user_id: Some("11111111-2222-4333-8444-555555555555".into()),
         };
         let url = activation_url(Some(&target));
         assert!(url.starts_with("chat://open?"));
@@ -469,26 +552,158 @@ mod tests {
         assert_eq!(parsed.session, target.session);
         assert_eq!(parsed.message_id, None);
         assert_eq!(parsed.message_seq, None);
+        assert_eq!(parsed.server_url.as_deref(), Some("https://chat.example.com/sub"));
+        assert_eq!(
+            parsed.user_id.as_deref(),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
+
+        let unscoped = Target {
+            conv_id: "6ae4331a-e649-4f6a-95e5-8422dfe4ba80".into(),
+            session: 7,
+            message_id: None,
+            message_seq: None,
+            server_url: None,
+            user_id: None,
+        };
+        let parsed_unscoped = parse_activation_url(&activation_url(Some(&unscoped)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed_unscoped.server_url, None);
+        assert_eq!(parsed_unscoped.user_id, None);
 
         let reminder = Target {
             conv_id: "6ae4331a-e649-4f6a-95e5-8422dfe4ba80".into(),
             session: 42,
             message_id: Some("9f1c2e34-1234-4a56-8b78-90abcdef1234".into()),
             message_seq: Some(19),
+            server_url: Some("http://127.0.0.1:28080/".into()),
+            user_id: Some("11111111-2222-4333-8444-555555555555".into()),
         };
         let parsed_rem = parse_activation_url(&activation_url(Some(&reminder))).unwrap().unwrap();
         assert_eq!(parsed_rem.conv_id, reminder.conv_id);
         assert_eq!(parsed_rem.session, reminder.session);
         assert_eq!(parsed_rem.message_id, reminder.message_id);
         assert_eq!(parsed_rem.message_seq, reminder.message_seq);
+        assert_eq!(parsed_rem.server_url.as_deref(), Some("http://127.0.0.1:28080"));
+        assert_eq!(parsed_rem.user_id, reminder.user_id);
         assert_eq!(activation_url(None), "chat://open");
         assert!(matches!(parse_activation_url(&activation_url(None)), Some(None)));
     }
 
     #[test]
     fn rejects_invalid_activation_urls() {
-        for raw in ["", "https://open", "chat-native://open", "chat://other", "chat://open/path", "chat://open?conv=bad&session=1", "chat://open?session=1", "chat://open?session=x", "chat://open?session=1&session=2", "chat://open?extra=1", "chat://open#fragment", "chat://user@open", "chat://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&mid=bad", "chat://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&seq=5", "chat://open?conv=6ae4331a-e649-4f6a-95e5-8422dfe4ba80&session=1&mid=9f1c2e34-1234-4a56-8b78-90abcdef1234&seq=0"] {
+        let valid_conv = "6ae4331a-e649-4f6a-95e5-8422dfe4ba80";
+        let valid_uid = "11111111-2222-4333-8444-555555555555";
+        for raw in [
+            "",
+            "https://open",
+            "chat-native://open",
+            "chat://other",
+            "chat://open/path",
+            "chat://open?conv=bad&session=1",
+            "chat://open?session=1",
+            "chat://open?session=x",
+            "chat://open?session=1&session=2",
+            "chat://open?extra=1",
+            "chat://open#fragment",
+            "chat://user@open",
+            &format!("chat://open?conv={valid_conv}&session=1&mid=bad"),
+            &format!("chat://open?conv={valid_conv}&session=1&seq=5"),
+            &format!("chat://open?conv={valid_conv}&session=1&mid=9f1c2e34-1234-4a56-8b78-90abcdef1234&seq=0"),
+            // srv/uid pairing symmetry and validation
+            &format!("chat://open?srv=https://a.example&uid={valid_uid}"),
+            "chat://open?srv=https://a.example",
+            &format!("chat://open?uid={valid_uid}"),
+            &format!("chat://open?conv={valid_conv}&session=1&srv=https://a.example"),
+            &format!("chat://open?conv={valid_conv}&session=1&uid={valid_uid}"),
+            &format!("chat://open?conv={valid_conv}&session=1&srv=ftp://a.example&uid={valid_uid}"),
+            &format!("chat://open?conv={valid_conv}&session=1&srv=https://user:pass@a.example&uid={valid_uid}"),
+            &format!("chat://open?conv={valid_conv}&session=1&srv=https://a.example?q=1&uid={valid_uid}"),
+            &format!("chat://open?conv={valid_conv}&session=1&srv=https://a.example%23frag&uid={valid_uid}"),
+            &format!("chat://open?conv={valid_conv}&session=1&srv=https://a.example&uid=not-a-uuid"),
+            &format!("chat://open?conv={valid_conv}&session=1&srv=https://a.example&srv=https://b.example&uid={valid_uid}"),
+            &format!("chat://open?conv={valid_conv}&session=1&srv=https://a.example&uid={valid_uid}&uid={valid_uid}"),
+        ] {
             assert!(parse_activation_url(raw).is_none(), "{raw}");
         }
+    }
+
+    #[test]
+    fn cold_start_pending_requires_matching_account_scope() {
+        let uid_a = "11111111-2222-4333-8444-555555555555";
+        let uid_b = "22222222-2222-4333-8444-555555555555";
+        let make_target = |srv: Option<&str>, uid: Option<&str>| Target {
+            conv_id: "6ae4331a-e649-4f6a-95e5-8422dfe4ba80".into(),
+            session: 3,
+            message_id: None,
+            message_seq: None,
+            server_url: srv.map(str::to_owned),
+            user_id: uid.map(str::to_owned),
+        };
+
+        // Matching server + user rebinds session on cold start
+        let matched = resolve_windows_pending(
+            Some(Some(make_target(Some("https://chat.a.example/"), Some(uid_a)))),
+            false,
+            9,
+            Some("HTTPS://Chat.A.Example:443"),
+            Some(&uid_a.to_uppercase()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(matched.session, 9);
+        assert_eq!(matched.server_url.as_deref(), Some("https://chat.a.example"));
+        assert_eq!(matched.user_id.as_deref(), Some(uid_a));
+
+        // Mismatched user drops cold-start target
+        assert!(resolve_windows_pending(
+            Some(Some(make_target(Some("https://chat.a.example"), Some(uid_a)))),
+            false,
+            9,
+            Some("https://chat.a.example"),
+            Some(uid_b),
+        )
+        .is_none());
+
+        // Mismatched server drops cold-start target
+        assert!(resolve_windows_pending(
+            Some(Some(make_target(Some("https://chat.a.example"), Some(uid_a)))),
+            false,
+            9,
+            Some("https://chat.b.example"),
+            Some(uid_a),
+        )
+        .is_none());
+
+        // Unscoped target or missing caller scope drops cold-start target
+        assert!(resolve_windows_pending(
+            Some(Some(make_target(None, None))),
+            false,
+            9,
+            Some("https://chat.a.example"),
+            Some(uid_a),
+        )
+        .is_none());
+        assert!(resolve_windows_pending(
+            Some(Some(make_target(Some("https://chat.a.example"), Some(uid_a)))),
+            false,
+            9,
+            None,
+            None,
+        )
+        .is_none());
+
+        // Parked wake keeps original session for frontend session() check
+        let parked = resolve_windows_pending(
+            Some(Some(make_target(Some("https://chat.a.example"), Some(uid_a)))),
+            true,
+            9,
+            Some("https://chat.b.example"),
+            Some(uid_b),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parked.session, 3);
     }
 }

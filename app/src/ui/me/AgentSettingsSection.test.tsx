@@ -69,6 +69,7 @@ afterEach(async () => {
     m.host.remove();
   }
   setDesktop(false);
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -271,5 +272,36 @@ describe("AgentSettingsSection (Slim Built-in Agent)", () => {
       await new Promise((r) => setTimeout(r, 0));
     });
     expect(el.textContent).toContain("14X · 已连接");
+  });
+
+  it("uses active API server instead of tauri://localhost in headless pair CLI command (M-38)", async () => {
+    setDesktop(true);
+    vi.stubGlobal("location", { origin: "tauri://localhost" });
+    setServer("https://chat.lan:8443/");
+    vi.spyOn(acp, "createPairCode").mockResolvedValue({
+      code: "PAIR-1234",
+      expires_in: 600,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "acp_host_local_policy") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      if (cmd === "acp_host_pair_status") {
+        return { paired: false, host_id: null, server_url: null, host_name: "14X", online: false };
+      }
+      return [];
+    });
+
+    const el = await mount(<AgentSettingsSection />);
+    const genBtn = Array.from(el.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+      b.textContent?.includes("配对无头机器"),
+    )!;
+    await act(async () => {
+      genBtn.click();
+    });
+
+    expect(el.textContent).toContain(
+      'chat-host pair --server "https://chat.lan:8443" --code "PAIR-1234"',
+    );
   });
 });

@@ -356,52 +356,82 @@ fn binding_http_client(server_url: &str) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("初始化网络客户端失败：{e}"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BindMachineError {
+    message: String,
+    binding_invalidated: bool,
+}
+
+impl BindMachineError {
+    fn recoverable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            binding_invalidated: false,
+        }
+    }
+
+    fn invalidated(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            binding_invalidated: true,
+        }
+    }
+}
+
 async fn bind_machine_on_server(
     rt: &HostRuntime,
     install_id: Uuid,
     account: &crate::local_mcp::Account,
     machine_id: Uuid,
     access_token: &str,
-) -> Result<(Uuid, Value), String> {
+) -> Result<(Uuid, Value), BindMachineError> {
     let access_token = access_token.trim();
     if access_token.is_empty() {
-        return Err("缺少当前登录用户凭据".into());
+        return Err(BindMachineError::recoverable("缺少当前登录用户凭据"));
     }
-    rt.verify_desktop_session_access()?;
+    rt.verify_desktop_session_access()
+        .map_err(BindMachineError::recoverable)?;
     let auth = rt
         .current_auth()
         .filter(|a| a.paired())
-        .ok_or_else(|| "宿主机尚未配对，无法绑定机器通知身份".to_string())?;
+        .ok_or_else(|| BindMachineError::recoverable("宿主机尚未配对，无法绑定机器通知身份"))?;
     let host_id_str = auth
         .host_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "宿主机缺少 host_id".to_string())?;
-    let host_id = Uuid::parse_str(host_id_str).map_err(|_| "宿主机 host_id 格式无效".to_string())?;
+        .ok_or_else(|| BindMachineError::recoverable("宿主机缺少 host_id"))?;
+    let host_id = Uuid::parse_str(host_id_str)
+        .map_err(|_| BindMachineError::recoverable("宿主机 host_id 格式无效"))?;
     let host_token = auth
         .host_token
         .as_deref()
         .map(str::trim)
         .filter(|s| s.starts_with("chost_"))
-        .ok_or_else(|| "宿主机缺少有效配对凭据".to_string())?;
+        .ok_or_else(|| BindMachineError::recoverable("宿主机缺少有效配对凭据"))?;
     let server_url = normalize_server_url(&account.server_url);
     if normalize_server_url(&auth.server_url) != server_url {
-        return Err("当前已配对宿主的服务器与登录账号不一致".into());
+        return Err(BindMachineError::recoverable(
+            "当前已配对宿主的服务器与登录账号不一致",
+        ));
     }
     let expected_uid = account.user_id.to_string();
     if let Some(active) = rt.active_account() {
         if active.user_id != expected_uid || active.server_url != server_url {
-            return Err("当前宿主机登录账号与机器通知账号不一致".into());
+            return Err(BindMachineError::recoverable(
+                "当前宿主机登录账号与机器通知账号不一致",
+            ));
         }
     }
     if let Some(ref auth_uid) = auth.account_user_id {
         if auth_uid != &expected_uid {
-            return Err("当前已配对宿主的归属账号与登录账号不一致".into());
+            return Err(BindMachineError::recoverable(
+                "当前已配对宿主的归属账号与登录账号不一致",
+            ));
         }
     }
 
-    let client = binding_http_client(&server_url)?;
+    let client = binding_http_client(&server_url).map_err(BindMachineError::recoverable)?;
     let resp = client
         .put(format!("{server_url}/v1/personal-agent/hosts/{host_id}/binding"))
         .bearer_auth(access_token)
@@ -412,7 +442,7 @@ async fn bind_machine_on_server(
         }))
         .send()
         .await
-        .map_err(|e| format!("绑定宿主请求失败：{e}"))?;
+        .map_err(|e| BindMachineError::recoverable(format!("绑定宿主请求失败：{e}")))?;
     let status = resp.status();
     let body: Value = resp
         .json()
@@ -423,7 +453,11 @@ async fn bind_machine_on_server(
             .as_str()
             .filter(|s| !s.is_empty())
             .unwrap_or("宿主归属绑定被服务端拒绝");
-        return Err(format!("{msg} ({status})"));
+        let formatted = format!("{msg} ({status})");
+        if matches!(status.as_u16(), 403 | 404) {
+            return Err(BindMachineError::invalidated(formatted));
+        }
+        return Err(BindMachineError::recoverable(formatted));
     }
     Ok((host_id, body))
 }
@@ -435,7 +469,7 @@ async fn unbind_machine_on_server(
 ) -> Result<(), String> {
     let access_token = access_token.trim();
     if access_token.is_empty() {
-        return Ok(());
+        return Err("缺少当前登录用户凭据，无法解绑通知身份".into());
     }
     let server_url = normalize_server_url(server_url);
     let client = binding_http_client(&server_url)?;
@@ -661,6 +695,59 @@ pub async fn host_update_personal_agent_settings(
     Ok(payload)
 }
 
+fn apply_bind_machine_result(
+    mcp: &crate::local_mcp::McpService,
+    account: &crate::local_mcp::Account,
+    active_machine_id: Uuid,
+    res: Result<(Uuid, Value), BindMachineError>,
+) -> Result<Value, String> {
+    match res {
+        Ok((host_id, binding_view)) => {
+            let _ = mcp.set_binding_host_id(account, active_machine_id, Some(host_id))?;
+            Ok(binding_view)
+        }
+        Err(err) => {
+            // 仅在服务端明确返回 403/404 宣告宿主/绑定失效时清除本地 host_id；
+            // 401/429/5xx/网络超时等可恢复失败保留现有 host_id 与 discovered_projects。
+            if err.binding_invalidated {
+                let _ = mcp.set_binding_host_id(account, active_machine_id, None);
+            }
+            Err(err.message)
+        }
+    }
+}
+
+async fn unbind_machine_and_clear(
+    mcp: &crate::local_mcp::McpService,
+    runtime: Option<HostRuntime>,
+    account: &crate::local_mcp::Account,
+    machine_id: Uuid,
+    target_host_id: Option<Uuid>,
+    resolved_token: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(hid) = target_host_id {
+        let tok = resolved_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "缺少当前登录用户凭据，无法解绑通知身份".to_string())?;
+        unbind_machine_on_server(&account.server_url, hid, tok).await?;
+    }
+    let view = mcp.set_binding_host_id(account, machine_id, None)?;
+    if let (Some(hid), Some(rt)) = (target_host_id, runtime) {
+        if let Ok(scope) = host_runtime::personal_agent::PersonalAgentScope::new(
+            &account.server_url,
+            &hid.to_string(),
+            &account.user_id.to_string(),
+        ) {
+            let _ = rt.clear_discovered_projects(&scope);
+        }
+    }
+    Ok(json!({
+        "unbound_host_id": target_host_id,
+        "binding": view["binding"],
+    }))
+}
+
 #[tauri::command]
 pub async fn host_bind_personal_agent_machine(
     app: AppHandle,
@@ -692,16 +779,7 @@ pub async fn host_bind_personal_agent_machine(
         &resolved_token,
     )
     .await;
-    match res {
-        Ok((host_id, binding_view)) => {
-            let _ = mcp.set_binding_host_id(&account, active_machine_id, Some(host_id))?;
-            Ok(binding_view)
-        }
-        Err(err) => {
-            let _ = mcp.set_binding_host_id(&account, active_machine_id, None);
-            Err(err)
-        }
-    }
+    apply_bind_machine_result(&mcp, &account, active_machine_id, res)
 }
 
 #[tauri::command]
@@ -722,23 +800,15 @@ pub async fn host_unbind_personal_agent_machine(
         access_token.as_deref(),
     )
     .await;
-    if let (Some(hid), Some(tok)) = (target_host_id, resolved_token.as_deref()) {
-        unbind_machine_on_server(&account.server_url, hid, tok).await?;
-    }
-    let view = mcp.set_binding_host_id(&account, machine_id, None)?;
-    if let (Some(hid), Some(rt)) = (target_host_id, state.runtime_if_initialized()) {
-        if let Ok(scope) = host_runtime::personal_agent::PersonalAgentScope::new(
-            &account.server_url,
-            &hid.to_string(),
-            &account.user_id.to_string(),
-        ) {
-            let _ = rt.clear_discovered_projects(&scope);
-        }
-    }
-    Ok(json!({
-        "unbound_host_id": target_host_id,
-        "binding": view["binding"],
-    }))
+    unbind_machine_and_clear(
+        &mcp,
+        state.runtime_if_initialized(),
+        &account,
+        machine_id,
+        target_host_id,
+        resolved_token.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1480,7 +1550,8 @@ mod tests {
         let mismatch = bind_machine_on_server(&rt, rt.install_id(), &acc_b, Uuid::new_v4(), "jwt-b")
             .await
             .unwrap_err();
-        assert!(mismatch.contains("不一致"), "{mismatch}");
+        assert!(mismatch.message.contains("不一致"), "{}", mismatch.message);
+        assert!(!mismatch.binding_invalidated);
 
         // Switching to Account B immediately restricts desktop commands & clears host_id
         rt.set_active_account(Some(
@@ -1835,6 +1906,216 @@ mod tests {
         state.shutdown_for_update();
         assert!(!state.was_embedded_before_update.load(Ordering::SeqCst));
         assert!(!state.was_sidecar_before_update.load(Ordering::SeqCst));
+
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn bind_machine_preserves_host_and_discovered_on_transient_errors_and_clears_only_on_403_404() {
+        use axum::{http::StatusCode, routing::put, Json, Router};
+        use host_runtime::pa_discovery::DiscoveredProjectInput;
+        use host_runtime::personal_agent::HarnessTogglePatch;
+        use std::sync::atomic::{AtomicU16, Ordering};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_home = dir.path().join("home");
+        let proj_dir = fake_home.join("work").join("m32-app");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let rt = HostRuntime::with_data_dir(
+            dir.path().join("host"),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                home_dir_override: Some(fake_home.clone()),
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt.set_cloud_control(false).unwrap();
+
+        let response_code = Arc::new(AtomicU16::new(401));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/v1/personal-agent/hosts/{host_id}/binding",
+            put({
+                let response_code = response_code.clone();
+                move || {
+                    let response_code = response_code.clone();
+                    async move {
+                        let code = StatusCode::from_u16(response_code.load(Ordering::SeqCst))
+                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                        (code, Json(json!({"error": format!("status {code}")})))
+                    }
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let user_id = Uuid::new_v4();
+        let host_id = Uuid::new_v4();
+        let machine_id = Uuid::new_v4();
+        let account = crate::local_mcp::Account {
+            server_url: base.clone(),
+            user_id,
+        };
+        rt.pair_local_for_account(
+            &base,
+            &host_id.to_string(),
+            "chost_m32_secret",
+            Some("Office"),
+            Some(&user_id.to_string()),
+        )
+        .unwrap();
+        let scope = rt.resolve_personal_agent_scope(None, None).unwrap();
+        let settings = rt
+            .update_personal_agent_settings(
+                &scope,
+                PersonalAgentLocalSettingsPatch {
+                    harnesses: Some(vec![HarnessTogglePatch {
+                        id: "codex".into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let seed_discovery = || {
+            assert!(rt
+                .record_discovered_project_from_hook(
+                    &base,
+                    &user_id.to_string(),
+                    &host_id.to_string(),
+                    DiscoveredProjectInput {
+                        harness: "Codex".into(),
+                        native_project_id: None,
+                        directories: vec![proj_dir.to_string_lossy().into_owned()],
+                        name_hint: None,
+                        source: "hook".into(),
+                    },
+                    &[],
+                    || true,
+                )
+                .unwrap());
+        };
+        seed_discovery();
+
+        let mcp = crate::local_mcp::McpService::new_with_host_runtime_for_test(
+            dir.path().join("local-mcp.json"),
+            rt.clone(),
+            account.clone(),
+            machine_id,
+            Some(host_id),
+        )
+        .unwrap();
+
+        // Transient / recoverable failures (401, 429, 500, empty token) MUST preserve host_id & discovered_projects
+        for status in [401u16, 429, 500, 503] {
+            response_code.store(status, Ordering::SeqCst);
+            let res =
+                bind_machine_on_server(&rt, rt.install_id(), &account, machine_id, "jwt-a").await;
+            assert!(apply_bind_machine_result(&mcp, &account, machine_id, res).is_err());
+            assert_eq!(
+                mcp.binding_host_id_for_test(&account),
+                Some(host_id),
+                "status {status} must preserve host_id"
+            );
+            assert_eq!(
+                rt.list_discovered_projects_for_scope(&scope, &settings, &[], false)
+                    .unwrap()
+                    .len(),
+                1,
+                "status {status} must preserve discovered_projects"
+            );
+        }
+
+        // Empty access_token during bind must also preserve host_id & discovered_projects
+        let empty_tok_res =
+            bind_machine_on_server(&rt, rt.install_id(), &account, machine_id, "   ").await;
+        assert!(apply_bind_machine_result(&mcp, &account, machine_id, empty_tok_res).is_err());
+        assert_eq!(mcp.binding_host_id_for_test(&account), Some(host_id));
+        assert_eq!(
+            rt.list_discovered_projects_for_scope(&scope, &settings, &[], false)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Unbind with missing token when bound must fail and preserve host_id & discovered_projects
+        assert!(
+            unbind_machine_on_server(&base, host_id, "   ")
+                .await
+                .is_err()
+        );
+        assert!(
+            unbind_machine_and_clear(
+                &mcp,
+                Some(rt.clone()),
+                &account,
+                machine_id,
+                Some(host_id),
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(mcp.binding_host_id_for_test(&account), Some(host_id));
+        assert_eq!(
+            rt.list_discovered_projects_for_scope(&scope, &settings, &[], false)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Definitive 403 and 404 MUST clear host_id and discovered_projects
+        for definitive_status in [403u16, 404] {
+            mcp.set_binding_host_id(&account, machine_id, Some(host_id))
+                .unwrap();
+            seed_discovery();
+            assert_eq!(
+                rt.list_discovered_projects_for_scope(&scope, &settings, &[], false)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            response_code.store(definitive_status, Ordering::SeqCst);
+            let res =
+                bind_machine_on_server(&rt, rt.install_id(), &account, machine_id, "jwt-a").await;
+            assert!(apply_bind_machine_result(&mcp, &account, machine_id, res).is_err());
+            assert_eq!(
+                mcp.binding_host_id_for_test(&account),
+                None,
+                "status {definitive_status} must clear host_id"
+            );
+            assert!(
+                rt.list_discovered_projects_for_scope(&scope, &settings, &[], false)
+                    .unwrap()
+                    .is_empty(),
+                "status {definitive_status} must clear discovered_projects"
+            );
+        }
+
+        // Network/unreachable error (shut down server) must preserve host_id & discovered_projects
+        mcp.set_binding_host_id(&account, machine_id, Some(host_id))
+            .unwrap();
+        seed_discovery();
+        srv.abort();
+        let _ = srv.await;
+        let net_res =
+            bind_machine_on_server(&rt, rt.install_id(), &account, machine_id, "jwt-a").await;
+        assert!(apply_bind_machine_result(&mcp, &account, machine_id, net_res).is_err());
+        assert_eq!(mcp.binding_host_id_for_test(&account), Some(host_id));
+        assert_eq!(
+            rt.list_discovered_projects_for_scope(&scope, &settings, &[], false)
+                .unwrap()
+                .len(),
+            1
+        );
 
         rt.shutdown_all().await;
     }

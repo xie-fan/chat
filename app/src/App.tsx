@@ -25,7 +25,7 @@ function hydrateSavedSession(): boolean {
     ? (parseSnapshot(takeNativeSnapshot(getServer(), cached.id)) ??
       readLocalCache(localStorage, cacheKey(scope, cached.id)))
     : readLocalCache(localStorage, cacheKey(scope, cached.id));
-  const resume = takeNativeResume(cached.id);
+  const resume = __IS_DESKTOP_TARGET__ ? takeNativeResume(cached.id) : null;
   if (snap) seedRecent(snap.recent);
   setState({
     me: cached,
@@ -48,6 +48,7 @@ export default function App() {
   const meId = useAppSelector((s) => s.me?.id ?? null);
   const conversations = useAppSelector((s) => s.conversations);
   const [bootSeq, setBootSeq] = useState(0);
+  const [sessionEpoch, setSessionEpoch] = useState(0);
   useDesktopHarness(meId, bootSeq);
 
   useEffect(() => {
@@ -63,8 +64,9 @@ export default function App() {
     syncWindowTitle(conversations);
   }, [conversations]);
 
+  const server = getServer();
   useEffect(() => {
-    if (!meId) return;
+    if (!__IS_DESKTOP_TARGET__ || !meId) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listenForNotificationClicks((id, jump) => {
@@ -73,18 +75,17 @@ export default function App() {
       if (disposed) stop?.();
       else {
         unlisten = stop;
-        void notificationReady().catch(() => {});
+        void notificationReady(meId).catch(() => {});
       }
     }).catch(() => {});
     return () => {
       disposed = true;
       unlisten?.();
     };
-  }, [meId]);
-
-  const server = getServer();
+  }, [meId, server, sessionEpoch]);
   // 桌面壳登录/切换账号后自动同步并接入本地 ACP 宿主；注销/切换时先停旧连接并清空活动归属
   useEffect(() => {
+    if (!__IS_DESKTOP_TARGET__) return;
     if (meId) {
       void startAcpHost(server, meId);
     } else {
@@ -93,22 +94,24 @@ export default function App() {
   }, [meId, bootSeq, server]);
 
   useEffect(() => {
-    if (meId) return watchAndroidPush();
+    if (__IS_DESKTOP_TARGET__ && meId) return watchAndroidPush();
   }, [meId, bootSeq]);
 
   // 401/403 或手动登出：清敏感暂存与复用附件 chip；切账号仅切换视图态并保留多账号隔离数据
   useEffect(() => {
     const onBeforeSwitch = () => {
-      clearMcpAccount();
-      void stopAcpHost({ keepPaired: true });
-      clearAndroidPush();
+      if (__IS_DESKTOP_TARGET__) {
+        clearMcpAccount();
+        void stopAcpHost({ keepPaired: true });
+        clearAndroidPush();
+      }
       flushDrafts();
     };
     const onSwitch = () => {
       clearRecent();
       dismissAllDialogs();
       stopWs();
-      void stopAcpHost({ keepPaired: true });
+      if (__IS_DESKTOP_TARGET__) void stopAcpHost({ keepPaired: true });
       resetSessionState();
       const gen = session();
       const restore = () => {
@@ -119,12 +122,14 @@ export default function App() {
         }
         setBootSeq((n) => n + 1);
       };
-      if (nativeDesktop) void prepareNativeSession().catch(console.error).finally(restore);
+      if (__IS_DESKTOP_TARGET__ && nativeDesktop) void prepareNativeSession().catch(console.error).finally(restore);
       else restore();
     };
     const onLogout = () => {
-      clearMcpAccount();
-      clearAndroidPush();
+      if (__IS_DESKTOP_TARGET__) {
+        clearMcpAccount();
+        clearAndroidPush();
+      }
       commitDraft();
       const { me, drafts } = getState();
       const scope = serverScope();
@@ -146,16 +151,20 @@ export default function App() {
       clearRecent();
       dismissAllDialogs();
       stopWs();
-      void stopAcpHost({ keepPaired: true });
+      if (__IS_DESKTOP_TARGET__) void stopAcpHost({ keepPaired: true });
       resetSessionState();
     };
-    window.addEventListener("chat:before-switch-account", onBeforeSwitch);
-    window.addEventListener("chat:switch-account", onSwitch);
-    window.addEventListener("chat:logout", onLogout);
+    const listeners: Array<[string, () => void]> = [
+      ["chat:before-switch-account", onBeforeSwitch],
+      ["chat:switch-account", onSwitch],
+      ["chat:logout", onLogout],
+    ];
+    if (__IS_DESKTOP_TARGET__) {
+      listeners.push(["chat:session-updated", () => setSessionEpoch((n) => n + 1)]);
+    }
+    for (const [ev, fn] of listeners) window.addEventListener(ev, fn);
     return () => {
-      window.removeEventListener("chat:before-switch-account", onBeforeSwitch);
-      window.removeEventListener("chat:switch-account", onSwitch);
-      window.removeEventListener("chat:logout", onLogout);
+      for (const [ev, fn] of listeners) window.removeEventListener(ev, fn);
     };
   }, []);
 

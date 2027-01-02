@@ -410,7 +410,10 @@ export default function DesktopLocalHarnessControls({
         ? (normalizeServerUrl(status.server_url) ?? status.server_url)
         : null;
       const alreadyPaired = Boolean(
-        status?.paired && status.host_id && (!stSrv || stSrv === normServer),
+        status?.paired &&
+          status.host_id &&
+          (!stSrv || stSrv === normServer) &&
+          !isFatalHostError(status?.last_error),
       );
       if (!alreadyPaired) {
         status = await pairLocalHost(targetName);

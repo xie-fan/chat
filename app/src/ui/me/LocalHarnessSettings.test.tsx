@@ -726,4 +726,234 @@ describe("LocalHarnessSettings (Web & Mobile + Desktop)", () => {
       source: "manual",
     });
   });
+
+  it("forces real re-pairing on fatal host error when clicking 重新配对并绑定 (H-25)", async () => {
+    setDesktop(true);
+    vi.spyOn(personalAgentApi, "hosts").mockResolvedValue([remoteHost]);
+    let lastError: string | null = "宿主连接被服务端拒绝，请重新配对";
+    let online = false;
+
+    setState({
+      localMcp: {
+        account: { server_url: SERVER, user_id: owner.id },
+        hostname: "Office-PC",
+        config_path: "C:\\tmp\\local-mcp.json",
+        port: 17421,
+        local_secret: "sec-1",
+        running: true,
+        error: null,
+        binding: {
+          enabled: true,
+          machine_id: "mach-1",
+          machine_name: "Office-PC",
+          auto_present_on_focus: true,
+          auto_away_on_lock: true,
+          host_id: "host-1",
+        },
+      },
+    });
+
+    const pairLocalApiSpy = vi.spyOn(acp, "pairLocal").mockResolvedValue({
+      host_id: "host-1-repaired",
+      host_token: "chost_repaired",
+      access_token: "at_repaired",
+      access_expires_in: 3600,
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "acp_host_local_policy") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      if (cmd === "acp_host_pair_status") {
+        return {
+          paired: true,
+          host_id: "host-1",
+          server_url: SERVER,
+          host_name: "Office-PC",
+          online,
+          last_error: lastError,
+        } satisfies HostPairStatus;
+      }
+      if (cmd === "acp_host_info") {
+        return { install_id: "inst-1", name: "Office-PC", os: "windows", roots: [] };
+      }
+      if (cmd === "acp_host_pair_local") {
+        lastError = null;
+        online = true;
+        return {
+          paired: true,
+          host_id: "host-1-repaired",
+          server_url: SERVER,
+          host_name: "Office-PC",
+          online: true,
+          last_error: null,
+        } satisfies HostPairStatus;
+      }
+      if (cmd === "host_bind_personal_agent_machine") {
+        return {
+          host_id: "host-1-repaired",
+          machine_id: "mach-1",
+          machine_name: "Office-PC",
+          my_role: "owner",
+          bound_at: "2027-01-01T00:00:00Z",
+        };
+      }
+      if (cmd === "host_get_personal_agent_settings") return makeLocalSettings();
+      if (cmd === "local_mcp_get_state") return getLocalMcpSnapshot();
+      if (cmd === "local_mcp_list_hooks") return baseHooks;
+      if (cmd === "local_mcp_antigravity_sidecar_status") return baseSidecar;
+      return undefined;
+    });
+
+    function getLocalMcpSnapshot(): LocalMcpState {
+      return {
+        account: { server_url: SERVER, user_id: owner.id },
+        hostname: "Office-PC",
+        config_path: "C:\\tmp\\local-mcp.json",
+        port: 17421,
+        local_secret: "sec-1",
+        running: true,
+        error: null,
+        binding: {
+          enabled: true,
+          machine_id: "mach-1",
+          machine_name: "Office-PC",
+          auto_present_on_focus: true,
+          auto_away_on_lock: true,
+          host_id: "host-1",
+        },
+      };
+    }
+
+    const el = await mount(<LocalHarnessSettings />);
+    expect(el.querySelector('[data-testid="desktop-connection-status"]')?.textContent).toContain("连接已断开");
+    const repairBtn = el.querySelector<HTMLButtonElement>('[data-testid="desktop-pair-bind-btn"]')!;
+    expect(repairBtn.textContent).toBe("重新配对并绑定");
+
+    await act(async () => {
+      repairBtn.click();
+    });
+
+    expect(pairLocalApiSpy).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith(
+      "acp_host_pair_local",
+      expect.objectContaining({ hostId: "host-1-repaired" }),
+    );
+    expect(invokeMock).toHaveBeenCalledWith(
+      "host_bind_personal_agent_machine",
+      expect.objectContaining({ machineId: "mach-1" }),
+    );
+    expect(el.querySelector('[data-testid="desktop-lh-info"]')?.textContent).toContain(
+      "本机已完成配对并绑定通知身份",
+    );
+  });
+
+  it("catches project save rejections on delete, promote, and candidate confirm without unhandled rejections (M-40)", async () => {
+    setDesktop(true);
+    vi.spyOn(personalAgentApi, "hosts").mockResolvedValue([remoteHost]);
+
+    const settingsWithUnconfirmed = makeLocalSettings({
+      projects: [
+        {
+          id: "proj-existing",
+          name: "核心仓库",
+          aliases: ["主仓"],
+          directories: ["D:\\tmp\\core"],
+          native_harness: "codex",
+          native_project_id: "core-native",
+          preferred_harness: "codex",
+          source: "manual",
+        },
+        {
+          id: "proj-unconfirmed",
+          name: "待确认项目",
+          aliases: [],
+          directories: ["D:\\tmp\\unconfirmed"],
+          native_harness: null,
+          native_project_id: null,
+          preferred_harness: null,
+          source: "hook",
+        },
+      ],
+    });
+
+    setState({
+      localMcp: {
+        account: { server_url: SERVER, user_id: owner.id },
+        hostname: "Office-PC",
+        config_path: "C:\\tmp\\local-mcp.json",
+        port: 17421,
+        local_secret: "sec-1",
+        running: true,
+        error: null,
+        binding: {
+          enabled: true,
+          machine_id: "mach-1",
+          machine_name: "Office-PC",
+          auto_present_on_focus: true,
+          auto_away_on_lock: true,
+          host_id: "host-1",
+        },
+      },
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "acp_host_local_policy") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      if (cmd === "acp_host_pair_status") {
+        return { paired: true, host_id: "host-1", server_url: SERVER, host_name: "Office-PC", online: true };
+      }
+      if (cmd === "host_get_personal_agent_settings") return settingsWithUnconfirmed;
+      if (cmd === "host_update_personal_agent_settings") {
+        throw new Error("保存项目失败");
+      }
+      if (cmd === "local_mcp_list_hooks") return baseHooks;
+      if (cmd === "local_mcp_antigravity_sidecar_status") return baseSidecar;
+      return undefined;
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (ev: PromiseRejectionEvent) => {
+      unhandled.push(ev.reason);
+      ev.preventDefault();
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+
+    try {
+      const el = await mount(<LocalHarnessSettings />);
+
+      // 1. 删除已授权项目失败
+      const removeBtn = el.querySelector<HTMLButtonElement>('button[aria-label="移除项目 核心仓库"]')!;
+      await act(async () => {
+        removeBtn.click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(el.querySelector('[data-testid="desktop-lh-error"]')?.textContent).toContain("保存项目失败");
+
+      // 2. 确认待授权旧项目失败
+      const promoteBtn = Array.from(el.querySelectorAll<HTMLButtonElement>("button")).find(
+        (b) => b.textContent === "确认授权" && !b.closest('[data-testid^="discovered-candidate-"]'),
+      )!;
+      await act(async () => {
+        promoteBtn.click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(el.querySelector('[data-testid="desktop-lh-error"]')?.textContent).toContain("保存项目失败");
+
+      // 3. 确认自动发现候选失败
+      const confirmCandBtn = el.querySelector<HTMLButtonElement>(
+        '[data-testid="discovered-candidate-cand-new"] button',
+      )!;
+      await act(async () => {
+        confirmCandBtn.click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(el.querySelector('[data-testid="desktop-lh-error"]')?.textContent).toContain("保存项目失败");
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      window.removeEventListener("unhandledrejection", onUnhandled);
+    }
+  });
 });

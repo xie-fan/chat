@@ -264,6 +264,7 @@ pub struct LocalMcp {
     client: reqwest::Client,
     host_runtime: HostRuntimeProvider,
     home_dir_override: Option<PathBuf>,
+    product_version: Arc<str>,
 }
 
 impl LocalMcp {
@@ -276,6 +277,20 @@ impl LocalMcp {
         path: PathBuf,
         host_runtime: HostRuntimeProvider,
         home_dir_override: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::new_with_version(
+            path,
+            host_runtime,
+            home_dir_override,
+            env!("CARGO_PKG_VERSION").to_string(),
+        )
+    }
+
+    fn new_with_version(
+        path: PathBuf,
+        host_runtime: HostRuntimeProvider,
+        home_dir_override: Option<PathBuf>,
+        product_version: String,
     ) -> Result<Self, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = Config::load(&path)?;
@@ -302,6 +317,7 @@ impl LocalMcp {
             client,
             host_runtime,
             home_dir_override,
+            product_version: Arc::from(product_version),
         })
     }
 
@@ -721,6 +737,51 @@ impl McpService {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_host_runtime_for_test(
+        path: PathBuf,
+        host_runtime: host_runtime::HostRuntime,
+        account: Account,
+        machine_id: Uuid,
+        host_id: Option<Uuid>,
+    ) -> Result<Self, String> {
+        let provider: HostRuntimeProvider = Arc::new(move || Some(host_runtime.clone()));
+        let state = LocalMcp::new_with_provider(path, provider, None)?;
+        {
+            let mut rt = state.inner.lock().unwrap();
+            let key = account.key();
+            rt.update(|cfg| {
+                cfg.bindings.insert(
+                    key,
+                    AccountMachineBinding {
+                        enabled: true,
+                        machine_id,
+                        machine_name: "TestPC".into(),
+                        machine_token: "ch_harn_test".into(),
+                        auto_present_on_focus: true,
+                        auto_away_on_lock: true,
+                        host_id,
+                    },
+                );
+            })?;
+            rt.active = Some(account);
+        }
+        Ok(Self(Ok(state)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn binding_host_id_for_test(&self, account: &Account) -> Option<Uuid> {
+        self.get()
+            .ok()?
+            .inner
+            .lock()
+            .unwrap()
+            .config
+            .bindings
+            .get(&account.key())
+            .and_then(|b| b.host_id)
+    }
 }
 
 pub(crate) fn clear_account(service: &McpService) -> Result<(), String> {
@@ -737,11 +798,19 @@ pub fn install(app: &AppHandle) {
             .try_state::<crate::acp_host::AcpHostState>()
             .and_then(|acp| acp.runtime_if_initialized())
     });
+    let product_version = app.package_info().version.to_string();
     let service = McpService(
         app.path()
             .app_config_dir()
             .map_err(|e| e.to_string())
-            .and_then(|dir| LocalMcp::new_with_provider(dir.join("local-mcp.json"), provider, None)),
+            .and_then(|dir| {
+                LocalMcp::new_with_version(
+                    dir.join("local-mcp.json"),
+                    provider,
+                    None,
+                    product_version,
+                )
+            }),
     );
     match service.get() {
         Ok(state) => {
@@ -1067,6 +1136,25 @@ pub async fn local_mcp_uninstall_antigravity_sidecar(
         .map_err(|e| e.to_string())?
 }
 
+fn validate_hook_upgrade_results(results: &[OutdatedHookRefresh]) -> Result<(), String> {
+    for item in results {
+        if item.status == "error" || item.action == "error" {
+            let detail = item
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Hook 自动更新失败");
+            eprintln!(
+                "[local_mcp] {} hook upgrade failed (status={}, action={}): {}",
+                item.harness, item.status, item.action, detail
+            );
+            return Err(detail.to_string());
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn local_mcp_set_antigravity_enabled(
     app: AppHandle,
@@ -1097,18 +1185,22 @@ pub async fn local_mcp_set_antigravity_enabled(
         if let Ok(mcp_state) = service.get() {
             let path = mcp_state.inner.lock().unwrap().path.clone();
             let home_override = mcp_state.home_dir_override.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let (Some(config_dir), Some(home_dir)) =
-                    (path.parent(), home_override.or_else(dirs::home_dir))
-                {
-                    let _ = hooks::upgrade_outdated(
-                        config_dir,
-                        &home_dir,
-                        &["antigravity".to_string()],
-                    );
-                }
+            let refresh = tokio::task::spawn_blocking(move || {
+                let config_dir = path
+                    .parent()
+                    .ok_or_else(|| "缺少本机 MCP 配置目录".to_string())?;
+                let home_dir = home_override
+                    .or_else(dirs::home_dir)
+                    .ok_or_else(|| "无法获取用户目录".to_string())?;
+                Ok::<_, String>(hooks::upgrade_outdated(
+                    config_dir,
+                    &home_dir,
+                    &["antigravity".to_string()],
+                ))
             })
-            .await;
+            .await
+            .map_err(|e| e.to_string())??;
+            validate_hook_upgrade_results(&refresh)?;
         }
     }
     tokio::task::spawn_blocking(move || rt.antigravity_sidecar_status(None, Some(enabled)))

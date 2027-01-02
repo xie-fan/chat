@@ -53,11 +53,19 @@ class MainActivity : TauriActivity() {
   }
 
   private fun handleNotificationIntent(intent: Intent) {
-    if (intent.action != OPEN_CHAT_NOTIFICATION) return
-    val convId = intent.getStringExtra("convId") ?: return
-    val account = intent.getStringExtra("account") ?: return
-    val messageId = intent.getStringExtra("messageId")?.takeIf { it.isNotEmpty() }
-    val token = intent.getByteArrayExtra(NOTIFICATION_TAP_TOKEN) ?: return
+    val convId: String
+    val account: String
+    val messageId: String?
+    val token: ByteArray
+    try {
+      if (intent.action != OPEN_CHAT_NOTIFICATION) return
+      convId = intent.getStringExtra("convId") ?: return
+      account = intent.getStringExtra("account") ?: return
+      messageId = intent.getStringExtra("messageId")?.takeIf { it.isNotEmpty() }
+      token = intent.getByteArrayExtra(NOTIFICATION_TAP_TOKEN) ?: return
+    } catch (_: RuntimeException) {
+      return
+    }
     if (convId.isEmpty() || account.isEmpty() || !NotificationTapAuth.verify(this, convId, account, token, messageId)) return
     val open = NotificationOpen(convId, account, messageId)
     val listener = notificationListener

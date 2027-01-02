@@ -1,4 +1,4 @@
-import { getServer, isDesktopShell, session } from "./api";
+import { getServer, isDesktopShell, normalizeServerUrl, session } from "./api";
 import { accountIdOf } from "./servers";
 import { nativeHidden } from "./nativeCore";
 import { convTitle, isMuted, isOwnMessage, type AppState } from "./store";
@@ -205,6 +205,8 @@ export async function showSystemNotification(o: {
   convId?: string;
   messageId?: string;
   messageSeq?: number;
+  serverUrl?: string;
+  userId?: string;
   tag?: string;
   androidAccount?: string;
   androidMessageId?: string;
@@ -234,12 +236,15 @@ export async function showSystemNotification(o: {
   }
   if (__IS_DESKTOP_TARGET__ && kind === "tauri") {
     try {
+      const serverUrl = o.serverUrl ? (normalizeServerUrl(o.serverUrl) ?? o.serverUrl) : undefined;
       const target = o.convId
         ? {
             convId: o.convId,
             session: session(),
             ...(o.messageId ? { messageId: o.messageId } : {}),
             ...(o.messageId && o.messageSeq ? { messageSeq: o.messageSeq } : {}),
+            ...(serverUrl ? { serverUrl } : {}),
+            ...(o.userId ? { userId: o.userId } : {}),
           }
         : null;
       const shown = await invokeNotify<boolean>("show_chat_notification", {
@@ -275,7 +280,9 @@ export async function notifyIncoming(
     enabled: notifyEnabled(),
   }))
     return;
-  const accountKey = s.me ? accountIdOf(getServer(), s.me.id) : null;
+  const android = isAndroidShell();
+  const rawServer = getServer();
+  const accountKey = s.me ? accountIdOf(rawServer, s.me.id) : null;
   if (notifyClaim && !notifyClaim(accountKey, [`msg:${m.id}`])) return;
   const conv = s.conversations.find((c) => c.id === m.conversation_id);
   const mentioned = s.me != null && m.mentions.includes(s.me.id);
@@ -283,8 +290,12 @@ export async function notifyIncoming(
     title: conv ? convTitle(conv) : "新消息",
     body: notificationBody(m, { preview: notifyPreview(), mentioned }),
     convId: m.conversation_id,
-    androidAccount: isAndroidShell() && accountKey ? accountKey : undefined,
-    androidMessageId: isAndroidShell() ? m.id : undefined,
+    ...(__IS_DESKTOP_TARGET__ && !android
+      ? { serverUrl: normalizeServerUrl(rawServer) ?? rawServer, userId: s.me?.id }
+      : {}),
+    ...(__IS_DESKTOP_TARGET__ && android
+      ? { androidAccount: accountKey ?? undefined, androidMessageId: m.id }
+      : {}),
     onOpen,
   });
 }
@@ -337,10 +348,23 @@ export async function listenForNotificationClicks(
     return () => { channel.onmessage = () => {}; };
   }
   const { listen } = await import("@tauri-apps/api/event");
-  return listen<{ convId: string; session: number; messageId?: string; messageSeq?: number }>(
+  return listen<{
+    convId: string;
+    session: number;
+    messageId?: string;
+    messageSeq?: number;
+    serverUrl?: string;
+    userId?: string;
+  }>(
     "chat-notification-open",
     ({ payload }) => {
       if (payload.session !== session()) return;
+      if (userId && payload.userId != null && payload.userId !== userId) return;
+      if (payload.serverUrl != null) {
+        const curServer = normalizeServerUrl(getServer()) ?? getServer();
+        const targetServer = normalizeServerUrl(payload.serverUrl) ?? payload.serverUrl;
+        if (targetServer !== curServer) return;
+      }
       if (payload.messageId) {
         onOpen(payload.convId, { messageId: payload.messageId, seq: payload.messageSeq });
       } else {
@@ -350,8 +374,15 @@ export async function listenForNotificationClicks(
   );
 }
 
-export async function notificationReady(): Promise<void> {
+export async function notificationReady(userId?: string): Promise<void> {
   if (__IS_DESKTOP_TARGET__ && notifySupport() === "tauri" && /Windows/i.test(navigator.userAgent)) {
-    await invokeNotify("notification_ready", { session: session() });
+    const args = userId
+      ? {
+          session: session(),
+          serverUrl: normalizeServerUrl(getServer()) ?? getServer(),
+          userId,
+        }
+      : { session: session() };
+    await invokeNotify("notification_ready", args);
   }
 }
