@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { useRef } from "react";
 import { loadSession, serverScope } from "./api";
-import { nativeDesktop, nativeSaveSnapshot } from "./nativeCore";
+import { nativeClearSnapshot, nativeDesktop, nativeSaveSnapshot } from "./nativeCore";
 import { newClientId } from "./clientId";
 import {
   clearSentAiRefs,
@@ -17,7 +17,15 @@ import {
   type SentAiReplyRef,
 } from "./drafts";
 import type { HostBridgeEvent } from "./hostBridge";
-import { cacheKey, getRecent, serializeSnapshot, touchRecent, writeLocalCache } from "./localCache";
+import {
+  cacheKey,
+  clearRecent,
+  getRecent,
+  removeLocalCache,
+  serializeSnapshot,
+  touchRecent,
+  writeLocalCache,
+} from "./localCache";
 import type {
   AcpHost,
   AcpTurn,
@@ -870,27 +878,30 @@ export function noteAvatarMiss(userId: string, version: number): void {
   });
 }
 
+function scheduleToastDismiss(id: string, ms = 5000): void {
+  setToastTimer(
+    id,
+    setTimeout(() => {
+      deleteToastTimerRef(id);
+      dismissToast(id);
+    }, ms),
+  );
+}
+
 /** timeoutMs 传 0 = 常驻不自动消失（MM4「下载中…」在途提示，由结果 toast 接替） */
 export function pushToast(t: Omit<Toast, "id" | "ts">, opts?: { timeoutMs?: number }): string {
   const id = newClientId();
   setState((s) => {
     const kept = s.toasts.slice(-3);
     if (s.toasts.length > kept.length) {
-      const evicted = s.toasts.slice(0, s.toasts.length - kept.length);
-      for (const old of evicted) clearToastTimer(old.id);
+      for (const old of s.toasts.slice(0, s.toasts.length - kept.length)) clearToastTimer(old.id);
     }
     return {
       toasts: [...kept, { ...t, id, ts: Date.now() }],
     };
   });
   const ms = opts?.timeoutMs ?? 5000;
-  if (ms > 0) {
-    const timer = setTimeout(() => {
-      deleteToastTimerRef(id);
-      dismissToast(id);
-    }, ms);
-    setToastTimer(id, timer);
-  }
+  if (ms > 0) scheduleToastDismiss(id, ms);
   return id;
 }
 
@@ -905,13 +916,7 @@ export function updateToast(id: string, patch: Partial<Omit<Toast, "id" | "ts">>
       toasts: s.toasts.map((t) => (t.id === id ? { ...t, ...patch } : t)),
     };
   });
-  if (exists) {
-    const timer = setTimeout(() => {
-      deleteToastTimerRef(id);
-      dismissToast(id);
-    }, 5000);
-    setToastTimer(id, timer);
-  }
+  if (exists) scheduleToastDismiss(id);
 }
 
 export function dismissToast(id: string): void {
@@ -936,7 +941,7 @@ export function cancelCachePersist(): void {
 
 export function scheduleCachePersist(): void {
   if (suppressCachePersist) return;
-  if (cacheTimer != null) clearTimeout(cacheTimer);
+  cancelCachePersist();
   cacheTimer = setTimeout(persistSnapshot, 500);
 }
 
@@ -956,6 +961,38 @@ export function persistSnapshot() {
     return Boolean(snapshot);
   }
   writeLocalCache(localStorage, cacheKey(serverScope(), me.id), data);
+}
+
+function withoutCachePersist(fn: () => void) {
+  suppressCachePersist = true;
+  cancelCachePersist();
+  try {
+    fn();
+  } finally {
+    cancelCachePersist();
+    suppressCachePersist = false;
+  }
+}
+
+/** 清理本机已落盘的消息缓存与内存中已确认消息（保留 seq <= 0 的待发队列），并重置历史加载标记。 */
+export function clearLocalMessageCache(): void {
+  withoutCachePersist(() => {
+    clearRecent();
+    resetMessageRecency();
+    const me = useAppStore.getState().me;
+    if (me && typeof localStorage !== "undefined") {
+      removeLocalCache(localStorage, cacheKey(serverScope(), me.id));
+    }
+    if (nativeDesktop) void nativeClearSnapshot().catch(console.error);
+    useAppStore.setState((s) => {
+      const messages: Record<string, MessageView[]> = {};
+      for (const id in s.messages) {
+        const pending = s.messages[id].filter((m) => m.seq <= 0);
+        if (pending.length) messages[id] = pending;
+      }
+      return { messages, historyLoaded: {}, hasMore: {} };
+    });
+  });
 }
 
 useAppStore.subscribe((next, prev) => {
@@ -1015,7 +1052,7 @@ function persistDraftsToStorage(drafts: Record<string, DraftEntry>) {
 }
 
 function scheduleDraftPersist() {
-  if (draftTimer != null) clearTimeout(draftTimer);
+  cancelDraftTimer();
   draftTimer = setTimeout(() => {
     draftTimer = null;
     persistDraftsToStorage(mergedDraftsSnapshot(getState().drafts));
@@ -1037,23 +1074,19 @@ export function stageDraftText(convId: string, text: string, editRange?: DraftTe
 
 /** 把暂存的活跃草稿同步进全局 store（失焦 / 切会话 / 发送 / pagehide 时调用） */
 export function commitDraft(convId?: string) {
+  let next: Record<string, DraftEntry>;
+  const drafts = getState().drafts;
   if (convId !== undefined) {
     if (!pendingDraftText.has(convId)) return;
     const entry = pendingDraftText.get(convId);
     pendingDraftText.delete(convId);
-    const next = applyDraftEntry(getState().drafts, convId, entry);
-    if (next !== getState().drafts) {
-      setState({ drafts: next });
-    }
-    scheduleDraftPersist();
-    return;
+    next = applyDraftEntry(drafts, convId, entry);
+  } else {
+    if (pendingDraftText.size === 0) return;
+    next = mergedDraftsSnapshot(drafts);
+    pendingDraftText.clear();
   }
-  if (pendingDraftText.size === 0) return;
-  const next = mergedDraftsSnapshot(getState().drafts);
-  pendingDraftText.clear();
-  if (next !== getState().drafts) {
-    setState({ drafts: next });
-  }
+  if (next !== drafts) setState({ drafts: next });
   scheduleDraftPersist();
 }
 
@@ -1120,10 +1153,7 @@ export function setDraftAi(convId: string, ai: DraftAiContext | null) {
 
 /** 立即把当前草稿表落盘（pagehide 时调用，堵住防抖窗口丢草稿） */
 export function flushDrafts() {
-  if (draftTimer != null) {
-    clearTimeout(draftTimer);
-    draftTimer = null;
-  }
+  cancelDraftTimer();
   const merged = mergedDraftsSnapshot(getState().drafts);
   pendingDraftText.clear();
   if (merged !== getState().drafts) {
@@ -1138,17 +1168,13 @@ export function flushDrafts() {
  */
 export function resetSessionState(): Partial<AppState> {
   pendingDraftText.clear();
-  suppressCachePersist = true;
-  try {
-    cancelCachePersist();
+  withoutCachePersist(() => {
     cancelDraftTimer();
     clearToastTimers();
     resetMessageRecency();
     resetTurnRecency();
     useAppStore.setState(initialAppState());
-  } finally {
-    suppressCachePersist = false;
-  }
+  });
   return {};
 }
 
@@ -1676,6 +1702,13 @@ export function deriveHostGrantFields(
   };
 }
 
+function omitKey<T>(map: Record<string, T> | undefined, key: string): Record<string, T> | undefined {
+  if (!key || !map || !(key in map)) return undefined;
+  const next = { ...map };
+  delete next[key];
+  return next;
+}
+
 export function applyAcpEvent(
   s: AppState,
   event: string,
@@ -1689,32 +1722,15 @@ export function applyAcpEvent(
         hostId && s.supervisors.some((sup) => sup.host_id === hostId)
           ? s.supervisors.filter((sup) => sup.host_id !== hostId)
           : undefined;
-      let hostConfirmedRolesPatch:
-        | { hostConfirmedRoles: Record<string, HostConfirmedRole> }
-        | undefined;
-      if (hostId && s.hostConfirmedRoles && hostId in s.hostConfirmedRoles) {
-        const next = { ...s.hostConfirmedRoles };
-        delete next[hostId];
-        hostConfirmedRolesPatch = { hostConfirmedRoles: next };
-      }
-      let hostGrantsPatch: { hostGrants: Record<string, HostGrantView[]> } | undefined;
-      if (hostId && hostId in s.hostGrants) {
-        const next = { ...s.hostGrants };
-        delete next[hostId];
-        hostGrantsPatch = { hostGrants: next };
-      }
-      let hostGrantVersionsPatch: { hostGrantVersions: Record<string, number> } | undefined;
-      if (hostId && s.hostGrantVersions && hostId in s.hostGrantVersions) {
-        const next = { ...s.hostGrantVersions };
-        delete next[hostId];
-        hostGrantVersionsPatch = { hostGrantVersions: next };
-      }
+      const hostConfirmedRoles = omitKey(s.hostConfirmedRoles, hostId);
+      const hostGrants = omitKey(s.hostGrants, hostId);
+      const hostGrantVersions = omitKey(s.hostGrantVersions, hostId);
       return {
         ...applyAcpOnlyEvent(s, event, data),
         ...(supervisors ? { supervisors } : {}),
-        ...(hostConfirmedRolesPatch ?? {}),
-        ...(hostGrantsPatch ?? {}),
-        ...(hostGrantVersionsPatch ?? {}),
+        ...(hostConfirmedRoles ? { hostConfirmedRoles } : {}),
+        ...(hostGrants ? { hostGrants } : {}),
+        ...(hostGrantVersions ? { hostGrantVersions } : {}),
       };
     }
     case "host_grants_updated": {

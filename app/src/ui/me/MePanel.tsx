@@ -2,9 +2,9 @@ import { bindStyles } from "../../styles/cx";
 import styles from "./MePanel.module.css";
 import { Suspense, useEffect, useState } from "react";
 import { auth, getServer } from "../../api";
-import { clearRecent } from "../../localCache";
 import { notifyEnabled } from "../../notify";
 import {
+  clearLocalMessageCache,
   personalAgentAccountKeyOf,
   pushToast,
   selectPersonalAgent,
@@ -285,7 +285,7 @@ function GeneralSection() {
           type="button"
           className={cx("btn-ghost")}
           onClick={() => {
-            clearRecent();
+            clearLocalMessageCache();
             pushToast({ title: "本地缓存已清理", text: "已移除本设备上的会话缓存数据" });
           }}
         >

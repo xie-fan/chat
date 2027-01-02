@@ -174,11 +174,18 @@ export function nativeQueue(clientId: string, item?: Outgoing) {
   return ordered(() => invoke<void>("native_queue", { id, clientId, item: copy }));
 }
 
-export function nativeHoldBatch(batchId: string, hold: boolean) {
+export function nativeHoldBatch(batchId: string, hold: boolean): Promise<void> {
   if (!__IS_DESKTOP_TARGET__) return Promise.resolve();
   const id = current?.id;
   if (!id) return Promise.resolve();
   return ordered(() => invoke<void>("native_hold_batch", { id, batchId, hold }));
+}
+
+export function nativeClearSnapshot(): Promise<void> {
+  if (!__IS_DESKTOP_TARGET__ || !nativeDesktop) return Promise.resolve();
+  const id = current?.id;
+  if (!id) return Promise.resolve();
+  return ordered(() => invoke<void>("native_clear_snapshot", { id }));
 }
 
 export function nativeSaveSnapshot(snapshot: string) {

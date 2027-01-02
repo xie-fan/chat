@@ -384,9 +384,49 @@ function restoreOutbox(items?: Outgoing[]) {
   outboxCoordinator.restore(outboxKey, orderKey, items);
 }
 
+let unlistenCoreReset: (() => void) | null = null;
+let coreResetListenerGen = 0;
+
+function clearCoreResetListener() {
+  coreResetListenerGen++;
+  if (unlistenCoreReset) {
+    unlistenCoreReset();
+    unlistenCoreReset = null;
+  }
+}
+
+async function installCoreResetListener(gen: number): Promise<void> {
+  if (!__IS_DESKTOP_TARGET__ || !nativeDesktop) return;
+  clearCoreResetListener();
+  const listenerGen = coreResetListenerGen;
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    if (stopped || gen !== wsGen || listenerGen !== coreResetListenerGen) return;
+    const unlisten = await listen("native:core-reset", () => {
+      if (stopped || gen !== wsGen || gen !== session() || !activeCredentials()) return;
+      nativeOnline = false;
+      setState({ wsReady: false });
+      if (reconnectTimer != null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      attempts = 0;
+      void connectNative();
+    });
+    if (stopped || gen !== wsGen || listenerGen !== coreResetListenerGen) {
+      unlisten();
+      return;
+    }
+    unlistenCoreReset = unlisten;
+  } catch (err) {
+    console.error(err);
+  }
+}
+
 export function stopWs() {
   connectionAttempt++;
   nativeOnline = false;
+  if (__IS_DESKTOP_TARGET__ && nativeDesktop) clearCoreResetListener();
   stopNative();
   window.removeEventListener?.("online", nativeNetworkAvailable);
   clearHeartbeat();
@@ -460,9 +500,11 @@ export async function startWs() {
   wsGen = session(); // P1-10：绑定当前登录会话
   ensureReadSession();
   openPersonalAgentChannel();
-  if (nativeDesktop) {
+  if (__IS_DESKTOP_TARGET__ && nativeDesktop) {
     window.addEventListener("online", nativeNetworkAvailable);
     const gen = wsGen;
+    await installCoreResetListener(gen);
+    if (stopped || gen !== wsGen) return;
     await connectNative();
     // 已经连上的原生会话由 open 事件统一拉目录。握手慢或离线时先显示 HTTP 结果。
     if (!nativeOnline && gen === wsGen && !stopped) {
@@ -2321,7 +2363,7 @@ export function discardSend(clientMsgId: string) {
 }
 
 export const getOutboxBatchItems = (batchId: string): Outgoing[] => outboxCoordinator.getBatchItems(batchId);
-export const holdOutboxBatch = (batchId: string, hold: boolean) => outboxCoordinator.holdBatch(batchId, hold);
+export const holdOutboxBatch = (batchId: string, hold: boolean): Promise<void> => outboxCoordinator.holdBatch(batchId, hold);
 
 export function retryOutboxBatch(batchId: string) {
   for (const item of outboxCoordinator.getBatchItems(batchId)) {

@@ -436,4 +436,110 @@ describe("OutboxCoordinator", () => {
     expect(errors).toEqual([{ id: "cm-n1", error: "发送超时，请重试" }]);
     coord.stop();
   });
+
+  it("awaits native_hold_batch on hold, flushes synchronously before native release on unhold, and clears holds on stop (H-23)", async () => {
+    let resolveHoldTrue!: () => void;
+    let resolveHoldFalse!: () => void;
+    const invokeCalls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+    vi.stubGlobal("__CHAT_NATIVE__", true);
+    vi.doMock("@tauri-apps/api/core", () => ({
+      Channel: class {
+        onmessage: ((e: unknown) => void) | null = null;
+        constructor(fn?: (e: unknown) => void) {
+          this.onmessage = fn ?? null;
+        }
+      },
+      invoke: vi.fn((cmd: string, args: Record<string, unknown>) => {
+        invokeCalls.push({ cmd, args });
+        if (cmd === "native_hold_batch" && args.hold === true) {
+          return new Promise<void>((r) => { resolveHoldTrue = r; });
+        }
+        if (cmd === "native_hold_batch" && args.hold === false) {
+          return new Promise<void>((r) => { resolveHoldFalse = r; });
+        }
+        return Promise.resolve();
+      }),
+    }));
+
+    try {
+      vi.resetModules();
+      const nativeCore = await import("./nativeCore");
+      const { OutboxCoordinator: NativeOutboxCoordinator } = await import("./outboxCoordinator");
+
+      // Attach a fake native session
+      const attachP = nativeCore.attachNative({ server: "http://test.local", userId: "me" }, "native:1", 1, vi.fn());
+      await vi.waitFor(() => expect(invokeCalls.some((c) => c.cmd === "native_attach")).toBe(true));
+      await attachP;
+
+      const prepared: string[] = [];
+      const coord = new NativeOutboxCoordinator({
+        isOpen: () => true,
+        currentSocket: () => null,
+        sendFrame: vi.fn(),
+        onRestoreMessages: vi.fn(),
+        onItemError: vi.fn(),
+        onReuseFailed: vi.fn(),
+        prepareAttachment: (item) => prepared.push(item.clientMsgId),
+      });
+      coord.restore("outbox:nh", "order:nh");
+      coord.enqueue({
+        convId: "dm-pa",
+        clientMsgId: "cm-h1",
+        content: "",
+        stagedLocalPath: "/tmp/a.png",
+        aiContext: { batch: { id: "batch-h", index: 0, count: 1 } },
+        optimistic: optimistic("cm-h1", "[图片]"),
+      });
+
+      let holdTrueResolved = false;
+      const holdP = coord.holdBatch("batch-h", true).then(() => { holdTrueResolved = true; });
+      await vi.waitFor(() =>
+        expect(invokeCalls.some((c) => c.cmd === "native_hold_batch" && c.args.hold === true)).toBe(true),
+      );
+      expect(holdTrueResolved).toBe(false);
+      coord.flush();
+      expect(prepared).toEqual([]);
+
+      resolveHoldTrue();
+      await holdP;
+      expect(holdTrueResolved).toBe(true);
+
+      // Releasing hold deletes heldBatches and calls flush() synchronously before native_hold_batch(false) resolves
+      let holdFalseResolved = false;
+      const releaseP = coord.holdBatch("batch-h", false).then(() => { holdFalseResolved = true; });
+      expect(prepared).toEqual(["cm-h1"]);
+      expect(holdFalseResolved).toBe(false);
+      await vi.waitFor(() =>
+        expect(invokeCalls.some((c) => c.cmd === "native_hold_batch" && c.args.hold === false)).toBe(true),
+      );
+      resolveHoldFalse();
+      await releaseP;
+      expect(holdFalseResolved).toBe(true);
+
+      // Sleep/wake stop() clears local heldBatches so restored items are not stranded
+      const holdAgainP = coord.holdBatch("batch-h", true);
+      await vi.waitFor(() =>
+        expect(invokeCalls.filter((c) => c.cmd === "native_hold_batch" && c.args.hold === true)).toHaveLength(2),
+      );
+      resolveHoldTrue();
+      await holdAgainP;
+      coord.stop();
+      coord.restore("outbox:nh", "order:nh");
+      coord.enqueue({
+        convId: "dm-pa",
+        clientMsgId: "cm-h2",
+        content: "",
+        stagedLocalPath: "/tmp/b.png",
+        aiContext: { batch: { id: "batch-h", index: 0, count: 1 } },
+        optimistic: optimistic("cm-h2", "[图片]"),
+      });
+      coord.flush();
+      expect(prepared).toEqual(["cm-h1", "cm-h2"]);
+      coord.stop();
+    } finally {
+      delete (globalThis as Record<string, unknown>).__CHAT_NATIVE__;
+      vi.doUnmock("@tauri-apps/api/core");
+      vi.resetModules();
+    }
+  });
 });

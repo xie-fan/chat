@@ -1,6 +1,6 @@
 import { ApiError, convs, msgs, personalAgentApi, session } from "../../api";
 import { newClientId } from "../../clientId";
-import { nativeDesktop } from "../../nativeCore";
+import { nativeDesktop, whileActive } from "../../nativeCore";
 import { applyRefreshed, applySyncMessages, getState, pushToast, setState } from "../../store";
 import { contiguousSeq } from "../../syncCoordinator";
 import type { AiBatchContext, AiContext, MessageView } from "../../types";
@@ -123,59 +123,67 @@ export async function cancelPersonalAgentBatch(
   if (!batchId || cancellingBatches.has(batchId)) return { status: "busy" };
   cancellingBatches.add(batchId);
   const sess = session();
-  holdOutboxBatch(batchId, true);
-  try {
-    const localItems = getOutboxBatchItems(batchId);
-    const expectedCount = localItems[0]?.aiContext?.batch?.count;
-    const strictlyUnsentOffline =
-      !getState().wsReady &&
-      localItems.length > 0 &&
-      expectedCount != null &&
-      localItems.length === expectedCount &&
-      localItems.every(
-        (item) =>
-          item.attemptCount === 0 &&
-          !item.unconfirmed &&
-          (!nativeDesktop || Boolean(item.stagedLocalPath)),
-      );
-    if (strictlyUnsentOffline) {
-      discardOutboxBatch(batchId);
-      return { status: "cancelled" };
-    }
+  let discarded = false;
+  return await whileActive((async (): Promise<CancelBatchOutcome> => {
+    try {
+      await holdOutboxBatch(batchId, true);
+      if (sess !== session()) return { status: "stale" };
+      const localItems = getOutboxBatchItems(batchId);
+      const expectedCount = localItems[0]?.aiContext?.batch?.count;
+      const strictlyUnsentOffline =
+        !getState().wsReady &&
+        localItems.length > 0 &&
+        expectedCount != null &&
+        localItems.length === expectedCount &&
+        localItems.every(
+          (item) =>
+            item.attemptCount === 0 &&
+            !item.unconfirmed &&
+            (!nativeDesktop || Boolean(item.stagedLocalPath)),
+        );
+      if (strictlyUnsentOffline) {
+        discardOutboxBatch(batchId);
+        discarded = true;
+        return { status: "cancelled" };
+      }
 
-    await personalAgentApi.cancelBatch(batchId);
-    if (sess !== session()) return { status: "stale" };
-    discardOutboxBatch(batchId);
-    return { status: "cancelled" };
-  } catch (err) {
-    if (sess !== session()) return { status: "stale" };
-    if (err instanceof ApiError && err.status === 404) {
+      await personalAgentApi.cancelBatch(batchId);
+      if (sess !== session()) return { status: "stale" };
       discardOutboxBatch(batchId);
+      discarded = true;
       return { status: "cancelled" };
+    } catch (err) {
+      if (sess !== session()) return { status: "stale" };
+      if (err instanceof ApiError && err.status === 404) {
+        discardOutboxBatch(batchId);
+        discarded = true;
+        return { status: "cancelled" };
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        discardOutboxBatch(batchId);
+        discarded = true;
+        const lastSeq = contiguousSeq(getState().messages[convId] ?? []);
+        void convs
+          .messages(convId, lastSeq > 0 ? { after_seq: lastSeq, limit: 50 } : { limit: 50 })
+          .then((page) => {
+            if (sess === session() && page.messages.length > 0) {
+              setState((cur) => applySyncMessages(cur, convId, page.messages));
+            }
+          })
+          .catch(() => {});
+        const message = "本批已处理完成，无法取消";
+        pushToast({ convId, title: "组合发送状态已更新", text: message });
+        return { status: "already_completed", message };
+      }
+      return {
+        status: "error",
+        message: err instanceof Error && err.message ? err.message : "取消本批失败，请稍后重试",
+      };
+    } finally {
+      if (!discarded) void holdOutboxBatch(batchId, false);
+      cancellingBatches.delete(batchId);
     }
-    if (err instanceof ApiError && err.status === 409) {
-      discardOutboxBatch(batchId);
-      const lastSeq = contiguousSeq(getState().messages[convId] ?? []);
-      void convs
-        .messages(convId, lastSeq > 0 ? { after_seq: lastSeq, limit: 50 } : { limit: 50 })
-        .then((page) => {
-          if (sess === session() && page.messages.length > 0) {
-            setState((cur) => applySyncMessages(cur, convId, page.messages));
-          }
-        })
-        .catch(() => {});
-      const message = "本批已处理完成，无法取消";
-      pushToast({ convId, title: "组合发送状态已更新", text: message });
-      return { status: "already_completed", message };
-    }
-    holdOutboxBatch(batchId, false);
-    return {
-      status: "error",
-      message: err instanceof Error && err.message ? err.message : "取消本批失败，请稍后重试",
-    };
-  } finally {
-    cancellingBatches.delete(batchId);
-  }
+  })());
 }
 
 function formatRetryRejectReason(raw: string): string {

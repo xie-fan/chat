@@ -84,31 +84,28 @@ export function serializeSnapshot(data: LocalCacheData, confirmedOnly = false): 
   try {
     let recent = data.recent.slice(0, MAX_CACHED_CONVS);
     let conversations = data.conversations;
-    const pack = () => ({
-      friends: data.friends,
-      conversations,
-      recent,
-      messages: Object.fromEntries(
-        recent
-          .map((id) => {
-            const messages = data.messages[id] ?? [];
-            const stored = confirmedOnly ? messages.filter((m) => m.seq > 0) : messages;
-            return [id, stored.slice(-MAX_MSG_PER_CONV)] as const;
-          })
-          .filter(([, list]) => list.length > 0),
-      ),
-    });
-    const size = (j: string) => encoder.encode(j).length;
-    let json = JSON.stringify(pack());
-    while (size(json) > MAX_BYTES && recent.length > 0) {
-      recent = recent.slice(0, -1);
-      json = JSON.stringify(pack());
+    for (;;) {
+      const json = JSON.stringify({
+        friends: data.friends,
+        conversations,
+        recent,
+        messages: Object.fromEntries(
+          recent
+            .map((id) => {
+              const list = data.messages[id] ?? [];
+              return [
+                id,
+                (confirmedOnly ? list.filter((m) => m.seq > 0) : list).slice(-MAX_MSG_PER_CONV),
+              ] as const;
+            })
+            .filter(([, list]) => list.length > 0),
+        ),
+      });
+      if (encoder.encode(json).length <= MAX_BYTES) return json;
+      if (recent.length > 0) recent = recent.slice(0, -1);
+      else if (conversations.length > 0) conversations = conversations.slice(0, -1);
+      else return null;
     }
-    while (size(json) > MAX_BYTES && conversations.length > 0) {
-      conversations = conversations.slice(0, -1);
-      json = JSON.stringify(pack());
-    }
-    return size(json) <= MAX_BYTES ? json : null;
   } catch {
     return null;
   }
