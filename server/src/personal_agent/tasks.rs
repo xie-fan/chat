@@ -1983,8 +1983,8 @@ async fn apply_append_in_tx(
         "append requires instruction",
     )?;
 
-    let task_meta = sqlx::query_as::<_, (Uuid, String, String, String)>(
-        "SELECT host_id, task_kind, executor, status
+    let task_meta = sqlx::query_as::<_, (Uuid, String, String, String, Option<String>)>(
+        "SELECT host_id, task_kind, executor, status, native_session_id
            FROM agent_tasks
           WHERE id = $1 AND owner_id = $2
           FOR UPDATE",
@@ -1995,13 +1995,37 @@ async fn apply_append_in_tx(
     .await?
     .ok_or_else(|| AppError::not_found("task not found"))?;
 
-    let (host_id, task_kind, executor, cur_status) = task_meta;
+    let (host_id, task_kind, executor, cur_status, native_session_id) = task_meta;
     if task_kind != "harness" {
         return Err(AppError::coded(
             StatusCode::BAD_REQUEST,
             "local_tool_not_appendable",
             "直接工具任务不支持追加，请新建独立工具操作",
         ));
+    }
+    if native_session_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        let has_non_terminal_work_op = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                 SELECT 1
+                   FROM agent_operations
+                  WHERE task_id = $1
+                    AND kind IN ('create', 'append')
+                    AND status NOT IN ('completed', 'failed', 'canceled')
+             )",
+        )
+        .bind(req.task_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !has_non_terminal_work_op {
+            return Err(AppError::coded(
+                StatusCode::CONFLICT,
+                "missing_native_session_id",
+                "原任务缺少原生会话 ID 且初始操作已结束，无法追加，请新建任务",
+            ));
+        }
     }
 
     let (_role, host_name, _grants_version) =
@@ -2052,7 +2076,7 @@ async fn apply_append_in_tx(
     .await?;
 
     // 与 SDK task/store.go 一致：上一轮进入终态后继续追加重新回到 queued 并清理上一轮终态结果与取消意图；
-    // 运行中/排队中则保留当前状态并清理取消意图。
+    // 运行中/排队中则保留当前状态，并基于仍在运行的既有操作重算 cancel_requested。
     if is_terminal_status(&cur_status) {
         sqlx::query(
             "UPDATE agent_tasks
@@ -2069,15 +2093,29 @@ async fn apply_append_in_tx(
         .execute(&mut **tx)
         .await?;
     } else {
+        let op_sql = format!(
+            "SELECT {OP_ROW_COLUMNS}
+               FROM agent_operations
+              WHERE task_id = $1 AND owner_id = $2
+              ORDER BY seq ASC
+              FOR UPDATE"
+        );
+        let ops = sqlx::query_as::<_, OpRow>(&op_sql)
+            .bind(req.task_id)
+            .bind(owner_id)
+            .fetch_all(&mut **tx)
+            .await?;
+        let next_cancel_requested = has_pending_cancel_on_active_ops(&ops);
         sqlx::query(
             "UPDATE agent_tasks
                 SET host_name = $2,
-                    cancel_requested = false,
+                    cancel_requested = $3,
                     updated_at = now()
               WHERE id = $1",
         )
         .bind(req.task_id)
         .bind(&host_name)
+        .bind(next_cancel_requested)
         .execute(&mut **tx)
         .await?;
     }
@@ -2104,6 +2142,29 @@ fn is_unsent_work_op(op: &OpRow) -> bool {
         && (op.dispatch_state == "idle"
             || (op.dispatch_state == "awaiting_reconcile"
                 && op.reconcile_reason.as_deref() == Some("offline_reconnect")))
+}
+
+pub(crate) fn op_has_pending_cancel(ops: &[OpRow], target_op_id: Uuid) -> bool {
+    let Some(target_idx) = ops.iter().position(|o| o.id == target_op_id) else {
+        return false;
+    };
+    if is_terminal_status(&ops[target_idx].status) {
+        return false;
+    }
+    ops.iter().enumerate().any(|(ci, o)| {
+        o.kind == "cancel"
+            && !is_terminal_status(&o.status)
+            && (o.target_op_id == Some(target_op_id)
+                || (o.target_op_id.is_none() && ci > target_idx))
+    })
+}
+
+pub(crate) fn has_pending_cancel_on_active_ops(ops: &[OpRow]) -> bool {
+    ops.iter().any(|o| {
+        is_work_op_kind(&o.kind)
+            && !is_terminal_status(&o.status)
+            && op_has_pending_cancel(ops, o.id)
+    })
 }
 
 pub(crate) fn derive_task_status_from_work_ops(ops: &[OpRow]) -> (&'static str, bool) {
@@ -2246,13 +2307,15 @@ async fn apply_cancel_in_tx(
                         .execute(&mut **tx)
                         .await?;
                 } else {
+                    let next_cancel_requested = has_pending_cancel_on_active_ops(&ops);
                     sqlx::query(
                         "UPDATE agent_tasks
-                                SET status = $2, updated_at = now()
+                                SET status = $2, cancel_requested = $3, updated_at = now()
                               WHERE id = $1",
                     )
                     .bind(task_id)
                     .bind(next_task_status)
+                    .bind(next_cancel_requested)
                     .execute(&mut **tx)
                     .await?;
                 }
@@ -2659,7 +2722,7 @@ async fn execute_client_approval_action(
                 .find(|o| o.id == target_op_id)
                 .cloned()
                 .ok_or_else(|| AppError::internal("approved operation missing"))?;
-            tx.rollback().await?;
+            tx.commit().await?;
             return Ok(OperateTaskResp {
                 task,
                 operation,

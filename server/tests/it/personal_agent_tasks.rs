@@ -4396,3 +4396,1763 @@ async fn personal_agent_host_event_advice_provenance_and_size_limit() {
     .unwrap_err();
     assert!(format!("{err:?}").contains("too large"), "{err:?}");
 }
+
+#[derive(Debug)]
+struct MockRpcReq {
+    req_id: String,
+    method: String,
+    params: Value,
+}
+
+struct MockPaHost {
+    out_tx: tokio::sync::mpsc::UnboundedSender<WsMsg>,
+    rpc_rx: tokio::sync::mpsc::UnboundedReceiver<MockRpcReq>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockPaHost {
+    async fn connect(
+        base: &str,
+        st: &chat_server::state::SharedState,
+        host_id: Uuid,
+        install_id: Uuid,
+        host_token: &str,
+        host_name: &str,
+        wait_reconciled: bool,
+        caps_data: Value,
+    ) -> Self {
+        let tick: Value = http()
+            .post(format!("{base}/v1/acp/hosts/ws-ticket"))
+            .header("authorization", authz(host_token))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ticket = tick["ticket"].as_str().unwrap();
+        let ws_base = base.replacen("http://", "ws://", 1);
+        let url = format!("{ws_base}/v1/ws?ticket={ticket}&role=host");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        ws.send(WsMsg::Text(
+            json!({
+                "type": "host_hello",
+                "install_id": install_id,
+                "name": host_name,
+                "os": "Linux",
+                "ip": "127.0.0.1",
+                "roots": ["/srv/work"],
+                "run_ids": true,
+                "capabilities": ["personal_agent_v1"],
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let _ready = next_of(&mut ws, "host_ready").await;
+
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<WsMsg>();
+        let (rpc_tx, rpc_rx) = tokio::sync::mpsc::unbounded_channel::<MockRpcReq>();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    msg = out_rx.recv() => {
+                        match msg {
+                            Some(WsMsg::Close(frame)) => {
+                                let _ = ws.close(frame).await;
+                                break;
+                            }
+                            Some(m) => {
+                                if ws.send(m).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    incoming = ws.next() => {
+                        match incoming {
+                            Some(Ok(WsMsg::Text(txt))) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                    if v["type"].as_str() == Some("rpc_call") {
+                                        let req_id = v["req_id"].as_str().unwrap_or("").to_string();
+                                        let method = v["method"].as_str().unwrap_or("").to_string();
+                                        let params = v["params"].clone();
+                                        if method == "pa_get_capabilities" {
+                                            let _ = ws.send(WsMsg::Text(
+                                                json!({
+                                                    "type": "rpc_result",
+                                                    "req_id": req_id,
+                                                    "ok": true,
+                                                    "data": caps_data,
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            )).await;
+                                        } else {
+                                            let _ = rpc_tx.send(MockRpcReq { req_id, method, params });
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+        let me = Self {
+            out_tx,
+            rpc_rx,
+            task,
+        };
+        if wait_reconciled {
+            tokio::time::timeout(Dur::from_secs(6), async {
+                loop {
+                    if st
+                        .acp_hosts
+                        .get(&host_id)
+                        .is_some_and(|c| c.personal_agent_v1 && c.pa_reconciled)
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Dur::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("mock host did not finish pa_reconciled");
+        }
+        me
+    }
+
+    async fn next_rpc(&mut self) -> MockRpcReq {
+        tokio::time::timeout(Dur::from_secs(6), self.rpc_rx.recv())
+            .await
+            .expect("timed out waiting for host rpc_call")
+            .expect("mock host rpc channel closed")
+    }
+
+    fn reply_ok(&self, req_id: &str, data: Value) {
+        let _ = self.out_tx.send(WsMsg::Text(
+            json!({
+                "type": "rpc_result",
+                "req_id": req_id,
+                "ok": true,
+                "data": data,
+            })
+            .to_string()
+            .into(),
+        ));
+    }
+
+    fn reply_err(&self, req_id: &str, err: &str) {
+        let _ = self.out_tx.send(WsMsg::Text(
+            json!({
+                "type": "rpc_result",
+                "req_id": req_id,
+                "ok": false,
+                "error": err,
+            })
+            .to_string()
+            .into(),
+        ));
+    }
+
+    async fn disconnect(self, st: &chat_server::state::SharedState, host_id: Uuid) {
+        let _ = self.out_tx.send(WsMsg::Close(None));
+        let _ = tokio::time::timeout(Dur::from_secs(3), self.task).await;
+        tokio::time::timeout(Dur::from_secs(5), async {
+            while st.acp_hosts.contains_key(&host_id) {
+                tokio::time::sleep(Dur::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("mock host did not disconnect");
+    }
+}
+
+async fn create_harness_task_with_lease(
+    fx: &TaskFixture,
+    host_id: Uuid,
+    in_id: &str,
+    tok: &str,
+    instruction: &str,
+) -> (Uuid, Uuid) {
+    let task_id = Uuid::new_v4();
+    let op_id = Uuid::new_v4();
+    let (c, r) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_id,
+            "op_id": op_id,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": instruction,
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+    (task_id, op_id)
+}
+
+async fn create_harness_task_via_claim(
+    fx: &TaskFixture,
+    host_id: Uuid,
+    instruction: &str,
+) -> (Uuid, Uuid, String, String) {
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let _ = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": instruction }),
+    )
+    .await;
+    drop(ws);
+    let job = fx.claim_for(&fx.alice).await;
+    let in_id = job["lease"]["input_id"].as_str().unwrap().to_string();
+    let tok = job["lease"]["token"].as_str().unwrap().to_string();
+    let (task_id, op_id) =
+        create_harness_task_with_lease(fx, host_id, &in_id, &tok, instruction).await;
+    (task_id, op_id, in_id, tok)
+}
+
+/// Batch 04 H-02:
+/// 1) 针对 op1 的定向取消在宿主用 work_op_id (operation_id = Some(op1)) 上报终态后，
+///    任务推进至排队的 op2 且 cancel_requested = false；随后重连 pa_op_status !found 绝不误取消 op2。
+/// 2) 在运行中 op1（已有 pending cancel_op1）后追加 op2 时，保留 cancel_requested = true。
+/// 3) op2 自带待执行的 cancel_op2 时，op1 终态后仍保留 cancel_requested = true。
+#[tokio::test]
+async fn personal_agent_h02_scoped_cancel_work_op_id_and_reconnect_not_found_isolation() {
+    let fx = TaskFixture::new("h02").await;
+    let (host_id, host_token, install_id) = fx.pair_host_with_creds(&fx.alice, "H02Box").await;
+    let caps = json!({
+        "local_tools_enabled": false,
+        "approval_mode": "ask",
+        "default_harness": "codex",
+        "allowed_roots": ["/srv/work"],
+        "harnesses": [{ "id": "codex", "enabled": true }]
+    });
+    fx.put_snapshot(host_id, &fx.alice.id, caps.clone()).await;
+
+    let (task_a, op1, in_id, tok) =
+        create_harness_task_via_claim(&fx, host_id, "H02 步骤1").await;
+
+    // 1. op1 接单并进入 running，然后主人定向取消 op1。
+    record_host_operation_receipt(
+        &fx.st,
+        host_id,
+        HostOperationReceiptIn {
+            task_id: task_a,
+            operation_id: op1,
+            receipt_id: Some("r-h02-op1".into()),
+            status: "accepted".into(),
+            native_session_id: Some("sess-h02-a".into()),
+            payload: json!({}),
+            received_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: task_a,
+            operation_id: Some(op1),
+            external_event_id: "ev-h02-op1-run".into(),
+            kind: "running".into(),
+            native_session_id: Some("sess-h02-a".into()),
+            native_turn_id: Some("t1".into()),
+            summary: "running".into(),
+            content: String::new(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (c, can1) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{task_a}/actions"),
+        Some(json!({ "action": "cancel", "operation_id": op1 })),
+    )
+    .await;
+    assert_eq!(c, 200, "{can1}");
+    assert_eq!(can1["task"]["status"], "running");
+    assert_eq!(can1["task"]["cancel_requested"], true);
+    let cancel_op1_id = Uuid::parse_str(can1["operation"]["id"].as_str().unwrap()).unwrap();
+
+    // 2. 在 op1 仍有挂起 cancel_op1 时追加 op2：cancel_requested 必须保持 true。
+    let op2 = Uuid::new_v4();
+    let (c, app2) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "append",
+            "task_id": task_a,
+            "op_id": op2,
+            "instruction": "H02 步骤2"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{app2}");
+    assert_eq!(app2["task"]["cancel_requested"], true);
+    assert_eq!(app2["operation"]["status"], "queued");
+
+    // 3. 宿主通过 work_op_id (operation_id = Some(op1)) 上报 op1 已取消（而非 cancel_op1_id）。
+    let settled = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: task_a,
+            operation_id: Some(op1),
+            external_event_id: "ev-h02-op1-canceled".into(),
+            kind: "canceled".into(),
+            native_session_id: Some("sess-h02-a".into()),
+            native_turn_id: None,
+            summary: "op1 canceled".into(),
+            content: String::new(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled.task.status, "queued");
+    assert!(!settled.task.cancel_requested, "{:?}", settled.task);
+    let op1_view = settled
+        .task
+        .operations
+        .iter()
+        .find(|o| o.id == op1)
+        .unwrap();
+    let cop1_view = settled
+        .task
+        .operations
+        .iter()
+        .find(|o| o.id == cancel_op1_id)
+        .unwrap();
+    let op2_view = settled
+        .task
+        .operations
+        .iter()
+        .find(|o| o.id == op2)
+        .unwrap();
+    assert_eq!(op1_view.status, "canceled");
+    assert_eq!(cop1_view.status, "canceled");
+    assert_eq!(op2_view.status, "queued");
+
+    // 4. 模拟 op2 处于 uncertain，重连时宿主对 pa_op_status 返回 found=false -> 不得误取消 op2。
+    sqlx::query(
+        "UPDATE agent_operations
+            SET dispatch_state = 'uncertain', queued_while_offline = false
+          WHERE id = $1",
+    )
+    .bind(op2)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+
+    let mut host = MockPaHost::connect(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "H02Box",
+        false,
+        caps,
+    )
+    .await;
+    let probe = host.next_rpc().await;
+    assert_eq!(probe.method, "pa_op_status");
+    assert_eq!(probe.params["operation_id"], op2.to_string());
+    host.reply_ok(&probe.req_id, json!({ "ok": true, "found": false }));
+
+    tokio::time::timeout(Dur::from_secs(5), async {
+        while !fx
+            .st
+            .acp_hosts
+            .get(&host_id)
+            .is_some_and(|c| c.pa_reconciled)
+        {
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (c, after_probe) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks/{task_a}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{after_probe}");
+    assert_eq!(after_probe["status"], "waiting");
+    assert_eq!(after_probe["cancel_requested"], false);
+    let op2_after = after_probe["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == op2.to_string())
+        .unwrap();
+    assert_eq!(op2_after["status"], "waiting");
+    assert_eq!(op2_after["dispatch_state"], "awaiting_reconcile");
+    assert_eq!(op2_after["reconcile_reason"], "offline_reconnect");
+    host.disconnect(&fx.st, host_id).await;
+
+    // 5. 若 op2 自身也有待执行的 cancel_op2，op1 终态后必须保持 cancel_requested = true。
+    let (task_b, op_b1) =
+        create_harness_task_with_lease(&fx, host_id, &in_id, &tok, "H02 B1").await;
+    record_host_operation_receipt(
+        &fx.st,
+        host_id,
+        HostOperationReceiptIn {
+            task_id: task_b,
+            operation_id: op_b1,
+            receipt_id: Some("r-h02-b1".into()),
+            status: "accepted".into(),
+            native_session_id: Some("sess-h02-b".into()),
+            payload: json!({}),
+            received_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: task_b,
+            operation_id: Some(op_b1),
+            external_event_id: "ev-h02-b1-run".into(),
+            kind: "running".into(),
+            native_session_id: Some("sess-h02-b".into()),
+            native_turn_id: Some("t1".into()),
+            summary: "running".into(),
+            content: String::new(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let op_b2 = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "append",
+            "task_id": task_b,
+            "op_id": op_b2,
+            "instruction": "H02 B2"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    // 让 op_b2 进入在途状态以产生针对 op_b2 的 queued cancel 操作。
+    sqlx::query("UPDATE agent_operations SET dispatch_state = 'uncertain' WHERE id = $1")
+        .bind(op_b2)
+        .execute(&fx.st.pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            &format!("/v1/personal-agent/tasks/{task_b}/actions"),
+            Some(json!({ "action": "cancel", "operation_id": op_b1 })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            &format!("/v1/personal-agent/tasks/{task_b}/actions"),
+            Some(json!({ "action": "cancel", "operation_id": op_b2 })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let settled_b = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: task_b,
+            operation_id: Some(op_b1),
+            external_event_id: "ev-h02-b1-done".into(),
+            kind: "completed".into(),
+            native_session_id: Some("sess-h02-b".into()),
+            native_turn_id: Some("t1".into()),
+            summary: "b1 done".into(),
+            content: "done".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled_b.task.status, "queued");
+    assert!(
+        settled_b.task.cancel_requested,
+        "op_b2 still has pending cancel_op2: {:?}",
+        settled_b.task
+    );
+}
+
+/// Batch 04 H-03:
+/// 1) 滞后 pa_op_submit "accepted" 回执与滞后 pa_op_status "running" 探查不得覆盖终态 op1 的 dispatch_state 或回退 queued op2 的任务状态。
+/// 2) 并发 dispatch_cancel_op (!found / idle) 遇到已完成的 op1 时不得把 agent_tasks.status 覆写为 'canceled'。
+/// 3) 永久取消 RPC 失败 (unauthorized_host_role) 清理 agent_tasks.cancel_requested。
+#[tokio::test]
+async fn personal_agent_h03_atomic_non_regressive_acks_probes_and_cancels() {
+    let fx = TaskFixture::new("h03").await;
+    let (host_id, host_token, install_id) = fx.pair_host_with_creds(&fx.alice, "H03Box").await;
+    let caps = json!({
+        "local_tools_enabled": false,
+        "approval_mode": "ask",
+        "default_harness": "codex",
+        "allowed_roots": ["/srv/work"],
+        "harnesses": [{ "id": "codex", "enabled": true }]
+    });
+    fx.put_snapshot(host_id, &fx.alice.id, caps.clone()).await;
+
+    // 1) 滞后 apply_host_op_status_probe "running" 不得覆盖终态或回退排队 op2。
+    let (t2, op2_1, in_id, tok) = create_harness_task_via_claim(&fx, host_id, "H03 T2").await;
+    sqlx::query(
+        "UPDATE agent_operations
+            SET status = 'running', dispatch_state = 'uncertain', queued_while_offline = false
+          WHERE id = $1",
+    )
+    .bind(op2_1)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agent_tasks SET status = 'running', native_session_id = 'sess-h03-2' WHERE id = $1",
+    )
+    .bind(t2)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+
+    let mut host = MockPaHost::connect(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "H03Box",
+        false,
+        caps.clone(),
+    )
+    .await;
+    let req_probe = host.next_rpc().await;
+    assert_eq!(req_probe.method, "pa_op_status");
+    assert_eq!(req_probe.params["operation_id"], op2_1.to_string());
+
+    // 在 pa_op_status 在途期间完成 op2_1 并追加 op2_2。
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: t2,
+            operation_id: Some(op2_1),
+            external_event_id: "ev-h03-t2-done".into(),
+            kind: "completed".into(),
+            native_session_id: Some("sess-h03-2".into()),
+            native_turn_id: Some("t1".into()),
+            summary: "done".into(),
+            content: "done".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let op2_2 = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "append",
+            "task_id": t2,
+            "op_id": op2_2,
+            "instruction": "H03 T2 step2"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+
+    host.reply_ok(
+        &req_probe.req_id,
+        json!({ "ok": true, "found": true, "status": "running", "receipt_id": "rcpt-late-probe" }),
+    );
+    tokio::time::timeout(Dur::from_secs(5), async {
+        while !fx
+            .st
+            .acp_hosts
+            .get(&host_id)
+            .is_some_and(|c| c.pa_reconciled)
+        {
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (t2_status,): (String,) = sqlx::query_as("SELECT status FROM agent_tasks WHERE id = $1")
+        .bind(t2)
+        .fetch_one(&fx.st.pool)
+        .await
+        .unwrap();
+    let (op2_1_status, op2_1_rcpt): (String, Option<String>) =
+        sqlx::query_as("SELECT status, receipt_id FROM agent_operations WHERE id = $1")
+            .bind(op2_1)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(t2_status, "queued");
+    assert_eq!(op2_1_status, "completed");
+    assert_eq!(op2_1_rcpt, None);
+    // 收口 op2_2 避免影响后续派发测试。
+    sqlx::query("UPDATE agent_operations SET queued_while_offline = true WHERE id = $1")
+        .bind(op2_2)
+        .execute(&fx.st.pool)
+        .await
+        .unwrap();
+
+    chat_server::personal_agent::spawn_task_dispatcher(fx.st.clone());
+
+    // 2) 滞后 pa_op_submit "accepted" 回执对已终态 op1 与排队中 op2 不回退。
+    let (t1, op1_1) = create_harness_task_with_lease(&fx, host_id, &in_id, &tok, "H03 T1").await;
+    fx.st.pa_dispatch_wake.notify_one();
+    let req_submit = host.next_rpc().await;
+    assert_eq!(req_submit.method, "pa_op_submit");
+    assert_eq!(req_submit.params["operation_id"], op1_1.to_string());
+
+    // 确认已进入 dispatching，然后带外完成 op1_1 并追加 op1_2 (queued_while_offline=true 保持排队态)。
+    let ds_before: String =
+        sqlx::query_scalar("SELECT dispatch_state FROM agent_operations WHERE id = $1")
+            .bind(op1_1)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(ds_before, "dispatching");
+
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: t1,
+            operation_id: Some(op1_1),
+            external_event_id: "ev-h03-t1-done".into(),
+            kind: "completed".into(),
+            native_session_id: Some("sess-h03-1".into()),
+            native_turn_id: Some("t1".into()),
+            summary: "done".into(),
+            content: "done".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 直接校验 record_host_operation_receipt 拒绝终态 op1_1。
+    let late_rcpt_err = record_host_operation_receipt(
+        &fx.st,
+        host_id,
+        HostOperationReceiptIn {
+            task_id: t1,
+            operation_id: op1_1,
+            receipt_id: Some("rcpt-direct-reject".into()),
+            status: "accepted".into(),
+            native_session_id: None,
+            payload: json!({}),
+            received_at: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{late_rcpt_err:?}").contains("operation_already_terminal"),
+        "{late_rcpt_err:?}"
+    );
+
+    let op1_2 = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "append",
+            "task_id": t1,
+            "op_id": op1_2,
+            "instruction": "H03 T1 step2"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    sqlx::query("UPDATE agent_operations SET queued_while_offline = true WHERE id = $1")
+        .bind(op1_2)
+        .execute(&fx.st.pool)
+        .await
+        .unwrap();
+
+    // 送回滞后 accepted 回执，等待 Phase C 处理完毕。
+    host.reply_ok(
+        &req_submit.req_id,
+        json!({ "ok": true, "status": "accepted", "receipt_id": "rcpt-delayed-submit" }),
+    );
+    tokio::time::timeout(Dur::from_secs(4), async {
+        while fx.st.pa_dispatching_tasks.contains(&t1) {
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Dur::from_millis(60)).await;
+
+    let (t1_status,): (String,) = sqlx::query_as("SELECT status FROM agent_tasks WHERE id = $1")
+        .bind(t1)
+        .fetch_one(&fx.st.pool)
+        .await
+        .unwrap();
+    let (op1_status, op1_rcpt): (String, Option<String>) =
+        sqlx::query_as("SELECT status, receipt_id FROM agent_operations WHERE id = $1")
+            .bind(op1_1)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(t1_status, "queued", "late accepted must not regress task to running");
+    assert_eq!(op1_status, "completed");
+    assert_eq!(op1_rcpt, None, "delayed receipt must not be recorded on terminal op");
+
+    // 3) 并发 dispatch_cancel_op (!found) 遇到已完成 op3_1 不得把 task_status 覆写为 canceled。
+    let (t3, op3_1) = create_harness_task_with_lease(&fx, host_id, &in_id, &tok, "H03 T3").await;
+    fx.st.pa_dispatch_wake.notify_one();
+    let r3_sub = host.next_rpc().await;
+    assert_eq!(r3_sub.method, "pa_op_submit");
+    host.reply_ok(
+        &r3_sub.req_id,
+        json!({ "ok": true, "status": "accepted", "receipt_id": "rcpt-t3" }),
+    );
+    tokio::time::timeout(Dur::from_secs(4), async {
+        loop {
+            let st_val: String =
+                sqlx::query_scalar("SELECT status FROM agent_operations WHERE id = $1")
+                    .bind(op3_1)
+                    .fetch_one(&fx.st.pool)
+                    .await
+                    .unwrap();
+            if st_val == "running" {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (c, can3) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{t3}/actions"),
+        Some(json!({ "action": "cancel", "operation_id": op3_1 })),
+    )
+    .await;
+    assert_eq!(c, 200, "{can3}");
+    let cancel_3 = Uuid::parse_str(can3["operation"]["id"].as_str().unwrap()).unwrap();
+    fx.st.pa_dispatch_wake.notify_one();
+    let r3_can = host.next_rpc().await;
+    assert_eq!(r3_can.method, "pa_op_cancel");
+
+    // 在 pa_op_cancel 返回 !found 前，op3_1 已先一步完成。
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: t3,
+            operation_id: Some(op3_1),
+            external_event_id: "ev-h03-t3-done".into(),
+            kind: "completed".into(),
+            native_session_id: Some("sess-h03-3".into()),
+            native_turn_id: Some("t1".into()),
+            summary: "done".into(),
+            content: "done".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    host.reply_ok(&r3_can.req_id, json!({ "ok": true, "found": false }));
+
+    tokio::time::timeout(Dur::from_secs(4), async {
+        loop {
+            let st_val: String =
+                sqlx::query_scalar("SELECT status FROM agent_operations WHERE id = $1")
+                    .bind(cancel_3)
+                    .fetch_one(&fx.st.pool)
+                    .await
+                    .unwrap();
+            if st_val != "queued" {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (t3_status, t3_cr): (String, bool) =
+        sqlx::query_as("SELECT status, cancel_requested FROM agent_tasks WHERE id = $1")
+            .bind(t3)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    let c3_status: String = sqlx::query_scalar("SELECT status FROM agent_operations WHERE id = $1")
+        .bind(cancel_3)
+        .fetch_one(&fx.st.pool)
+        .await
+        .unwrap();
+    assert_eq!(t3_status, "completed");
+    assert!(!t3_cr);
+    assert_eq!(c3_status, "completed");
+
+    // 4) 永久 RPC 失败 (unauthorized_host_role) 必须清除 cancel_requested；
+    //    以及 idle 竞争时 op 已完成不得覆写 task 为 canceled。
+    let (t4, op4_1) = create_harness_task_with_lease(&fx, host_id, &in_id, &tok, "H03 T4").await;
+    fx.st.pa_dispatch_wake.notify_one();
+    let r4_sub = host.next_rpc().await;
+    assert_eq!(r4_sub.method, "pa_op_submit");
+    host.reply_ok(
+        &r4_sub.req_id,
+        json!({ "ok": true, "status": "accepted", "receipt_id": "rcpt-t4" }),
+    );
+    tokio::time::timeout(Dur::from_secs(4), async {
+        loop {
+            let st_val: String =
+                sqlx::query_scalar("SELECT status FROM agent_operations WHERE id = $1")
+                    .bind(op4_1)
+                    .fetch_one(&fx.st.pool)
+                    .await
+                    .unwrap();
+            if st_val == "running" {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (c, can4) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{t4}/actions"),
+        Some(json!({ "action": "cancel", "operation_id": op4_1 })),
+    )
+    .await;
+    assert_eq!(c, 200, "{can4}");
+    let cancel_4 = Uuid::parse_str(can4["operation"]["id"].as_str().unwrap()).unwrap();
+    fx.st.pa_dispatch_wake.notify_one();
+    let r4_can = host.next_rpc().await;
+    assert_eq!(r4_can.method, "pa_op_cancel");
+    host.reply_err(&r4_can.req_id, "unauthorized_host_role: revoked");
+
+    tokio::time::timeout(Dur::from_secs(4), async {
+        loop {
+            let st_val: String =
+                sqlx::query_scalar("SELECT status FROM agent_operations WHERE id = $1")
+                    .bind(cancel_4)
+                    .fetch_one(&fx.st.pool)
+                    .await
+                    .unwrap();
+            if st_val == "failed" {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let t4_cr: bool =
+        sqlx::query_scalar("SELECT cancel_requested FROM agent_tasks WHERE id = $1")
+            .bind(t4)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert!(!t4_cr, "permanent cancel RPC failure must clear cancel_requested");
+
+    // 5) 并发取消队列竞争：op5_1 已完成时 dispatch_cancel_op 不得覆写 task 为 canceled。
+    let (t5, op5_1) = create_harness_task_with_lease(&fx, host_id, &in_id, &tok, "H03 T5").await;
+    assert!(fx.st.pa_dispatching_tasks.insert(t5));
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: t5,
+            operation_id: Some(op5_1),
+            external_event_id: "ev-h03-t5-done".into(),
+            kind: "completed".into(),
+            native_session_id: Some("sess-h03-5".into()),
+            native_turn_id: Some("t1".into()),
+            summary: "done".into(),
+            content: "done".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let cancel_5 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_operations
+             (id, task_id, owner_id, seq, kind, tool_name, status, dispatch_state,
+              target_op_id, instruction, params_json, request_hash)
+         VALUES ($1, $2, $3::uuid, 2, 'cancel', 'cancel', 'queued', 'idle', $4, '', '{}'::jsonb, $5)",
+    )
+    .bind(cancel_5)
+    .bind(t5)
+    .bind(&fx.alice.id)
+    .bind(op5_1)
+    .bind("a".repeat(64))
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agent_tasks SET cancel_requested = true WHERE id = $1")
+        .bind(t5)
+        .execute(&fx.st.pool)
+        .await
+        .unwrap();
+    // 放开锁唤醒 dispatch_cancel_op。
+    fx.st.pa_dispatching_tasks.remove(&t5);
+    fx.st.pa_dispatch_wake.notify_one();
+
+    tokio::time::timeout(Dur::from_secs(4), async {
+        loop {
+            let st_val: String =
+                sqlx::query_scalar("SELECT status FROM agent_operations WHERE id = $1")
+                    .bind(cancel_5)
+                    .fetch_one(&fx.st.pool)
+                    .await
+                    .unwrap();
+            if st_val != "queued" {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (t5_status, t5_cr): (String, bool) =
+        sqlx::query_as("SELECT status, cancel_requested FROM agent_tasks WHERE id = $1")
+            .bind(t5)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(t5_status, "completed");
+    assert!(!t5_cr);
+
+    host.disconnect(&fx.st, host_id).await;
+}
+
+/// Batch 04 L-05:
+/// 对已审批/已拒绝的本地写操作重放相同 approve / reject 动作：
+/// 返回 replayed = true，且同事务中 resolve_pending_reminders_in_tx 必须持久提交（deferred_reminder_state = 'resolved'）。
+#[tokio::test]
+async fn personal_agent_l05_approval_replay_persists_resolved_reminders() {
+    let fx = TaskFixture::new("l05").await;
+    let host_id = fx.pair_host(&fx.alice, "L05Box").await;
+    fx.put_snapshot(
+        host_id,
+        &fx.alice.id,
+        json!({
+            "local_tools_enabled": true,
+            "approval_mode": "auto_read",
+            "allowed_roots": ["/srv/work"],
+            "harnesses": []
+        }),
+    )
+    .await;
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let _ = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "两个待审批写文件" }),
+    )
+    .await;
+    drop(ws);
+
+    let job = fx.claim_for(&fx.alice).await;
+    let in_id = job["lease"]["input_id"].as_str().unwrap();
+    let tok = job["lease"]["token"].as_str().unwrap();
+
+    let t_apr = Uuid::new_v4();
+    let op_apr = Uuid::new_v4();
+    let (c, r1) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": t_apr,
+            "op_id": op_apr,
+            "task_kind": "local_tool",
+            "host_id": host_id,
+            "executor": "write_file",
+            "tool_args": { "path": "/srv/work/a.txt", "content": "hello" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{r1}");
+    let aid_apr = r1["operation"]["approval_id"].as_str().unwrap().to_string();
+
+    let t_rej = Uuid::new_v4();
+    let op_rej = Uuid::new_v4();
+    let (c, r2) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": t_rej,
+            "op_id": op_rej,
+            "task_kind": "local_tool",
+            "host_id": host_id,
+            "executor": "write_file",
+            "tool_args": { "path": "/srv/work/b.txt", "content": "world" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{r2}");
+    let aid_rej = r2["operation"]["approval_id"].as_str().unwrap().to_string();
+
+    // 首次决策：approve 与 reject。
+    let (c, first_apr) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{t_apr}/actions"),
+        Some(json!({ "action": "approve", "operation_id": op_apr, "approval_id": &aid_apr })),
+    )
+    .await;
+    assert_eq!(c, 200, "{first_apr}");
+    assert_eq!(first_apr["replayed"], false);
+
+    let (c, first_rej) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{t_rej}/actions"),
+        Some(json!({ "action": "reject", "operation_id": op_rej, "approval_id": &aid_rej, "reason": "不需要" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{first_rej}");
+    assert_eq!(first_rej["replayed"], false);
+
+    // 写入一条待补提醒事件 (deferred_reminder_state = 'pending')，验证幂等重放时不会因 rollback 丢失落库。
+    let ev_apr = Uuid::new_v4();
+    let ev_rej = Uuid::new_v4();
+    for (ev_id, tid, oid, ext) in [
+        (ev_apr, t_apr, op_apr, "l05-ev-apr"),
+        (ev_rej, t_rej, op_rej, "l05-ev-rej"),
+    ] {
+        sqlx::query(
+            "INSERT INTO agent_events
+                 (id, owner_id, task_id, operation_id, host_id, external_event_id, kind,
+                  summary, content, artifacts_json, payload_json, content_hash,
+                  deferred_reminder_state, occurred_at)
+             VALUES ($1, $2::uuid, $3, $4, $5, $6, 'waiting',
+                     '等待审批', '等待审批', '[]'::jsonb, '{}'::jsonb, $7, 'pending', now())",
+        )
+        .bind(ev_id)
+        .bind(&fx.alice.id)
+        .bind(tid)
+        .bind(oid)
+        .bind(host_id)
+        .bind(ext)
+        .bind("0".repeat(64))
+        .execute(&fx.st.pool)
+        .await
+        .unwrap();
+    }
+
+    // 重放相同的 approve / reject 请求。
+    let (c, rep_apr) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{t_apr}/actions"),
+        Some(json!({ "action": "approve", "operation_id": op_apr, "approval_id": &aid_apr })),
+    )
+    .await;
+    assert_eq!(c, 200, "{rep_apr}");
+    assert_eq!(rep_apr["replayed"], true);
+
+    let (c, rep_rej) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{t_rej}/actions"),
+        Some(json!({ "action": "reject", "operation_id": op_rej, "approval_id": &aid_rej, "reason": "不需要" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{rep_rej}");
+    assert_eq!(rep_rej["replayed"], true);
+
+    let apr_state: String =
+        sqlx::query_scalar("SELECT deferred_reminder_state FROM agent_events WHERE id = $1")
+            .bind(ev_apr)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    let rej_state: String =
+        sqlx::query_scalar("SELECT deferred_reminder_state FROM agent_events WHERE id = $1")
+            .bind(ev_rej)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(apr_state, "resolved");
+    assert_eq!(rej_state, "resolved");
+}
+
+/// Batch 04 H-06:
+/// 1) 初始 create 已失败/取消且缺少 native_session_id 时，新 append 返回 409 missing_native_session_id；
+///    而前序 create 仍在运行中时，append 仍允许正常排队。
+/// 2) 历史遗留卡在 queued 且无 native_session_id 的 append 操作，在在线派发与重连核对两条路径均收敛为 failed (missing_native_session_id)。
+#[tokio::test]
+async fn personal_agent_h06_missing_native_session_append_rejection_and_legacy_cleanup() {
+    let fx = TaskFixture::new("h06").await;
+    let (host_id, host_token, install_id) = fx.pair_host_with_creds(&fx.alice, "H06Box").await;
+    let caps = json!({
+        "local_tools_enabled": false,
+        "approval_mode": "ask",
+        "default_harness": "codex",
+        "allowed_roots": ["/srv/work"],
+        "harnesses": [{ "id": "codex", "enabled": true }]
+    });
+    fx.put_snapshot(host_id, &fx.alice.id, caps.clone()).await;
+
+    let (t_failed, op_failed, in_id, tok) =
+        create_harness_task_via_claim(&fx, host_id, "H06 failed create").await;
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: t_failed,
+            operation_id: Some(op_failed),
+            external_event_id: "ev-h06-fail".into(),
+            kind: "failed".into(),
+            native_session_id: None,
+            native_turn_id: None,
+            summary: "failed without session".into(),
+            content: "err".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. 失败且无 native_session_id -> 新 append 必须 409 missing_native_session_id。
+    let (c, err_f) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "append",
+            "task_id": t_failed,
+            "op_id": Uuid::new_v4(),
+            "instruction": "append after failed"
+        })),
+    )
+    .await;
+    assert_eq!(c, 409, "{err_f}");
+    assert_eq!(err_f["code"], "missing_native_session_id");
+
+    // 2. 已取消且无 native_session_id -> 新 append 必须 409 missing_native_session_id。
+    let t_canceled = Uuid::new_v4();
+    let op_canceled = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": t_canceled,
+            "op_id": op_canceled,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": "H06 canceled create"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            &format!("/v1/personal-agent/tasks/{t_canceled}/actions"),
+            Some(json!({ "action": "cancel" })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (c, err_c) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "append",
+            "task_id": t_canceled,
+            "op_id": Uuid::new_v4(),
+            "instruction": "append after canceled"
+        })),
+    )
+    .await;
+    assert_eq!(c, 409, "{err_c}");
+    assert_eq!(err_c["code"], "missing_native_session_id");
+
+    // 3. 运行中且尚无 native_session_id 的 create 后仍允许 append 排队。
+    let t_running = Uuid::new_v4();
+    let op_running = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": t_running,
+            "op_id": op_running,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": "H06 running create"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: t_running,
+            operation_id: Some(op_running),
+            external_event_id: "ev-h06-run".into(),
+            kind: "running".into(),
+            native_session_id: None,
+            native_turn_id: None,
+            summary: "running".into(),
+            content: String::new(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (c, ok_app) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "append",
+            "task_id": t_running,
+            "op_id": Uuid::new_v4(),
+            "instruction": "append while running"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{ok_app}");
+    assert_eq!(ok_app["operation"]["status"], "queued");
+    // 清理 t_running，避免后续 MockPaHost 上线重连核对阶段对其发 pa_op_status 阻塞。
+    sqlx::query("DELETE FROM agent_tasks WHERE id = $1")
+        .bind(t_running)
+        .execute(&fx.st.pool)
+        .await
+        .unwrap();
+
+    // 4. 构造遗留卡在 queued 且无 native_session_id 的 append（在线派发路径收敛）。
+    chat_server::personal_agent::spawn_task_dispatcher(fx.st.clone());
+    let mut host = MockPaHost::connect(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "H06Box",
+        true,
+        caps.clone(),
+    )
+    .await;
+
+    let t_legacy_on = Uuid::new_v4();
+    let op_leg_on1 = Uuid::new_v4();
+    let op_leg_on2 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_tasks
+             (id, owner_id, dm_id, host_id, host_name, task_kind, executor, work_dir, title, status)
+         VALUES ($1, $2::uuid, $3::uuid, $4, 'H06Box', 'harness', 'codex', '/srv/work', 'legacy-on', 'queued')",
+    )
+    .bind(t_legacy_on)
+    .bind(&fx.alice.id)
+    .bind(&fx.alice_dm)
+    .bind(host_id)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_operations
+             (id, task_id, owner_id, seq, kind, tool_name, status, dispatch_state, queued_while_offline,
+              instruction, params_json, request_hash)
+         VALUES
+             ($1, $2, $3::uuid, 1, 'create', 'harness_create', 'failed', 'idle', false, 'init', '{}'::jsonb, $4),
+             ($5, $2, $3::uuid, 2, 'append', 'harness_append', 'queued', 'idle', false, 'stuck', '{}'::jsonb, $4)",
+    )
+    .bind(op_leg_on1)
+    .bind(t_legacy_on)
+    .bind(&fx.alice.id)
+    .bind("b".repeat(64))
+    .bind(op_leg_on2)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    fx.st.pa_dispatch_wake.notify_one();
+
+    tokio::time::timeout(Dur::from_secs(4), async {
+        loop {
+            let st_val: String =
+                sqlx::query_scalar("SELECT status FROM agent_operations WHERE id = $1")
+                    .bind(op_leg_on2)
+                    .fetch_one(&fx.st.pool)
+                    .await
+                    .unwrap();
+            if st_val == "failed" {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (t_on_st,): (String,) = sqlx::query_as("SELECT status FROM agent_tasks WHERE id = $1")
+        .bind(t_legacy_on)
+        .fetch_one(&fx.st.pool)
+        .await
+        .unwrap();
+    let (op_on_ds,): (String,) =
+        sqlx::query_as("SELECT dispatch_state FROM agent_operations WHERE id = $1")
+            .bind(op_leg_on2)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    let on_err_code: Option<String> = sqlx::query_scalar(
+        "SELECT payload_json->>'error_code' FROM agent_events WHERE operation_id = $1",
+    )
+    .bind(op_leg_on2)
+    .fetch_one(&fx.st.pool)
+    .await
+    .unwrap();
+    assert_eq!(t_on_st, "failed");
+    assert_eq!(op_on_ds, "idle");
+    assert_eq!(on_err_code.as_deref(), Some("missing_native_session_id"));
+    assert!(
+        host.rpc_rx.try_recv().is_err(),
+        "stuck append without native_session_id must not dispatch pa_op_submit"
+    );
+
+    // 5. 构造遗留离线排队 append 且无 native_session_id（重连核对路径收敛）。
+    host.disconnect(&fx.st, host_id).await;
+    let t_legacy_off = Uuid::new_v4();
+    let op_leg_off1 = Uuid::new_v4();
+    let op_leg_off2 = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_tasks
+             (id, owner_id, dm_id, host_id, host_name, task_kind, executor, work_dir, title, status)
+         VALUES ($1, $2::uuid, $3::uuid, $4, 'H06Box', 'harness', 'codex', '/srv/work', 'legacy-off', 'queued')",
+    )
+    .bind(t_legacy_off)
+    .bind(&fx.alice.id)
+    .bind(&fx.alice_dm)
+    .bind(host_id)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_operations
+             (id, task_id, owner_id, seq, kind, tool_name, status, dispatch_state, queued_while_offline,
+              instruction, params_json, request_hash)
+         VALUES
+             ($1, $2, $3::uuid, 1, 'create', 'harness_create', 'failed', 'idle', false, 'init', '{}'::jsonb, $4),
+             ($5, $2, $3::uuid, 2, 'append', 'harness_append', 'queued', 'idle', true, 'stuck-off', '{}'::jsonb, $4)",
+    )
+    .bind(op_leg_off1)
+    .bind(t_legacy_off)
+    .bind(&fx.alice.id)
+    .bind("c".repeat(64))
+    .bind(op_leg_off2)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+
+    let host2 = MockPaHost::connect(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "H06Box",
+        true,
+        caps,
+    )
+    .await;
+    let (t_off_st,): (String,) = sqlx::query_as("SELECT status FROM agent_tasks WHERE id = $1")
+        .bind(t_legacy_off)
+        .fetch_one(&fx.st.pool)
+        .await
+        .unwrap();
+    let (op_off_st, op_off_ds): (String, String) =
+        sqlx::query_as("SELECT status, dispatch_state FROM agent_operations WHERE id = $1")
+            .bind(op_leg_off2)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    let off_err_code: Option<String> = sqlx::query_scalar(
+        "SELECT payload_json->>'error_code' FROM agent_events WHERE operation_id = $1",
+    )
+    .bind(op_leg_off2)
+    .fetch_one(&fx.st.pool)
+    .await
+    .unwrap();
+    assert_eq!(t_off_st, "failed");
+    assert_eq!(op_off_st, "failed");
+    assert_eq!(op_off_ds, "idle");
+    assert_eq!(off_err_code.as_deref(), Some("missing_native_session_id"));
+
+    host2.disconnect(&fx.st, host_id).await;
+}
+
+/// Batch 04 M-11:
+/// 1) stale_grants_cache 触发按 (conn_id, op_id) 隔离的有界指数退避，
+///    退避窗口内唤醒不会空转重投同一 op，同时不影响其他健康任务的正常派发。
+/// 2) reconcile_host_on_connect 遇到被 TaskDispatchGuard 占用的任务时，
+///    在锁释放且该任务完成核对前不得将 pa_reconciled 置为 true。
+#[tokio::test]
+async fn personal_agent_m11_stale_grants_backoff_and_reconcile_lock_deferral() {
+    // Part A: stale_grants_cache 退避与无饥饿隔离
+    let fx = TaskFixture::new("m11a").await;
+    let (host_id, host_token, install_id) = fx.pair_host_with_creds(&fx.alice, "M11BoxA").await;
+    let caps = json!({
+        "local_tools_enabled": true,
+        "approval_mode": "auto_read",
+        "default_harness": "codex",
+        "allowed_roots": ["/srv/work"],
+        "harnesses": []
+    });
+    fx.put_snapshot(host_id, &fx.alice.id, caps.clone()).await;
+    chat_server::personal_agent::spawn_task_dispatcher(fx.st.clone());
+
+    let mut host = MockPaHost::connect(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "M11BoxA",
+        true,
+        caps.clone(),
+    )
+    .await;
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let _ = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "M11 派发退避" }),
+    )
+    .await;
+    drop(ws);
+    let job = fx.claim_for(&fx.alice).await;
+    let in_id = job["lease"]["input_id"].as_str().unwrap();
+    let tok = job["lease"]["token"].as_str().unwrap();
+
+    let t_stale = Uuid::new_v4();
+    let op_stale = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": t_stale,
+            "op_id": op_stale,
+            "task_kind": "local_tool",
+            "host_id": host_id,
+            "executor": "list_dir",
+            "tool_args": { "path": "/srv/work" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    fx.st.pa_dispatch_wake.notify_one();
+
+    let r_stale1 = host.next_rpc().await;
+    assert_eq!(r_stale1.method, "pa_op_submit");
+    assert_eq!(r_stale1.params["operation_id"], op_stale.to_string());
+    host.reply_err(&r_stale1.req_id, "stale_grants_cache: stale");
+
+    // 等待 Phase C 复位 op_stale 为 idle 并写入退避时间窗。
+    tokio::time::timeout(Dur::from_secs(4), async {
+        loop {
+            let ds: String =
+                sqlx::query_scalar("SELECT dispatch_state FROM agent_operations WHERE id = $1")
+                    .bind(op_stale)
+                    .fetch_one(&fx.st.pool)
+                    .await
+                    .unwrap();
+            if ds == "idle" && !fx.st.pa_dispatching_tasks.contains(&t_stale) {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 在 2 秒退避窗口内创建健康的 op_ok 并多次唤醒派发器：op_ok 正常下发，op_stale 不得空转重投。
+    let t_ok = Uuid::new_v4();
+    let op_ok = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": t_ok,
+            "op_id": op_ok,
+            "task_kind": "local_tool",
+            "host_id": host_id,
+            "executor": "list_dir",
+            "tool_args": { "path": "/srv/work" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    for _ in 0..3 {
+        fx.st.pa_dispatch_wake.notify_one();
+        tokio::time::sleep(Dur::from_millis(100)).await;
+    }
+
+    let r_ok = host.next_rpc().await;
+    assert_eq!(r_ok.method, "pa_op_submit");
+    assert_eq!(
+        r_ok.params["operation_id"],
+        op_ok.to_string(),
+        "backed-off op_stale must not spin or starve healthy op_ok"
+    );
+    host.reply_ok(
+        &r_ok.req_id,
+        json!({ "ok": true, "status": "accepted", "receipt_id": "rcpt-m11-ok" }),
+    );
+    assert!(
+        tokio::time::timeout(Dur::from_millis(400), host.rpc_rx.recv())
+            .await
+            .is_err(),
+        "op_stale must stay backed off within initial 2s window"
+    );
+
+    // 超过 2 秒退避窗口后，op_stale 可正常重试并完成接单。
+    tokio::time::sleep(Dur::from_millis(2100)).await;
+    fx.st.pa_dispatch_wake.notify_one();
+    let r_stale2 = host.next_rpc().await;
+    assert_eq!(r_stale2.method, "pa_op_submit");
+    assert_eq!(r_stale2.params["operation_id"], op_stale.to_string());
+    host.reply_ok(
+        &r_stale2.req_id,
+        json!({ "ok": true, "status": "accepted", "receipt_id": "rcpt-m11-stale-recovered" }),
+    );
+    host.disconnect(&fx.st, host_id).await;
+
+    // Part B: 持有 TaskDispatchGuard 期间，reconcile_host_on_connect 推迟 pa_reconciled = true 直到锁释放并完成核对。
+    let fx2 = TaskFixture::new("m11b").await;
+    let (host2_id, host2_tok, install2_id) =
+        fx2.pair_host_with_creds(&fx2.alice, "M11BoxB").await;
+    fx2.put_snapshot(host2_id, &fx2.alice.id, caps.clone())
+        .await;
+
+    let mut ws2 = open_ws(&fx2.base, &fx2.alice).await;
+    let _ = ws_send(
+        &mut ws2,
+        &fx2.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "M11 重连锁延迟" }),
+    )
+    .await;
+    drop(ws2);
+    let job2 = fx2.claim_for(&fx2.alice).await;
+    let in2 = job2["lease"]["input_id"].as_str().unwrap();
+    let tok2 = job2["lease"]["token"].as_str().unwrap();
+
+    let t_guarded = Uuid::new_v4();
+    let op_guarded = Uuid::new_v4();
+    let (c, reg_g) = internal_req(
+        &fx2.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok2),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in2}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": t_guarded,
+            "op_id": op_guarded,
+            "task_kind": "local_tool",
+            "host_id": host2_id,
+            "executor": "list_dir",
+            "tool_args": { "path": "/srv/work" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{reg_g}");
+    assert_eq!(reg_g["operation"]["queued_while_offline"], true);
+
+    // 模拟另一并发流程正在持有该任务的 TaskDispatchGuard。
+    assert!(fx2.st.pa_dispatching_tasks.insert(t_guarded));
+
+    let host_g = MockPaHost::connect(
+        &fx2.base,
+        &fx2.st,
+        host2_id,
+        install2_id,
+        &host2_tok,
+        "M11BoxB",
+        false,
+        caps,
+    )
+    .await;
+
+    tokio::time::sleep(Dur::from_millis(450)).await;
+    let reconciled_while_held = fx2
+        .st
+        .acp_hosts
+        .get(&host2_id)
+        .map(|c| c.pa_reconciled)
+        .unwrap_or(false);
+    assert!(
+        !reconciled_while_held,
+        "pa_reconciled must remain false while TaskDispatchGuard is held on an offline task"
+    );
+    let qwo_while_held: bool =
+        sqlx::query_scalar("SELECT queued_while_offline FROM agent_operations WHERE id = $1")
+            .bind(op_guarded)
+            .fetch_one(&fx2.st.pool)
+            .await
+            .unwrap();
+    assert!(qwo_while_held);
+
+    // 释放 TaskDispatchGuard，核对循环重试完成该任务后置位 pa_reconciled = true。
+    fx2.st.pa_dispatching_tasks.remove(&t_guarded);
+    tokio::time::timeout(Dur::from_secs(6), async {
+        loop {
+            if fx2
+                .st
+                .acp_hosts
+                .get(&host2_id)
+                .is_some_and(|c| c.pa_reconciled)
+            {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("pa_reconciled should become true after lock release");
+
+    let qwo_after: bool =
+        sqlx::query_scalar("SELECT queued_while_offline FROM agent_operations WHERE id = $1")
+            .bind(op_guarded)
+            .fetch_one(&fx2.st.pool)
+            .await
+            .unwrap();
+    assert!(
+        !qwo_after,
+        "reconcile must finish guarded list_dir task once lock releases"
+    );
+    host_g.disconnect(&fx2.st, host2_id).await;
+}
+
