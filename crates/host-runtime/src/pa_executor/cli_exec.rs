@@ -23,14 +23,20 @@ use crate::personal_agent::{
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 const MAX_CLI_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const CLI_STDOUT_HEAD_CAP: usize = 512 * 1024;
+pub(super) const CLI_STDOUT_TAIL_CAP: usize = MAX_CLI_STDOUT_BYTES - CLI_STDOUT_HEAD_CAP;
 const MAX_CLI_STDERR_BYTES: usize = 64 * 1024;
+const CLI_STDERR_HEAD_CAP: usize = 16 * 1024;
+const CLI_STDERR_TAIL_CAP: usize = MAX_CLI_STDERR_BYTES - CLI_STDERR_HEAD_CAP;
 
 struct StagedCleanupGuard<'a> {
     store: &'a crate::store::HostStore,
@@ -135,31 +141,124 @@ fn is_git_repository(dir: &Path) -> bool {
     false
 }
 
-async fn read_stream_capped(
-    mut stream: Option<impl tokio::io::AsyncRead + Unpin>,
-    cap: usize,
-) -> (String, bool) {
-    let Some(ref mut reader) = stream else {
-        return (String::new(), false);
-    };
-    let mut buf = Vec::with_capacity(cap.min(16 * 1024));
-    let mut chunk = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let remaining = cap.saturating_sub(buf.len());
-                if remaining > 0 {
-                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
-                }
-                if n > remaining {
-                    truncated = true;
+pub(super) struct BoundedStreamCollector {
+    head_cap: usize,
+    tail_cap: usize,
+    linear: Vec<u8>,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    overflowed: bool,
+}
+
+impl BoundedStreamCollector {
+    pub(super) fn new(head_cap: usize, tail_cap: usize) -> Self {
+        Self {
+            head_cap,
+            tail_cap,
+            linear: Vec::with_capacity((head_cap + tail_cap).min(16 * 1024)),
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            overflowed: false,
+        }
+    }
+
+    fn push_tail(&mut self, data: &[u8]) {
+        if self.tail_cap == 0 || data.is_empty() {
+            return;
+        }
+        if data.len() >= self.tail_cap {
+            self.tail.clear();
+            self.tail.extend(&data[data.len() - self.tail_cap..]);
+        } else {
+            let new_len = self.tail.len() + data.len();
+            if new_len > self.tail_cap {
+                self.tail.drain(..(new_len - self.tail_cap));
+            }
+            self.tail.extend(data);
+        }
+    }
+
+    pub(super) fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let total_cap = self.head_cap + self.tail_cap;
+        if !self.overflowed {
+            if self.linear.len() + chunk.len() <= total_cap {
+                self.linear.extend_from_slice(chunk);
+                return;
+            }
+            self.overflowed = true;
+            let need_for_head = self.head_cap.saturating_sub(self.linear.len());
+            let take = need_for_head.min(chunk.len());
+            self.linear.extend_from_slice(&chunk[..take]);
+            let rest = &chunk[take..];
+
+            let prefix_len = self.head_cap.min(self.linear.len());
+            let head_end = self.linear[..prefix_len]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map(|pos| pos + 1)
+                .unwrap_or(prefix_len);
+            let mut rem = std::mem::take(&mut self.linear);
+            self.head = rem[..head_end].to_vec();
+            self.push_tail(&rem[head_end..]);
+            rem.clear();
+            self.push_tail(rest);
+            return;
+        }
+        self.push_tail(chunk);
+    }
+
+    pub(super) fn take_output(&mut self, drain_timed_out: bool) -> (String, bool) {
+        if !self.overflowed {
+            let bytes = std::mem::take(&mut self.linear);
+            return (String::from_utf8_lossy(&bytes).into_owned(), drain_timed_out);
+        }
+        let tail_slice = self.tail.make_contiguous();
+        let snapped_tail = match tail_slice.iter().position(|&b| b == b'\n') {
+            Some(pos) if tail_slice[pos + 1..].iter().any(|b| !b.is_ascii_whitespace()) => {
+                &tail_slice[pos + 1..]
+            }
+            _ => tail_slice,
+        };
+        let mut out = String::with_capacity(self.head.len() + snapped_tail.len() + 1);
+        out.push_str(&String::from_utf8_lossy(&self.head));
+        if !out.is_empty() && !out.ends_with('\n') && !snapped_tail.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&String::from_utf8_lossy(snapped_tail));
+        (out, true)
+    }
+}
+
+fn spawn_bounded_stream_reader(
+    mut stream: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>,
+    head_cap: usize,
+    tail_cap: usize,
+) -> (
+    tokio::task::JoinHandle<()>,
+    Arc<Mutex<BoundedStreamCollector>>,
+) {
+    let collector = Arc::new(Mutex::new(BoundedStreamCollector::new(head_cap, tail_cap)));
+    let collector_bg = collector.clone();
+    let handle = tokio::spawn(async move {
+        let Some(ref mut reader) = stream else {
+            return;
+        };
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = collector_bg.lock() {
+                        guard.push(&chunk[..n]);
+                    }
                 }
             }
         }
-    }
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+    });
+    (handle, collector)
 }
 
 async fn wait_cancel_signal(cancel_rx: &mut watch::Receiver<bool>) {
@@ -330,13 +429,19 @@ impl HostRuntime {
         );
         let session_mutex = self.acquire_pa_session_mutex(&session_lock_key);
         let _session_guard = tokio::select! {
-            guard = session_mutex.lock() => guard,
+            biased;
             _ = wait_cancel_signal(&mut cancel_rx) => {
                 let summary = format!("操作在等待会话锁期间已被取消（{}）", op.executor);
                 self.finish_cli_canceled_before_start(scope, op, &summary);
                 return;
             }
+            guard = session_mutex.lock() => guard,
         };
+        if *cancel_rx.borrow() {
+            let summary = format!("操作在获取会话锁后已被取消（{}）", op.executor);
+            self.finish_cli_canceled_before_start(scope, op, &summary);
+            return;
+        }
 
         // 3. Validate kind & native session ID rules before doing any work.
         if op.kind == "create"
@@ -463,6 +568,12 @@ impl HostRuntime {
                 return;
             };
             let stage_res = tokio::select! {
+                biased;
+                _ = wait_cancel_signal(&mut cancel_rx) => {
+                    let summary = format!("操作在准备附件阶段已被取消（{}）", op.executor);
+                    self.finish_cli_canceled_before_start(scope, op, &summary);
+                    return;
+                }
                 res = pa_attachments::stage_operation_attachments(
                     &self.store,
                     &scope.server_url,
@@ -474,11 +585,6 @@ impl HostRuntime {
                     settings,
                     &self.data_dir,
                 ) => res,
-                _ = wait_cancel_signal(&mut cancel_rx) => {
-                    let summary = format!("操作在准备附件阶段已被取消（{}）", op.executor);
-                    self.finish_cli_canceled_before_start(scope, op, &summary);
-                    return;
-                }
             };
             match stage_res {
                 Ok(batch) => batch.files,
@@ -588,7 +694,7 @@ impl HostRuntime {
             cmd.process_group(0);
         }
 
-        let job = ProcessJobGuard::new().ok();
+        let mut job = ProcessJobGuard::new().ok();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -672,36 +778,43 @@ impl HostRuntime {
                 let _ = stdin.shutdown().await;
             }
         });
-        let mut stdout_task = tokio::spawn(read_stream_capped(
+        let (mut stdout_task, stdout_collector) = spawn_bounded_stream_reader(
             child.stdout.take(),
-            MAX_CLI_STDOUT_BYTES,
-        ));
-        let mut stderr_task = tokio::spawn(read_stream_capped(
+            CLI_STDOUT_HEAD_CAP,
+            CLI_STDOUT_TAIL_CAP,
+        );
+        let (mut stderr_task, stderr_collector) = spawn_bounded_stream_reader(
             child.stderr.take(),
-            MAX_CLI_STDERR_BYTES,
-        ));
+            CLI_STDERR_HEAD_CAP,
+            CLI_STDERR_TAIL_CAP,
+        );
 
         let timeout = self.cli_execution_timeout();
         let timeout_sleep = tokio::time::sleep(timeout);
         tokio::pin!(timeout_sleep);
 
         let (canceled, timed_out, exit_code) = tokio::select! {
+            biased;
+            _ = wait_cancel_signal(&mut cancel_rx) => {
+                let _ = child.kill().await;
+                if let Some(j) = job.take() {
+                    j.terminate_async().await;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                (true, false, None)
+            }
+            _ = &mut timeout_sleep => {
+                let _ = child.kill().await;
+                if let Some(j) = job.take() {
+                    j.terminate_async().await;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                (false, true, None)
+            }
             res = child.wait() => match res {
                 Ok(status) => (false, false, status.code()),
                 Err(_) => (false, false, None),
             },
-            _ = &mut timeout_sleep => {
-                let _ = child.kill().await;
-                drop(job);
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                (false, true, None)
-            }
-            _ = wait_cancel_signal(&mut cancel_rx) => {
-                let _ = child.kill().await;
-                drop(job);
-                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                (true, false, None)
-            }
         };
 
         stdin_task.abort();
@@ -752,22 +865,30 @@ impl HostRuntime {
             return;
         }
 
-        let (stdout, stdout_truncated) =
-            match tokio::time::timeout(Duration::from_secs(2), &mut stdout_task).await {
-                Ok(Ok(v)) => v,
-                _ => {
-                    stdout_task.abort();
-                    (String::new(), false)
-                }
-            };
-        let (stderr_internal, _) =
-            match tokio::time::timeout(Duration::from_secs(2), &mut stderr_task).await {
-                Ok(Ok(v)) => v,
-                _ => {
-                    stderr_task.abort();
-                    (String::new(), false)
-                }
-            };
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let (stdout_res, stderr_res) = tokio::join!(
+            tokio::time::timeout_at(drain_deadline, &mut stdout_task),
+            tokio::time::timeout_at(drain_deadline, &mut stderr_task),
+        );
+        let stdout_drain_timed_out = stdout_res.is_err();
+        if stdout_drain_timed_out {
+            stdout_task.abort();
+        }
+        let stderr_drain_timed_out = stderr_res.is_err();
+        if stderr_drain_timed_out {
+            stderr_task.abort();
+        }
+        if let Some(j) = job.take() {
+            j.terminate_async().await;
+        }
+        let (stdout, stdout_truncated) = stdout_collector
+            .lock()
+            .map(|mut g| g.take_output(stdout_drain_timed_out))
+            .unwrap_or_default();
+        let (stderr_internal, _) = stderr_collector
+            .lock()
+            .map(|mut g| g.take_output(stderr_drain_timed_out))
+            .unwrap_or_default();
 
         // 12. Parse verified public output (zero stderr or thinking leakage).
         match parse_cli_output(

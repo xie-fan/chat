@@ -115,10 +115,12 @@ pub struct HostRuntime {
     callbacks: Arc<Mutex<Option<Arc<dyn HostCallbacks>>>>,
     conn_stop: Arc<Mutex<Option<watch::Sender<bool>>>>,
     conn_done: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
-    live_out_tx: Arc<Mutex<Option<mpsc::Sender<Value>>>>,
+    pub(crate) live_out_tx: Arc<Mutex<Option<mpsc::Sender<Value>>>>,
     bg_started: Arc<Mutex<Option<watch::Sender<bool>>>>,
     pub(crate) running_pa_ops: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
-    pa_session_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub(crate) pa_outbox_flush_lock: Arc<tokio::sync::Mutex<()>>,
+    ready_reply_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    pa_session_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     cli_probe_cache: Arc<crate::pa_executor::cli_resolve::CliProbeCache>,
     sidecar_bridge: Arc<AntigravitySidecarBridge>,
     #[cfg(test)]
@@ -176,6 +178,8 @@ impl HostRuntime {
             live_out_tx: Arc::new(Mutex::new(None)),
             bg_started: Arc::new(Mutex::new(None)),
             running_pa_ops: Arc::new(Mutex::new(HashMap::new())),
+            pa_outbox_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
+            ready_reply_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             pa_session_locks: Arc::new(Mutex::new(HashMap::new())),
             cli_probe_cache: Arc::new(crate::pa_executor::cli_resolve::CliProbeCache::default()),
             sidecar_bridge,
@@ -215,10 +219,13 @@ impl HostRuntime {
 
     pub(crate) fn acquire_pa_session_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self.pa_session_locks.lock().unwrap();
-        guard
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        guard.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = guard.get(key).and_then(|w| w.upgrade()) {
+            return existing;
+        }
+        let mutex = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key.to_string(), Arc::downgrade(&mutex));
+        mutex
     }
 
     pub async fn refresh_cli_probe_cache(&self, settings: &PersonalAgentLocalSettings) -> bool {
@@ -497,7 +504,8 @@ impl HostRuntime {
         auth: &HostAuthStore,
         out_tx: &mpsc::Sender<Value>,
     ) -> bool {
-        self.handle_frame_fenced(text, auth, out_tx, None).await
+        self.handle_frame_fenced(text, auth, out_tx, out_tx, None, None)
+            .await
     }
 
     pub fn install_id(&self) -> uuid::Uuid {
@@ -1535,14 +1543,43 @@ impl HostRuntime {
 
     #[cfg(test)]
     async fn handle_inbox_message(&self, v: &Value, out_tx: &mpsc::Sender<Value>) {
-        self.handle_inbox_message_fenced(v, out_tx, None).await;
+        self.handle_inbox_message_fenced(v, out_tx, out_tx, None, None)
+            .await;
+    }
+
+    async fn send_inbox_ack(
+        ack_tx: &mpsc::Sender<Value>,
+        ack: Value,
+        stop_rx: Option<&watch::Receiver<bool>>,
+    ) {
+        if let Some(rx) = stop_rx {
+            if *rx.borrow() {
+                return;
+            }
+            let mut rx = rx.clone();
+            tokio::select! {
+                biased;
+                _ = async {
+                    while rx.changed().await.is_ok() {
+                        if *rx.borrow() {
+                            break;
+                        }
+                    }
+                } => {}
+                _ = ack_tx.send(ack) => {}
+            }
+        } else {
+            let _ = ack_tx.send(ack).await;
+        }
     }
 
     async fn handle_inbox_message_fenced(
         &self,
         v: &Value,
-        out_tx: &mpsc::Sender<Value>,
+        _out_tx: &mpsc::Sender<Value>,
+        ack_tx: &mpsc::Sender<Value>,
         conn_fence: Option<(u64, u64)>,
+        stop_rx: Option<watch::Receiver<bool>>,
     ) {
         let is_current = || {
             conn_fence.is_none_or(|(cg, ag)| {
@@ -1609,13 +1646,16 @@ impl HostRuntime {
                         });
                     }
                 }
-                let _ = out_tx
-                    .send(json!({
+                Self::send_inbox_ack(
+                    ack_tx,
+                    json!({
                         "type": "supervisor_inbox_ack",
                         "conversation_id": conv_id,
                         "seq": seq,
-                    }))
-                    .await;
+                    }),
+                    stop_rx.as_ref(),
+                )
+                .await;
                 return;
             }
         }
@@ -1633,13 +1673,16 @@ impl HostRuntime {
             })
             .unwrap_or(false);
 
-        let _ = out_tx
-            .send(json!({
+        Self::send_inbox_ack(
+            ack_tx,
+            json!({
                 "type": "supervisor_inbox_ack",
                 "conversation_id": conv_id,
                 "seq": seq,
-            }))
-            .await;
+            }),
+            stop_rx.as_ref(),
+        )
+        .await;
 
         if !inserted || self.engine.remote_supervisor_disabled() || !is_current() {
             return;
@@ -1751,6 +1794,19 @@ impl HostRuntime {
             };
             (acct_gen, auth)
         };
+        let _sync_guard = self.ready_reply_sync_lock.lock().await;
+        if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
+            return;
+        }
+        let still_ready = self
+            .store
+            .list_pending_replies_by_status(Some("ready"))
+            .unwrap_or_default()
+            .into_iter()
+            .any(|r| r.id == reply.id);
+        if !still_ready {
+            return;
+        }
         let Some(token) = auth.host_token.clone() else {
             return;
         };
@@ -1761,37 +1817,117 @@ impl HostRuntime {
             if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
                 return;
             }
-            if let Ok(bytes) = std::fs::read(local_path) {
-                let fname = reply
-                    .attachment_name
-                    .clone()
-                    .unwrap_or_else(|| "attachment".into());
-                let mime = reply
-                    .attachment_mime
-                    .clone()
-                    .unwrap_or_else(|| "application/octet-stream".into());
-                let part = reqwest::multipart::Part::bytes(bytes)
-                    .file_name(fname)
-                    .mime_str(&mime)
-                    .unwrap_or_else(|_| reqwest::multipart::Part::bytes(vec![]));
-                let form = reqwest::multipart::Form::new()
-                    .text("conversation_id", reply.conversation_id.clone())
-                    .part("file", part);
-                if let Ok(resp) = http_client_for_url(base)
-                    .post(format!("{base}/v1/host-runtime/files"))
-                    .bearer_auth(&token)
-                    .multipart(form)
-                    .send()
-                    .await
-                {
+            let bytes = match std::fs::read(local_path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let err = "附件本地文件不存在，无法补传".to_string();
+                    let _ = self.store.update_pending_reply_status(
+                        &reply.id,
+                        "local_only",
+                        Some(&err),
+                        true,
+                    );
+                    self.emit_reply_status(&reply, "local_only", None, Some(&err));
+                    return;
+                }
+                Err(e) => {
+                    let err = format!("读取本地附件失败：{e}");
+                    let _ = self.store.update_pending_reply_status(
+                        &reply.id,
+                        "ready",
+                        Some(&err),
+                        true,
+                    );
+                    self.emit_reply_status(&reply, "ready", None, Some(&err));
+                    return;
+                }
+            };
+            let fname = reply
+                .attachment_name
+                .clone()
+                .unwrap_or_else(|| "attachment".into());
+            let mime = reply
+                .attachment_mime
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".into());
+            let part = match reqwest::multipart::Part::bytes(bytes.clone())
+                .file_name(fname.clone())
+                .mime_str(&mime)
+            {
+                Ok(p) => p,
+                Err(_) => reqwest::multipart::Part::bytes(bytes).file_name(fname),
+            };
+            let form = reqwest::multipart::Form::new()
+                .text("conversation_id", reply.conversation_id.clone())
+                .part("file", part);
+            match http_client_for_url(base)
+                .post(format!("{base}/v1/host-runtime/files"))
+                .bearer_auth(&token)
+                .multipart(form)
+                .send()
+                .await
+            {
+                Ok(resp) => {
                     if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
                         return;
                     }
-                    if resp.status().is_success() {
-                        if let Ok(val) = resp.json::<Value>().await {
-                            uploaded_att_id = val["id"].as_str().map(str::to_owned);
+                    let status = resp.status();
+                    if status.is_success() {
+                        let parsed = resp.json::<Value>().await.ok();
+                        let att_id = parsed
+                            .as_ref()
+                            .and_then(|v| v["id"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        if let Some(id) = att_id {
+                            uploaded_att_id = Some(id);
+                        } else {
+                            let err = "附件上传响应缺少有效 id".to_string();
+                            let _ = self.store.update_pending_reply_status(
+                                &reply.id,
+                                "ready",
+                                Some(&err),
+                                true,
+                            );
+                            self.emit_reply_status(&reply, "ready", None, Some(&err));
+                            return;
                         }
+                    } else if matches!(status.as_u16(), 400 | 403 | 404 | 413) {
+                        let err = format!("服务端拒绝附件补传 ({status})");
+                        let _ = self.store.update_pending_reply_status(
+                            &reply.id,
+                            "local_only",
+                            Some(&err),
+                            true,
+                        );
+                        self.emit_reply_status(&reply, "local_only", None, Some(&err));
+                        return;
+                    } else {
+                        let err = format!("附件补传失败 ({status})");
+                        let _ = self.store.update_pending_reply_status(
+                            &reply.id,
+                            "ready",
+                            Some(&err),
+                            true,
+                        );
+                        self.emit_reply_status(&reply, "ready", None, Some(&err));
+                        return;
                     }
+                }
+                Err(e) => {
+                    if !self.is_reply_sync_current(acct_gen, &auth, conn_fence) {
+                        return;
+                    }
+                    let err = format!("附件补传网络异常：{e}");
+                    let _ = self.store.update_pending_reply_status(
+                        &reply.id,
+                        "ready",
+                        Some(&err),
+                        true,
+                    );
+                    self.emit_reply_status(&reply, "ready", None, Some(&err));
+                    return;
                 }
             }
         }
@@ -2031,6 +2167,7 @@ impl HostRuntime {
             return ConnOutcome::Reconnect { was_ready: false };
         }
         let (out_tx, mut out_rx) = mpsc::channel::<Value>(256);
+        let (ack_tx, mut ack_rx) = mpsc::channel::<Value>(256);
         let mut pa_outbox_tick = tokio::time::interval(Duration::from_secs(2));
         pa_outbox_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut was_ready = false;
@@ -2041,6 +2178,19 @@ impl HostRuntime {
                     if res.is_err() || *stop_rx.borrow() {
                         let _ = sink.send(WsMessage::Close(None)).await;
                         return ConnOutcome::Stop;
+                    }
+                }
+                Some(ack) = ack_rx.recv() => {
+                    if !self.is_connection_current(conn_gen, acct_gen, stop_rx) {
+                        let _ = sink.send(WsMessage::Close(None)).await;
+                        return ConnOutcome::Stop;
+                    }
+                    if let Err(err) = sink.send(WsMessage::Text(ack.to_string().into())).await {
+                        if !self.is_connection_current(conn_gen, acct_gen, stop_rx) {
+                            return ConnOutcome::Stop;
+                        }
+                        self.status.lock().unwrap().last_error = Some(format!("WebSocket 发送失败：{err}"));
+                        return ConnOutcome::Reconnect { was_ready };
                     }
                 }
                 Some(value) = out_rx.recv() => {
@@ -2062,7 +2212,7 @@ impl HostRuntime {
                         if rt.conn_epoch.load(Ordering::SeqCst) == conn_gen
                             && rt.account_epoch.load(Ordering::SeqCst) == acct_gen
                         {
-                            rt.flush_pa_outbox().await;
+                            rt.flush_pa_outbox_due().await;
                         }
                     });
                 }
@@ -2073,12 +2223,40 @@ impl HostRuntime {
                         }
                     }
                     Some(Ok(WsMessage::Text(text))) => {
-                        if self
-                            .handle_frame_fenced(&text, auth, &out_tx, Some((conn_gen, acct_gen)))
-                            .await
-                        {
+                        let mut frame_stop_rx = stop_rx.clone();
+                        let should_stop = if *frame_stop_rx.borrow_and_update() {
+                            true
+                        } else {
+                            let frame_fut = self.handle_frame_fenced(
+                                &text,
+                                auth,
+                                &out_tx,
+                                &ack_tx,
+                                Some((conn_gen, acct_gen)),
+                                Some(stop_rx.clone()),
+                            );
+                            tokio::select! {
+                                biased;
+                                _ = async {
+                                    while frame_stop_rx.changed().await.is_ok() {
+                                        if *frame_stop_rx.borrow() {
+                                            break;
+                                        }
+                                    }
+                                } => true,
+                                stop = frame_fut => stop,
+                            }
+                        };
+                        if should_stop {
+                            while let Ok(ack) = ack_rx.try_recv() {
+                                if sink.send(WsMessage::Text(ack.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
                             while let Ok(value) = out_rx.try_recv() {
-                                let _ = sink.send(WsMessage::Text(value.to_string().into())).await;
+                                if sink.send(WsMessage::Text(value.to_string().into())).await.is_err() {
+                                    break;
+                                }
                             }
                             let _ = sink.send(WsMessage::Close(None)).await;
                             return ConnOutcome::Stop;
@@ -2202,7 +2380,8 @@ impl HostRuntime {
         auth: &HostAuthStore,
         out_tx: &mpsc::Sender<Value>,
     ) -> bool {
-        self.handle_frame_fenced(text, auth, out_tx, None).await
+        self.handle_frame_fenced(text, auth, out_tx, out_tx, None, None)
+            .await
     }
 
     async fn handle_frame_fenced(
@@ -2210,7 +2389,9 @@ impl HostRuntime {
         text: &str,
         auth: &HostAuthStore,
         out_tx: &mpsc::Sender<Value>,
+        ack_tx: &mpsc::Sender<Value>,
         conn_fence: Option<(u64, u64)>,
+        stop_rx: Option<watch::Receiver<bool>>,
     ) -> bool {
         let is_conn_current = || {
             conn_fence.is_none_or(|(cg, ag)| {
@@ -2305,8 +2486,11 @@ impl HostRuntime {
                 }
                 if is_conn_current() {
                     if let Some(cb) = self.callbacks() {
-                        cb.on_status(true, hid);
+                        cb.on_status(true, hid.clone());
                     }
+                }
+                if let Some(ref h) = hid {
+                    let _ = self.store.pa_reset_outbox_backoff(&auth.server_url, h);
                 }
                 let rt = self.clone();
                 tokio::spawn(async move {
@@ -2390,15 +2574,17 @@ impl HostRuntime {
                                 "当前账号的宿主授权已撤销或账号已停用",
                             );
                         }
-                        self.flush_pa_outbox().await;
                         {
                             let _guard = self.account_transition_lock.lock().unwrap();
                             if !is_conn_current() {
                                 return true;
                             }
+                            self.sidecar_bridge.stop();
                             self.status.lock().unwrap().last_error =
                                 Some("当前账号的宿主授权已撤销或账号已停用".into());
+                            let _ = self.store.clear_grant_cache();
                         }
+                        self.flush_pa_outbox().await;
                         return true;
                     }
                 } else if !sync_hid.is_empty() {
@@ -2468,7 +2654,8 @@ impl HostRuntime {
                 if !is_conn_current() {
                     return true;
                 }
-                self.handle_inbox_message_fenced(&v, out_tx, conn_fence).await;
+                self.handle_inbox_message_fenced(&v, out_tx, ack_tx, conn_fence, stop_rx)
+                    .await;
             }
             "rpc_call" | "rpc_req" => {
                 if !is_conn_current() {
@@ -2566,7 +2753,6 @@ impl HostRuntime {
                 } else {
                     self.cancel_active_pa_ops(PaCancelScopeFilter::All, reason);
                 }
-                self.flush_pa_outbox().await;
                 {
                     let _guard = self.account_transition_lock.lock().unwrap();
                     if !is_conn_current() {
@@ -2577,6 +2763,7 @@ impl HostRuntime {
                         Some(format!("宿主连接已终止：{reason}"));
                     let _ = self.store.clear_grant_cache();
                 }
+                self.flush_pa_outbox().await;
                 return true;
             }
             "host_superseded" => {
@@ -4616,7 +4803,9 @@ mod tests {
                 &json!({ "type": "host_revoked", "reason": "stale_a" }).to_string(),
                 &auth_a,
                 &stale_tx,
+                &stale_tx,
                 Some((0, 0)),
+                None,
             )
             .await
         );
@@ -4629,7 +4818,9 @@ mod tests {
                 &json!({ "type": "rpc_call", "req_id": "stale-rpc", "method": "host_status", "params": {} }).to_string(),
                 &auth_a,
                 &stale_tx,
+                &stale_tx,
                 Some((0, 0)),
+                None,
             )
             .await
         );
@@ -4963,7 +5154,9 @@ mod tests {
                         .to_string(),
                     &auth_a_clone,
                     &tx_a_clone,
+                    &tx_a_clone,
                     Some((conn_gen_a, acct_gen_a)),
+                    None,
                 )
                 .await
         });
@@ -5059,7 +5252,9 @@ mod tests {
                     .to_string(),
                     &auth_a_clone2,
                     &tx_a2_clone,
+                    &tx_a2_clone,
                     Some((conn_gen_a2, acct_gen_a2)),
+                    None,
                 )
                 .await
         });
@@ -5184,5 +5379,433 @@ mod tests {
         ws_srv.abort();
         rt_ws.shutdown_all().await;
         rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn h16_inbox_ack_decoupled_from_full_out_tx_and_stop_rx_aborts_promptly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+        let auth = HostAuthStore {
+            server_url: "http://127.0.0.1:3000".into(),
+            host_id: Some("host-h16".into()),
+            host_token: Some("chost_h16".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("H16Host".into()),
+            account_user_id: None,
+        };
+        rt.set_auth(auth.clone());
+
+        // 1. Direct handle_frame_fenced test with full out_tx (cap 256/256): ACK goes via ack_tx without deadlock.
+        let (full_out_tx, mut full_out_rx) = mpsc::channel::<Value>(256);
+        for idx in 0..256 {
+            full_out_tx
+                .try_send(json!({ "type": "filler", "idx": idx }))
+                .unwrap();
+        }
+        let (ack_tx, mut ack_rx) = mpsc::channel::<Value>(256);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+
+        let should_stop = tokio::time::timeout(
+            Duration::from_secs(1),
+            rt.handle_frame_fenced(
+                &json!({
+                    "type": "supervisor_inbox_msg",
+                    "conversation_id": "conv-h16",
+                    "message_id": "smsg-h16-1",
+                    "seq": 7,
+                    "client_msg_id": "cmsg-h16-1",
+                    "sender_id": "u1",
+                    "sender_name": "Alice",
+                    "content": "ping"
+                })
+                .to_string(),
+                &auth,
+                &full_out_tx,
+                &ack_tx,
+                None,
+                Some(stop_rx.clone()),
+            ),
+        )
+        .await
+        .expect("handle_frame_fenced must not deadlock when out_tx is 256/256");
+        assert!(!should_stop);
+
+        let ack = tokio::time::timeout(Duration::from_secs(1), ack_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack["type"], "supervisor_inbox_ack");
+        assert_eq!(ack["conversation_id"], "conv-h16");
+        assert_eq!(ack["seq"], 7);
+        while full_out_rx.try_recv().is_ok() {}
+
+        // 2. When ack_tx is also full, stop_rx aborts send_inbox_ack immediately.
+        let (full_ack_tx, _full_ack_rx) = mpsc::channel::<Value>(1);
+        full_ack_tx.try_send(json!({ "type": "ack-filler" })).unwrap();
+        let (stop_tx2, stop_rx2) = watch::channel(false);
+        let rt_clone = rt.clone();
+        let auth_clone = auth.clone();
+        let blocked_ack_task = tokio::spawn(async move {
+            rt_clone
+                .handle_frame_fenced(
+                    &json!({
+                        "type": "supervisor_inbox_msg",
+                        "conversation_id": "conv-h16",
+                        "message_id": "smsg-h16-2",
+                        "seq": 8,
+                        "client_msg_id": "cmsg-h16-2",
+                        "sender_id": "u1",
+                        "sender_name": "Alice",
+                        "content": "ping2"
+                    })
+                    .to_string(),
+                    &auth_clone,
+                    &full_out_tx,
+                    &full_ack_tx,
+                    None,
+                    Some(stop_rx2),
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        stop_tx2.send(true).unwrap();
+        let aborted = tokio::time::timeout(Duration::from_secs(1), blocked_ack_task)
+            .await
+            .expect("stop_rx must abort blocked ack_tx send")
+            .unwrap();
+        assert!(!aborted);
+
+        // 3. End-to-end connection_loop: pre-fill live_out_tx to 256/256, receive supervisor_inbox_msg,
+        // verify ACK is prioritized and delivered to WS server, and stop_ws_only exits promptly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let ws_ready_notify = Arc::new(tokio::sync::Notify::new());
+        let trigger_inbox = Arc::new(tokio::sync::Notify::new());
+        let ack_received = Arc::new(Mutex::new(None::<Value>));
+        let ack_notify = Arc::new(tokio::sync::Notify::new());
+
+        let ws_ready_srv = ws_ready_notify.clone();
+        let trigger_inbox_srv = trigger_inbox.clone();
+        let ack_received_srv = ack_received.clone();
+        let ack_notify_srv = ack_notify.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ws_ready_srv = ws_ready_srv.clone();
+                let trigger_inbox_srv = trigger_inbox_srv.clone();
+                let ack_received_srv = ack_received_srv.clone();
+                let ack_notify_srv = ack_notify_srv.clone();
+                tokio::spawn(async move {
+                    let mut peek_buf = [0u8; 512];
+                    let pn = stream.peek(&mut peek_buf).await.unwrap_or(0);
+                    let peek_str = String::from_utf8_lossy(&peek_buf[..pn]);
+                    if peek_str.starts_with("GET /v1/ws") {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        let _ = ws.next().await;
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                json!({ "type": "host_ready", "host_id": "host-ws-h16" })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                        ws_ready_srv.notify_one();
+                        trigger_inbox_srv.notified().await;
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                json!({
+                                    "type": "supervisor_inbox_msg",
+                                    "conversation_id": "conv-ws-h16",
+                                    "message_id": "smsg-ws-1",
+                                    "seq": 99,
+                                    "client_msg_id": "cmsg-ws-1",
+                                    "sender_id": "u1",
+                                    "sender_name": "Alice",
+                                    "content": "hello-ws"
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(msg)) = ws.next().await {
+                            match msg {
+                                WsMessage::Text(txt) => {
+                                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                        if v["type"] == "supervisor_inbox_ack" {
+                                            *ack_received_srv.lock().unwrap() = Some(v);
+                                            ack_notify_srv.notify_one();
+                                        }
+                                    }
+                                }
+                                WsMessage::Close(_) => break,
+                                _ => {}
+                            }
+                        }
+                        return;
+                    }
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = json!({ "ticket": "ticket-h16", "host_id": "host-ws-h16" }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir2 = tempdir().unwrap();
+        let rt_ws = HostRuntime::with_data_dir(dir2.path().to_path_buf(), Default::default()).unwrap();
+        rt_ws
+            .pair_local(&base, "host-ws-h16", "chost_ws_h16", Some("H16WS"))
+            .unwrap();
+        ws_ready_notify.notified().await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !rt_ws.status().online {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let live_out = rt_ws.live_out_tx_clone().expect("live_out_tx must exist");
+        for i in 0..256 {
+            let _ = live_out.try_send(json!({ "type": "noise", "i": i }));
+        }
+        trigger_inbox.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(3), ack_notify.notified())
+            .await
+            .expect("WS server must receive supervisor_inbox_ack promptly");
+        let got_ack = ack_received.lock().unwrap().clone().unwrap();
+        assert_eq!(got_ack["conversation_id"], "conv-ws-h16");
+        assert_eq!(got_ack["seq"], 99);
+
+        rt_ws.stop_ws_only();
+        tokio::time::timeout(Duration::from_secs(2), rt_ws.wait_for_connection_exit())
+            .await
+            .expect("connection_loop must stop promptly on stop_ws_only");
+
+        srv.abort();
+        rt_ws.shutdown_all().await;
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn m27_reply_attachment_failure_never_drops_attachment_or_double_sends() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempdir().unwrap();
+        let att_path = dir.path().join("report.txt");
+        std::fs::write(&att_path, b"attachment-bytes").unwrap();
+
+        let files_mode = Arc::new(AtomicUsize::new(0)); // 0 => 500, 1 => 200 {}, 2 => 200 {"id":"att-123"}
+        let msg_calls = Arc::new(AtomicUsize::new(0));
+        let last_msg_body = Arc::new(Mutex::new(None::<Value>));
+        let slow_msg = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let files_mode_srv = files_mode.clone();
+        let msg_calls_srv = msg_calls.clone();
+        let last_msg_body_srv = last_msg_body.clone();
+        let slow_msg_srv = slow_msg.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let files_mode = files_mode_srv.clone();
+                let msg_calls = msg_calls_srv.clone();
+                let last_msg_body = last_msg_body_srv.clone();
+                let slow_msg = slow_msg_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                            let content_len: usize = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= hdr_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    if req.starts_with("POST /v1/host-runtime/files ") {
+                        let mode = files_mode.load(Ordering::SeqCst);
+                        let (status, body) = match mode {
+                            0 => ("500 Internal Server Error", r#"{"error":"boom"}"#.to_string()),
+                            1 => ("200 OK", r#"{}"#.to_string()),
+                            _ => ("200 OK", r#"{"id":"att-123"}"#.to_string()),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("POST /v1/host-runtime/messages ") {
+                        if slow_msg.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        msg_calls.fetch_add(1, Ordering::SeqCst);
+                        let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                        if let Ok(v) = serde_json::from_str::<Value>(body_str) {
+                            *last_msg_body.lock().unwrap() = Some(v);
+                        }
+                        let body = json!({ "id": "smsg-m27-1" }).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let rt = HostRuntime::with_data_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+        rt.set_auth(HostAuthStore {
+            server_url: base.clone(),
+            host_id: Some("host-m27".into()),
+            host_token: Some("chost_m27".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("M27Host".into()),
+            account_user_id: None,
+        });
+
+        let reply = PendingReply {
+            id: "pr-m27-1".into(),
+            conversation_id: "conv-m27".into(),
+            source_client_msg_id: "cm-m27".into(),
+            reply_to_server_msg_id: Some("sm-m27".into()),
+            reply_client_msg_id: "rcm-m27".into(),
+            content: "here is report".into(),
+            attachment_path: Some(att_path.to_string_lossy().into_owned()),
+            attachment_name: Some("report.txt".into()),
+            attachment_mime: Some("text/plain".into()),
+            status: "ready".into(),
+            error_text: None,
+            attempts: 0,
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        rt.store.insert_pending_reply(&reply).unwrap();
+
+        // /files returns 500 -> /messages NOT called, status stays "ready"
+        rt.sync_pending_reply(reply.clone()).await;
+        assert_eq!(msg_calls.load(Ordering::SeqCst), 0);
+        let ready = rt.store.list_pending_replies_by_status(Some("ready")).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].attempts, 1);
+
+        // /files returns 200 {} (missing id) -> /messages NOT called, status stays "ready"
+        files_mode.store(1, Ordering::SeqCst);
+        rt.sync_pending_reply(ready[0].clone()).await;
+        assert_eq!(msg_calls.load(Ordering::SeqCst), 0);
+        let ready2 = rt.store.list_pending_replies_by_status(Some("ready")).unwrap();
+        assert_eq!(ready2.len(), 1);
+        assert_eq!(ready2[0].attempts, 2);
+
+        // /files returns 200 {"id":"att-123"} -> concurrent syncs only send once with attachment_id!
+        files_mode.store(2, Ordering::SeqCst);
+        slow_msg.store(true, Ordering::SeqCst);
+        let r_a = rt.clone();
+        let r_b = rt.clone();
+        let rep_a = ready2[0].clone();
+        let rep_b = ready2[0].clone();
+        let ((), ()) = tokio::join!(
+            r_a.sync_pending_reply(rep_a),
+            r_b.sync_pending_reply(rep_b)
+        );
+        assert_eq!(msg_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            last_msg_body.lock().unwrap().as_ref().unwrap()["attachment_id"],
+            "att-123"
+        );
+        assert!(rt
+            .store
+            .list_pending_replies_by_status(Some("ready"))
+            .unwrap()
+            .is_empty());
+
+        // Missing local attachment -> marked "local_only", /messages NOT called
+        let missing_reply = PendingReply {
+            id: "pr-m27-missing".into(),
+            conversation_id: "conv-m27".into(),
+            source_client_msg_id: "cm-m27-2".into(),
+            reply_to_server_msg_id: Some("sm-m27-2".into()),
+            reply_client_msg_id: "rcm-m27-2".into(),
+            content: "missing file".into(),
+            attachment_path: Some(dir.path().join("does-not-exist.txt").to_string_lossy().into_owned()),
+            attachment_name: Some("does-not-exist.txt".into()),
+            attachment_mime: Some("text/plain".into()),
+            status: "ready".into(),
+            error_text: None,
+            attempts: 0,
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        rt.store.insert_pending_reply(&missing_reply).unwrap();
+        rt.sync_pending_reply(missing_reply).await;
+        assert_eq!(msg_calls.load(Ordering::SeqCst), 1);
+        let local_only = rt
+            .store
+            .list_pending_replies_by_status(Some("local_only"))
+            .unwrap();
+        assert_eq!(local_only.len(), 1);
+        assert_eq!(local_only[0].id, "pr-m27-missing");
+
+        srv.abort();
+        rt.shutdown_all().await;
+    }
+
+    #[test]
+    fn l14_pa_session_locks_evicts_dropped_keys() {
+        let dir = tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+
+        let l1 = rt.acquire_pa_session_mutex("sess-1");
+        let l2 = rt.acquire_pa_session_mutex("sess-2");
+        assert_eq!(rt.pa_session_locks.lock().unwrap().len(), 2);
+
+        let l2_again = rt.acquire_pa_session_mutex("sess-2");
+        assert!(Arc::ptr_eq(&l2, &l2_again));
+        drop(l2_again);
+
+        drop(l1);
+        let _l3 = rt.acquire_pa_session_mutex("sess-3");
+        let map = rt.pa_session_locks.lock().unwrap();
+        assert!(!map.contains_key("sess-1"));
+        assert!(map.contains_key("sess-2"));
+        assert!(map.contains_key("sess-3"));
+        assert_eq!(map.len(), 2);
     }
 }

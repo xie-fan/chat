@@ -64,13 +64,52 @@ impl HostAuthStore {
     }
 
     pub fn save_to(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        use std::io::Write;
+
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("创建凭据目录失败：{e}"))?;
-            set_private_mode(parent, 0o700);
-        }
+        let parent = resolve_save_parent(path);
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建凭据目录失败：{e}"))?;
+        set_private_mode(parent, 0o700);
+
         let data = serde_json::to_vec_pretty(self).map_err(|e| format!("序列化凭据失败：{e}"))?;
-        std::fs::write(path, data).map_err(|e| format!("写入凭据失败：{e}"))?;
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("host-auth.json");
+        let tmp_name = format!(
+            ".{base_name}.tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let tmp_path = parent.join(tmp_name);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("创建临时凭据文件失败：{e}"))?;
+
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(&data)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入凭据失败：{e}"));
+        }
+
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("替换凭据文件失败：{e}"));
+        }
         set_private_mode(path, 0o600);
         Ok(())
     }
@@ -295,6 +334,12 @@ fn req_err(error: reqwest::Error) -> String {
     format!("网络请求失败：{error}")
 }
 
+fn resolve_save_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn set_private_mode(_path: &Path, _mode: u32) {
     #[cfg(unix)]
     {
@@ -337,5 +382,61 @@ mod tests {
     fn rejects_non_loopback_plain_http() {
         assert!(HostAuthStore::validate_server_url("http://example.com").is_err());
         assert!(HostAuthStore::validate_server_url("http://localhost:3000").is_ok());
+    }
+
+    #[test]
+    fn l14_save_to_atomic_overwrite_parent_resolution_and_private_mode() {
+        assert_eq!(resolve_save_parent(Path::new("host-auth.json")), Path::new("."));
+        assert_eq!(
+            resolve_save_parent(Path::new("sub/host-auth.json")),
+            Path::new("sub")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested_dir = dir.path().join("creds");
+        let path = nested_dir.join("host-auth.json");
+        let store1 = HostAuthStore {
+            server_url: "https://chat.example".into(),
+            host_id: Some("h1".into()),
+            host_token: Some("t1".into()),
+            access_token: "a1".into(),
+            refresh_token: None,
+            host_name: Some("n1".into()),
+            account_user_id: Some("u1".into()),
+        };
+        store1.save_to(&path).unwrap();
+        assert_eq!(HostAuthStore::load_from(&path), Some(store1));
+
+        let store2 = HostAuthStore {
+            server_url: "https://chat.example".into(),
+            host_id: Some("h2".into()),
+            host_token: Some("t2".into()),
+            access_token: "a2".into(),
+            refresh_token: Some("r2".into()),
+            host_name: Some("n2".into()),
+            account_user_id: Some("u2".into()),
+        };
+        store2.save_to(&path).unwrap();
+        assert_eq!(HostAuthStore::load_from(&path), Some(store2));
+
+        let entries: Vec<_> = std::fs::read_dir(&nested_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["host-auth.json".to_string()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = std::fs::metadata(&nested_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
     }
 }

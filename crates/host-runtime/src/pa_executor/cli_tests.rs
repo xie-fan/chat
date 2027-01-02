@@ -82,11 +82,15 @@ fn collect_env_audit() -> (Vec<&'static str>, String) {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--fake-linger-child") {
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
     let exe_name = std::env::args()
         .next()
         .and_then(|p| PathBuf::from(p).file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
         .unwrap_or_default();
-    let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--version") {
         let home = PathBuf::from(
@@ -281,10 +285,29 @@ fn main() {
         sid.clone()
     };
 
+    if mode == "linger_child_stdout" {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Ok(child) = std::process::Command::new(exe)
+                .arg("--fake-linger-child")
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .spawn()
+            {
+                let _ = fs::write(home.join("linger_child_pid.txt"), child.id().to_string());
+            }
+        }
+    }
+
     match exe_name.as_str() {
         "codex" => {
             println!(r#"{{"type":"thread.started","thread_id":"{}"}}"#, json_escape(&out_sid));
             println!(r#"{{"type":"item.completed","item":{{"type":"reasoning","text":"SECRET_THINKING_CODEX"}}}}"#);
+            if mode == "large_output" {
+                let pad = "x".repeat(1024);
+                for _ in 0..4500 {
+                    println!(r#"{{"type":"item.completed","item":{{"type":"reasoning","text":"{pad}"}}}}"#);
+                }
+            }
             if mode == "empty_result" {
                 println!(r#"{{"type":"turn.completed","turn_id":"turn-empty"}}"#);
                 return;
@@ -305,6 +328,12 @@ fn main() {
                 json_escape(&out_sid),
                 json_escape(&cwd)
             );
+            if mode == "large_output" {
+                let pad = "x".repeat(1024);
+                for _ in 0..4500 {
+                    println!(r#"{{"type":"tool_execution_update","partialResult":"{pad}"}}"#);
+                }
+            }
             println!(
                 r#"{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"thinking","thinking":"SECRET_THINKING_PI"}},{{"type":"text","text":"{}"}}]}}}}"#,
                 json_escape(&reply)
@@ -315,6 +344,12 @@ fn main() {
         "dsh" => {
             println!(r#"{{"type":"session","sessionId":"{}"}}"#, json_escape(&out_sid));
             println!(r#"{{"type":"thinking","text":"SECRET_THINKING_DSH"}}"#);
+            if mode == "large_output" {
+                let pad = "x".repeat(1024);
+                for _ in 0..4500 {
+                    println!(r#"{{"type":"thinking","text":"{pad}"}}"#);
+                }
+            }
             if mode == "nonzero_completed" {
                 println!(
                     r#"{{"type":"final","sessionId":"{}","reason":{{"kind":"completed"}},"text":"{}"}}"#,
@@ -330,6 +365,24 @@ fn main() {
             );
         }
         "claude" => {
+            if mode == "large_output" {
+                use std::io::Write;
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(b"[");
+                let pad = "x".repeat(1024);
+                let item = format!(r#"{{"type":"assistant","text":"{pad}"}},"#);
+                for _ in 0..4500 {
+                    let _ = stdout.write_all(item.as_bytes());
+                }
+                let tail = format!(
+                    r#"{{"type":"result","session_id":"{}","subtype":"success","is_error":false,"result":"{}"}}]"#,
+                    json_escape(&out_sid),
+                    json_escape(&reply)
+                );
+                let _ = stdout.write_all(tail.as_bytes());
+                let _ = stdout.write_all(b"\n");
+                return;
+            }
             println!(
                 r#"{{"type":"result","session_id":"{}","subtype":"success","is_error":false,"result":"{}"}}"#,
                 json_escape(&out_sid),
@@ -338,6 +391,9 @@ fn main() {
         }
         _ => std::process::exit(2),
     }
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
 }
 "##;
 
@@ -1972,4 +2028,347 @@ async fn delivered_instruction_and_pa_upload_artifact_policy_enforced() {
     drain_handle.abort();
     srv.abort();
     rt.shutdown_all().await;
+}
+
+#[test]
+fn m25_append_generic_error_and_silent_exit_stay_cli_exit_nonzero() {
+    let wd = tempdir().unwrap();
+    let uid = "11111111-1111-4111-8111-111111111111";
+
+    for stderr in [
+        "Error: file not found in workspace",
+        "binary does not exist on PATH",
+        "",
+    ] {
+        let out = parse_cli_output("codex", "append", Some(uid), wd.path(), Some(1), "", stderr);
+        assert_eq!(
+            out,
+            CliParseOutcome::Failed {
+                reason_code: "cli_exit_nonzero",
+                summary: "codex 执行异常退出（退出码 1）".into(),
+                native_session_id: None,
+                not_started: false,
+            },
+            "stderr={stderr:?}"
+        );
+    }
+
+    for stderr in [
+        "session not found: 11111111-1111-4111-8111-111111111111",
+        "thread not found",
+        "no conversation found with that id",
+    ] {
+        let out = parse_cli_output("codex", "append", Some(uid), wd.path(), Some(1), "", stderr);
+        assert!(
+            matches!(
+                out,
+                CliParseOutcome::Failed {
+                    reason_code: "native_session_unavailable",
+                    not_started: true,
+                    ..
+                }
+            ),
+            "stderr={stderr:?}, got={out:?}"
+        );
+    }
+}
+
+#[test]
+fn l14_pi_retry_resets_transient_error_while_preserving_abort_without_agent_end_flag() {
+    let wd = tempdir().unwrap();
+    let uid = "22222222-2222-4222-8222-222222222222";
+
+    // 1. Retry with `turn_start` clears previous error and `turn_diag` (even if attempt 1 error had "401")
+    let stdout_retry_turn_start = format!(
+        "{{\"type\":\"session\",\"id\":\"{uid}\"}}\n\
+         {{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"error\",\"errorMessage\":\"401 unauthorized transient\"}}}}\n\
+         {{\"type\":\"agent_end\",\"willRetry\":true}}\n\
+         {{\"type\":\"turn_start\"}}\n\
+         {{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{{\"type\":\"text\",\"text\":\"ok-after-retry\"}}]}}}}\n\
+         {{\"type\":\"agent_end\",\"willRetry\":false}}\n"
+    );
+    assert_eq!(
+        parse_cli_output("pi", "create", None, wd.path(), Some(0), &stdout_retry_turn_start, ""),
+        CliParseOutcome::Completed {
+            native_session_id: uid.into(),
+            native_turn_id: None,
+            content: "ok-after-retry".into(),
+        }
+    );
+
+    // 2. Normal assistant `message_end` (`stopReason="stop"`) clears transient error even without `turn_start`
+    let stdout_retry_no_turn_start = format!(
+        "{{\"type\":\"session\",\"id\":\"{uid}\"}}\n\
+         {{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"error\",\"errorMessage\":\"rate limit\"}}}}\n\
+         {{\"type\":\"agent_end\",\"willRetry\":true}}\n\
+         {{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{{\"type\":\"text\",\"text\":\"ok-no-turn-start\"}}]}}}}\n\
+         {{\"type\":\"agent_end\",\"willRetry\":false}}\n"
+    );
+    assert_eq!(
+        parse_cli_output("pi", "create", None, wd.path(), Some(0), &stdout_retry_no_turn_start, ""),
+        CliParseOutcome::Completed {
+            native_session_id: uid.into(),
+            native_turn_id: None,
+            content: "ok-no-turn-start".into(),
+        }
+    );
+
+    // 3. `message_end(stopReason="aborted")` followed by `agent_end` omitting `"aborted": true` remains aborted
+    let stdout_aborted = format!(
+        "{{\"type\":\"session\",\"id\":\"{uid}\"}}\n\
+         {{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"aborted\",\"content\":[{{\"type\":\"text\",\"text\":\"partial\"}}]}}}}\n\
+         {{\"type\":\"agent_end\",\"willRetry\":false}}\n"
+    );
+    assert!(matches!(
+        parse_cli_output("pi", "create", None, wd.path(), Some(0), &stdout_aborted, ""),
+        CliParseOutcome::Failed {
+            reason_code: "cli_turn_aborted",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn m24_cli_exec_preserves_tail_frames_past_4mib_and_h17_h18_lingering_descendant() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("host-data");
+    let home_dir = dir.path().join("home");
+    let fake_bin = dir.path().join("fake-bin");
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    std::fs::create_dir_all(work_dir.join(".git")).unwrap();
+    install_fake_clis(&fake_bin, &["codex", "pi", "dsh", "claude"]);
+
+    let rt = HostRuntime::with_data_dir(
+        data_dir,
+        HostRuntimeOptions {
+            home_dir_override: Some(home_dir.clone()),
+            cli_search_paths_override: Some(vec![fake_bin.clone()]),
+            cli_timeout: Duration::from_secs(10),
+            ..HostRuntimeOptions::default()
+        },
+    )
+    .unwrap();
+    let auth = HostAuthStore {
+        server_url: "http://127.0.0.1:9".into(),
+        host_id: Some("host-m24".into()),
+        host_token: Some("chost_m24".into()),
+        access_token: String::new(),
+        refresh_token: None,
+        host_name: Some("M24Host".into()),
+        account_user_id: Some("owner-1".into()),
+    };
+    rt.set_auth(auth.clone());
+    let (tx, mut rx) = mpsc::channel(128);
+    let drain_handle = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    rt.handle_frame_for_test(
+        &json!({ "type": "host_ready", "host_id": "host-m24" }).to_string(),
+        &auth,
+        &tx,
+    )
+    .await;
+    rt.handle_frame_for_test(
+        &json!({
+            "type": "host_grants_sync",
+            "host_id": "host-m24",
+            "grants_version": 1,
+            "ttl_secs": 3600,
+            "grants": [{ "user_id": "owner-1", "role": "owner" }]
+        })
+        .to_string(),
+        &auth,
+        &tx,
+    )
+    .await;
+    let scope = PersonalAgentScope::new("http://127.0.0.1:9", "host-m24", "owner-1").unwrap();
+    rt.update_personal_agent_settings(
+        &scope,
+        PersonalAgentLocalSettingsPatch {
+            allowed_roots: Some(vec![work_dir.to_string_lossy().into_owned()]),
+            harnesses: Some(vec![
+                HarnessTogglePatch {
+                    id: "codex".into(),
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                HarnessTogglePatch {
+                    id: "pi".into(),
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                HarnessTogglePatch {
+                    id: "deepseek".into(),
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                HarnessTogglePatch {
+                    id: "claude".into(),
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. M-24: > 4.5 MiB stdout preserves head session ID + trailing completion frame for all 4 CLIs
+    std::fs::write(home_dir.join("fake_mode.txt"), "large_output").unwrap();
+    for (executor, bin_name) in [
+        ("codex", "codex"),
+        ("pi", "pi"),
+        ("deepseek", "dsh"),
+        ("claude", "claude"),
+    ] {
+        let task_id = Uuid::new_v4().to_string();
+        let op_id = Uuid::new_v4().to_string();
+        rt.handle_rpc(
+            "pa_op_submit",
+            json!({
+                "protocol": "personal_agent_v1",
+                "host_id": "host-m24",
+                "requester_user_id": "owner-1",
+                "grants_version": 1,
+                "task_id": task_id,
+                "operation_id": op_id,
+                "kind": "create",
+                "task_kind": "harness",
+                "executor": executor,
+                "work_dir": work_dir.to_string_lossy(),
+                "instruction": "emit >4.5MiB output"
+            }),
+        )
+        .await
+        .unwrap();
+        let st = wait_pa_status(
+            &rt,
+            json!({
+                "protocol": "personal_agent_v1",
+                "host_id": "host-m24",
+                "requester_user_id": "owner-1",
+                "grants_version": 1,
+                "task_id": task_id,
+                "operation_id": op_id
+            }),
+            &["completed"],
+        )
+        .await;
+        let sid = st["native_session_id"].as_str().unwrap();
+        assert!(is_valid_cli_session_id(executor, sid), "{executor}: {sid}");
+        let content = st["latest_event"]["content"].as_str().unwrap();
+        assert!(
+            content.contains(&format!("ok:{bin_name}:new")),
+            "{executor}: {content}"
+        );
+        assert_eq!(st["result"]["content_truncated"], true, "{executor}: {st}");
+    }
+
+    // 2. H-17 / H-18: Child exits 0 while lingering background descendant holds stdout pipe open ->
+    //    returns within ~2.5s (<< 30s child sleep), preserves full NDJSON output, and terminates group.
+    let _ = std::fs::remove_file(home_dir.join("sessions_codex.txt"));
+    std::fs::write(home_dir.join("fake_mode.txt"), "linger_child_stdout").unwrap();
+    let linger_task = Uuid::new_v4().to_string();
+    let linger_op = Uuid::new_v4().to_string();
+    let t0 = std::time::Instant::now();
+    rt.handle_rpc(
+        "pa_op_submit",
+        json!({
+            "protocol": "personal_agent_v1",
+            "host_id": "host-m24",
+            "requester_user_id": "owner-1",
+            "grants_version": 1,
+            "task_id": linger_task,
+            "operation_id": linger_op,
+            "kind": "create",
+            "task_kind": "harness",
+            "executor": "codex",
+            "work_dir": work_dir.to_string_lossy(),
+            "instruction": "spawn lingering stdout holder"
+        }),
+    )
+    .await
+    .unwrap();
+    let st_linger = wait_pa_status(
+        &rt,
+        json!({
+            "protocol": "personal_agent_v1",
+            "host_id": "host-m24",
+            "requester_user_id": "owner-1",
+            "grants_version": 1,
+            "task_id": linger_task,
+            "operation_id": linger_op
+        }),
+        &["completed"],
+    )
+    .await;
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "cli_exec must bound post-exit pipe drain instead of hanging on descendant: {elapsed:?}"
+    );
+    let linger_content = st_linger["latest_event"]["content"].as_str().unwrap();
+    assert!(
+        linger_content.contains("ok:codex:new"),
+        "accumulated stdout before drain timeout must be preserved: {linger_content}"
+    );
+    #[cfg(unix)]
+    if let Ok(pid_str) = std::fs::read_to_string(home_dir.join("linger_child_pid.txt")) {
+        if let Ok(pid) = pid_str.trim().parse::<u32>() {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            assert!(!alive, "lingering descendant pid {pid} should be killed");
+        }
+    }
+
+    drain_handle.abort();
+    rt.shutdown_all().await;
+}
+
+#[test]
+fn m24_bounded_stream_collector_handles_under_cap_multiline_and_single_huge_line_with_newline() {
+    use super::cli_exec::{BoundedStreamCollector, CLI_STDOUT_HEAD_CAP, CLI_STDOUT_TAIL_CAP};
+
+    assert_eq!(CLI_STDOUT_HEAD_CAP, 512 * 1024);
+    assert_eq!(CLI_STDOUT_TAIL_CAP, 3584 * 1024);
+
+    // 1. <= total_cap: exact bytes, truncated=false
+    let mut c1 = BoundedStreamCollector::new(16, 48);
+    c1.push(b"line1\nline2\n");
+    let (out1, trunc1) = c1.take_output(false);
+    assert_eq!(out1, "line1\nline2\n");
+    assert!(!trunc1);
+
+    // 2. > total_cap multiline: retains head line + complete tail line without splicing broken mid-line
+    let mut c2 = BoundedStreamCollector::new(20, 30);
+    c2.push(b"{\"head\":1}\n");
+    c2.push(b"middle-noise-line-1111111111111\n");
+    c2.push(b"middle-noise-line-2222222222222\n");
+    c2.push(b"{\"tail\":9}\n");
+    let (out2, trunc2) = c2.take_output(false);
+    assert!(trunc2);
+    assert!(out2.starts_with("{\"head\":1}\n"), "{out2:?}");
+    assert!(out2.ends_with("{\"tail\":9}\n"), "{out2:?}");
+    for line in out2.lines() {
+        assert!(
+            line == "{\"head\":1}" || line == "{\"tail\":9}",
+            "spliced partial line found: {line:?} in {out2:?}"
+        );
+    }
+
+    // 3. > total_cap single huge line ending with `\n`: must preserve trailing JSON before `\n`
+    let mut c3 = BoundedStreamCollector::new(20, 64);
+    let huge = format!("[{},{{\"type\":\"result\",\"result\":\"ok\"}}]\n", "\"x\"".repeat(100));
+    for chunk in huge.as_bytes().chunks(13) {
+        c3.push(chunk);
+    }
+    let (out3, trunc3) = c3.take_output(false);
+    assert!(trunc3);
+    assert!(
+        out3.ends_with("{\"type\":\"result\",\"result\":\"ok\"}]\n"),
+        "single huge line ending with newline must not be wiped by snap: {out3:?}"
+    );
 }

@@ -213,7 +213,7 @@ pub(super) fn parse_pi_output(
     let mut last_will_retry = false;
     let mut saw_agent_settled = false;
     let mut settled_aborted = false;
-    let mut diag = String::from(stderr_internal);
+    let mut turn_diag = String::new();
 
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -227,6 +227,13 @@ pub(super) fn parse_pi_output(
             continue;
         };
         match ev_type {
+            "turn_start" | "agent_start" => {
+                assistant_error = false;
+                aborted = false;
+                settled_aborted = false;
+                last_will_retry = false;
+                turn_diag.clear();
+            }
             "session" => {
                 if let Some(id) = v
                     .get("id")
@@ -262,9 +269,13 @@ pub(super) fn parse_pi_output(
                             Some("error") => {
                                 assistant_error = true;
                                 if let Some(em) = msg.get("errorMessage").and_then(Value::as_str) {
-                                    diag.push('\n');
-                                    diag.push_str(em);
+                                    turn_diag.push('\n');
+                                    turn_diag.push_str(em);
                                 }
+                            }
+                            Some("stop" | "length" | "toolUse") | None => {
+                                assistant_error = false;
+                                aborted = false;
                             }
                             _ => {}
                         }
@@ -303,8 +314,8 @@ pub(super) fn parse_pi_output(
                     .and_then(Value::as_str)
                     .or_else(|| v.get("error").and_then(Value::as_str))
                 {
-                    diag.push('\n');
-                    diag.push_str(em);
+                    turn_diag.push('\n');
+                    turn_diag.push_str(em);
                 }
             }
             _ => {}
@@ -330,6 +341,8 @@ pub(super) fn parse_pi_output(
             };
         }
     }
+
+    let diag = format!("{stderr_internal}\n{turn_diag}");
 
     if exit_code != Some(0) {
         let (code, summary, not_started) =
@@ -636,6 +649,28 @@ fn parse_claude_json_object(stdout: &str) -> Option<Value> {
         if let Ok(v) = serde_json::from_str::<Value>(l) {
             if v.get("type").and_then(Value::as_str) == Some("result") {
                 return Some(v);
+            }
+        }
+    }
+    // Fallback for a single-line JSON array truncated at the 4 MiB head boundary:
+    // scan backward for trailing `"type":"result"` JSON objects inside the preserved tail.
+    for (type_idx, _) in trimmed.rmatch_indices("\"type\"").take(32) {
+        let after_type = trimmed[type_idx + "\"type\"".len()..].trim_start();
+        let Some(after_colon) = after_type.strip_prefix(':') else {
+            continue;
+        };
+        if !after_colon.trim_start().starts_with("\"result\"") {
+            continue;
+        }
+        for (brace_idx, _) in trimmed[..type_idx].rmatch_indices('{').take(512) {
+            let mut de =
+                serde_json::Deserializer::from_str(&trimmed[brace_idx..]).into_iter::<Value>();
+            if let Some(Ok(v)) = de.next() {
+                if brace_idx + de.byte_offset() > type_idx
+                    && v.get("type").and_then(Value::as_str) == Some("result")
+                {
+                    return Some(v);
+                }
             }
         }
     }

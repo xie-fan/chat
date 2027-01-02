@@ -1313,9 +1313,14 @@ pub(crate) async fn exec_run_command_cancellable(
         .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS)
         .clamp(1, MAX_CMD_TIMEOUT_SECS);
 
+    let wrapped_command;
     let mut cmd = if cfg!(windows) {
+        wrapped_command = format!(
+            "try {{ [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) }} catch {{}};\n$OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n{command}"
+        );
         let mut c = tokio::process::Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped_command]);
+        c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1344,7 +1349,7 @@ pub(crate) async fn exec_run_command_cancellable(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let job = ProcessJobGuard::new().ok();
+    let mut job = ProcessJobGuard::new().ok();
     let mut child = cmd
         .spawn()
         .map_err(|e| (500, json!({ "error": format!("启动命令失败：{e}") })))?;
@@ -1352,28 +1357,35 @@ pub(crate) async fn exec_run_command_cancellable(
         let _ = j.assign_pid(pid);
     }
 
-    let mut stdout_task = tokio::spawn(read_capped(child.stdout.take(), MAX_CMD_OUTPUT_BYTES));
-    let mut stderr_task = tokio::spawn(read_capped(child.stderr.take(), MAX_CMD_OUTPUT_BYTES));
+    let (stdout_cap, mut stdout_task) =
+        spawn_pipe_reader(child.stdout.take(), MAX_CMD_OUTPUT_BYTES);
+    let (stderr_cap, mut stderr_task) =
+        spawn_pipe_reader(child.stderr.take(), MAX_CMD_OUTPUT_BYTES);
 
     let sleep_timeout = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs));
     tokio::pin!(sleep_timeout);
 
     let (canceled, timed_out, exit_code) = tokio::select! {
+        biased;
+        _ = wait_for_cancel(&mut cancel_rx) => {
+            let _ = child.kill().await;
+            if let Some(j) = job.take() {
+                j.terminate_async().await;
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
+            (true, false, None)
+        },
         res = child.wait() => match res {
             Ok(status) => (false, false, status.code()),
             Err(e) => return Err((500, json!({ "error": format!("等待命令退出失败：{e}") }))),
         },
         _ = &mut sleep_timeout => {
             let _ = child.kill().await;
-            drop(job);
+            if let Some(j) = job.take() {
+                j.terminate_async().await;
+            }
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
             (false, true, None)
-        },
-        _ = wait_for_cancel(&mut cancel_rx) => {
-            let _ = child.kill().await;
-            drop(job);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
-            (true, false, None)
         },
     };
 
@@ -1383,28 +1395,18 @@ pub(crate) async fn exec_run_command_cancellable(
         return Ok(RunCommandOutcome::Canceled);
     }
 
-    let (stdout, stdout_truncated) = if timed_out {
-        match tokio::time::timeout(std::time::Duration::from_millis(500), &mut stdout_task).await {
-            Ok(Ok(v)) => v,
-            _ => {
-                stdout_task.abort();
-                (String::new(), false)
-            }
-        }
-    } else {
-        stdout_task.await.unwrap_or_default()
-    };
-    let (stderr, stderr_truncated) = if timed_out {
-        match tokio::time::timeout(std::time::Duration::from_millis(500), &mut stderr_task).await {
-            Ok(Ok(v)) => v,
-            _ => {
-                stderr_task.abort();
-                (String::new(), false)
-            }
-        }
-    } else {
-        stderr_task.await.unwrap_or_default()
-    };
+    let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    let _ = tokio::time::timeout_at(drain_deadline, async {
+        let _ = tokio::join!(&mut stdout_task, &mut stderr_task);
+    })
+    .await;
+
+    let (stdout, stdout_truncated) = finalize_pipe_capture(&mut stdout_task, &stdout_cap).await;
+    let (stderr, stderr_truncated) = finalize_pipe_capture(&mut stderr_task, &stderr_cap).await;
+
+    if let Some(j) = job.take() {
+        j.terminate_async().await;
+    }
 
     Ok(RunCommandOutcome::Completed(json!({
         "exit_code": exit_code,
@@ -1496,34 +1498,151 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
     (s[..end].to_string(), true)
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+#[derive(Default)]
+struct PipeCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+    eof: bool,
+}
+
+fn spawn_pipe_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     pipe: Option<R>,
     max_bytes: usize,
-) -> (String, bool) {
+) -> (Arc<Mutex<PipeCapture>>, tokio::task::JoinHandle<()>) {
+    let capture = Arc::new(Mutex::new(PipeCapture::default()));
     let Some(mut r) = pipe else {
-        return (String::new(), false);
+        capture.lock().unwrap().eof = true;
+        let handle = tokio::spawn(async {});
+        return (capture, handle);
     };
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let mut truncated = false;
-    loop {
-        match r.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < max_bytes {
-                    let take = n.min(max_bytes - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
+    let cap_clone = capture.clone();
+    let handle = tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match r.read(&mut chunk).await {
+                Ok(0) | Err(_) => {
+                    if let Ok(mut guard) = cap_clone.lock() {
+                        guard.eof = true;
                     }
-                } else {
-                    truncated = true;
+                    break;
+                }
+                Ok(n) => {
+                    if let Ok(mut guard) = cap_clone.lock() {
+                        if guard.bytes.len() < max_bytes {
+                            let take = n.min(max_bytes - guard.bytes.len());
+                            guard.bytes.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                guard.truncated = true;
+                            }
+                        } else {
+                            guard.truncated = true;
+                        }
+                    }
                 }
             }
-            Err(_) => break,
+        }
+    });
+    (capture, handle)
+}
+
+async fn finalize_pipe_capture(
+    task: &mut tokio::task::JoinHandle<()>,
+    capture: &Arc<Mutex<PipeCapture>>,
+) -> (String, bool) {
+    if !task.is_finished() {
+        task.abort();
+        let _ = task.await;
+    }
+    let guard = capture.lock().unwrap();
+    let truncated = guard.truncated || !guard.eof;
+    let text = decode_command_output(&guard.bytes, truncated);
+    (text, truncated)
+}
+
+#[cfg(windows)]
+mod windows_encoding {
+    pub const CP_ACP: u32 = 0;
+    pub const CP_OEMCP: u32 = 1;
+    pub const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+        #[cfg(test)]
+        pub fn GetACP() -> u32;
+    }
+
+    pub fn decode_codepage(bytes: &[u8], code_page: u32, flags: u32) -> Option<String> {
+        if bytes.is_empty() {
+            return Some(String::new());
+        }
+        let in_len = i32::try_from(bytes.len()).ok()?;
+        let wide_len = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                flags,
+                bytes.as_ptr(),
+                in_len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if wide_len <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; wide_len as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                flags,
+                bytes.as_ptr(),
+                in_len,
+                wide.as_mut_ptr(),
+                wide_len,
+            )
+        };
+        if written <= 0 {
+            return None;
+        }
+        wide.truncate(written as usize);
+        String::from_utf16(&wide).ok()
+    }
+
+    pub fn decode_acp_or_oem(bytes: &[u8]) -> Option<String> {
+        decode_codepage(bytes, CP_ACP, MB_ERR_INVALID_CHARS)
+            .or_else(|| decode_codepage(bytes, CP_OEMCP, MB_ERR_INVALID_CHARS))
+            .or_else(|| decode_codepage(bytes, CP_ACP, 0))
+    }
+}
+
+fn decode_command_output(buf: &[u8], truncated: bool) -> String {
+    if buf.is_empty() {
+        return String::new();
+    }
+    match std::str::from_utf8(buf) {
+        Ok(s) => s.to_owned(),
+        Err(e) => {
+            if truncated && e.error_len().is_none() {
+                if let Ok(s) = std::str::from_utf8(&buf[..e.valid_up_to()]) {
+                    return s.to_owned();
+                }
+            }
+            #[cfg(windows)]
+            {
+                if let Some(s) = windows_encoding::decode_acp_or_oem(buf) {
+                    return s;
+                }
+            }
+            String::from_utf8_lossy(buf).into_owned()
         }
     }
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 
 #[cfg(test)]
@@ -1926,5 +2045,138 @@ mod tests {
                 let _ = std::fs::remove_dir(&junc_link);
             }
         }
+    }
+
+    #[test]
+    fn decode_command_output_handles_truncated_utf8_and_windows_codepage() {
+        // Truncated multi-byte UTF-8 sequence at cap boundary must trim cleanly without replacement char.
+        let utf8_bytes = "中文测试".as_bytes();
+        // 3 bytes ("中") + 2 bytes of "文"
+        let partial_utf8 = &utf8_bytes[..5];
+        assert_eq!(decode_command_output(partial_utf8, true), "中");
+
+        // GBK / CP936 bytes for "中文"
+        let gbk_bytes = [0xD6, 0xD0, 0xCE, 0xC4];
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                windows_encoding::decode_codepage(
+                    &gbk_bytes,
+                    936,
+                    windows_encoding::MB_ERR_INVALID_CHARS
+                ),
+                Some("中文".to_string())
+            );
+            let decoded = decode_command_output(&gbk_bytes, false);
+            assert!(
+                !decoded.contains('\u{FFFD}'),
+                "Windows ACP decoding should not emit U+FFFD: {decoded:?}"
+            );
+            if unsafe { windows_encoding::GetACP() } == 936 {
+                assert_eq!(decoded, "中文");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_command_bounded_drain_preserves_partial_output_and_avoids_hang() {
+        let dir = tempdir().unwrap();
+        let policy = LocalToolPolicy {
+            authorized_roots: Some(vec![dir.path().canonicalize().unwrap()]),
+            ..Default::default()
+        };
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        // 1. Background child holding stdout open past 500ms drain grace while parent exits 0.
+        let cmd_lingering = if cfg!(windows) {
+            "Write-Output 'hello-partial'; Start-Process -NoNewWindow -FilePath cmd -ArgumentList '/c','ping -n 10 127.0.0.1 >nul'"
+        } else {
+            "printf 'hello-partial\\n'; (sleep 10) </dev/null 2>/dev/null &"
+        };
+        let started = std::time::Instant::now();
+        let res = exec_run_command(
+            &json!({ "command": cmd_lingering, "cwd": cwd, "timeout_secs": 10 }),
+            &policy,
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "run_command hung waiting on lingering stdout: {elapsed:?}"
+        );
+        assert_eq!(res["exit_code"].as_i64(), Some(0));
+        assert!(
+            res["stdout"].as_str().unwrap_or("").contains("hello-partial"),
+            "partial stdout lost on lingering pipe: {res}"
+        );
+
+        // 2. Command timeout preserves already-emitted partial stdout.
+        let cmd_timeout = if cfg!(windows) {
+            "Write-Output 'before-timeout'; [Console]::Out.Flush(); Start-Sleep -Seconds 10"
+        } else {
+            "printf 'before-timeout\\n'; sleep 10"
+        };
+        let res = exec_run_command(
+            &json!({ "command": cmd_timeout, "cwd": dir.path().to_string_lossy(), "timeout_secs": 1 }),
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["timed_out"].as_bool(), Some(true));
+        assert!(
+            res["stdout"].as_str().unwrap_or("").contains("before-timeout"),
+            "partial stdout lost on timeout: {res}"
+        );
+
+        // 3. Cancellation terminates command promptly and returns Canceled.
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cmd_cancel = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let cancel_started = std::time::Instant::now();
+        let outcome = exec_run_command_cancellable(
+            &json!({ "command": cmd_cancel, "cwd": dir.path().to_string_lossy(), "timeout_secs": 30 }),
+            &policy,
+            cancel_rx,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, RunCommandOutcome::Canceled));
+        assert!(
+            cancel_started.elapsed() < std::time::Duration::from_secs(4),
+            "cancel took too long"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_command_windows_powershell_outputs_utf8_chinese() {
+        let dir = tempdir().unwrap();
+        let policy = LocalToolPolicy {
+            authorized_roots: Some(vec![dir.path().canonicalize().unwrap()]),
+            ..Default::default()
+        };
+        let res = exec_run_command(
+            &json!({
+                "command": "Write-Output '中文测试'",
+                "cwd": dir.path().to_string_lossy(),
+                "timeout_secs": 10,
+            }),
+            &policy,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["exit_code"].as_i64(), Some(0));
+        assert!(
+            res["stdout"].as_str().unwrap_or("").contains("中文测试"),
+            "PowerShell UTF-8 output garbled: {res}"
+        );
     }
 }

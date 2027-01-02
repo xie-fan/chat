@@ -1346,6 +1346,17 @@ impl HostRuntime {
             }
         };
 
+        let key = op_runtime_key(&scope, &operation_id);
+        let (cancel_tx, cancel_rx) = watch::channel(pre_op.cancel_requested);
+        self.running_pa_ops
+            .lock()
+            .unwrap()
+            .insert(key.clone(), cancel_tx.clone());
+        let _guard = RunningOpGuard {
+            rt: self.clone(),
+            key,
+        };
+
         let Some(op) = self
             .store
             .pa_claim_for_execution(&scope, &operation_id)
@@ -1355,22 +1366,26 @@ impl HostRuntime {
             return;
         };
 
-        let key = op_runtime_key(&scope, &operation_id);
-        let (cancel_tx, cancel_rx) = watch::channel(op.cancel_requested);
-        self.running_pa_ops
-            .lock()
-            .unwrap()
-            .insert(key.clone(), cancel_tx.clone());
-        let _guard = RunningOpGuard {
-            rt: self.clone(),
-            key,
-        };
         if let Ok(Some((latest, _))) = self.store.pa_get_operation(&scope, &operation_id) {
             if latest.cancel_requested {
                 let _ = cancel_tx.send(true);
             }
         }
 
+        self.execute_claimed_pa_operation(&scope, &op, &settings, cancel_rx)
+            .await;
+
+        self.flush_pa_outbox().await;
+    }
+
+    async fn execute_claimed_pa_operation(
+        &self,
+        scope: &PersonalAgentScope,
+        op: &PaOperationRow,
+        settings: &PersonalAgentLocalSettings,
+        cancel_rx: watch::Receiver<bool>,
+    ) {
+        let operation_id = &op.operation_id;
         let req_val: Value = serde_json::from_str(&op.request_json).unwrap_or_else(|_| json!({}));
         let op_params = req_val.get("params").cloned().unwrap_or_else(|| json!({}));
         let skip_if_unchanged = req_val
@@ -1380,86 +1395,114 @@ impl HostRuntime {
 
         match op.task_kind.as_str() {
             "local_tool" => {
-                let policy = self.build_local_tool_policy(&settings);
+                let policy = self.build_local_tool_policy(settings);
                 match op.executor.as_str() {
                     "list_dir" | "read_file" | "write_file" => {
-                        let executor = op.executor.clone();
-                        let res = tokio::task::spawn_blocking(move || match executor.as_str() {
-                            "list_dir" => tools::exec_list_dir(&op_params, &policy),
-                            "read_file" => tools::exec_read_file(&op_params, &policy),
-                            "write_file" => tools::exec_write_file_with_options(
-                                &op_params,
-                                &policy,
-                                skip_if_unchanged,
-                            ),
-                            _ => Err((400, json!({ "error": "unsupported tool" }))),
-                        })
-                        .await;
-                        match res {
-                            Ok(Ok(result)) => {
-                                let formatted = format_local_tool_outcome(&op.executor, &result);
-                                let result_str =
-                                    serde_json::to_string(&formatted.compact_result).ok();
-                                let ev = build_outbox_event(
-                                    &scope,
-                                    &op,
-                                    formatted.final_status,
-                                    &formatted.summary,
-                                    &formatted.content,
-                                    formatted.payload,
-                                );
-                                let _ = self.store.pa_finish_operation_with_event(
-                                    &scope,
-                                    &operation_id,
-                                    formatted.final_status,
-                                    Some(&formatted.summary),
-                                    result_str.as_deref(),
-                                    formatted.error_code.as_deref(),
-                                    formatted.error_message.as_deref(),
-                                    &ev,
-                                );
-                            }
-                            Ok(Err((_, err_val))) => {
-                                let (code, msg) = format_tool_error(&err_val);
-                                let ev = build_outbox_event(
-                                    &scope,
-                                    &op,
-                                    "failed",
-                                    &msg,
-                                    "",
-                                    json!({ "tool": op.executor, "error_code": code, "error": msg }),
-                                );
-                                let _ = self.store.pa_finish_operation_with_event(
-                                    &scope,
-                                    &operation_id,
-                                    "failed",
-                                    Some(&msg),
-                                    None,
-                                    Some(&code),
-                                    Some(&msg),
-                                    &ev,
-                                );
-                            }
-                            Err(join_err) => {
-                                let msg = format!("本机工具线程异常：{join_err}");
-                                let ev = build_outbox_event(
-                                    &scope,
-                                    &op,
-                                    "failed",
-                                    &msg,
-                                    "",
-                                    json!({ "tool": op.executor, "error_code": "worker_panicked", "error": msg }),
-                                );
-                                let _ = self.store.pa_finish_operation_with_event(
-                                    &scope,
-                                    &operation_id,
-                                    "failed",
-                                    Some(&msg),
-                                    None,
-                                    Some("worker_panicked"),
-                                    Some(&msg),
-                                    &ev,
-                                );
+                        if *cancel_rx.borrow() {
+                            let summary = "操作在执行前已取消".to_string();
+                            let ev = build_outbox_event(
+                                scope,
+                                op,
+                                "canceled",
+                                &summary,
+                                "",
+                                json!({
+                                    "tool": op.executor,
+                                    "stopped": true,
+                                    "canceled_before_start": true,
+                                }),
+                            );
+                            let _ = self.store.pa_finish_operation_with_event(
+                                scope,
+                                operation_id,
+                                "canceled",
+                                Some(&summary),
+                                None,
+                                None,
+                                None,
+                                &ev,
+                            );
+                        } else {
+                            let executor = op.executor.clone();
+                            let res =
+                                tokio::task::spawn_blocking(move || match executor.as_str() {
+                                    "list_dir" => tools::exec_list_dir(&op_params, &policy),
+                                    "read_file" => tools::exec_read_file(&op_params, &policy),
+                                    "write_file" => tools::exec_write_file_with_options(
+                                        &op_params,
+                                        &policy,
+                                        skip_if_unchanged,
+                                    ),
+                                    _ => Err((400, json!({ "error": "unsupported tool" }))),
+                                })
+                                .await;
+                            match res {
+                                Ok(Ok(result)) => {
+                                    let formatted =
+                                        format_local_tool_outcome(&op.executor, &result);
+                                    let result_str =
+                                        serde_json::to_string(&formatted.compact_result).ok();
+                                    let ev = build_outbox_event(
+                                        scope,
+                                        op,
+                                        formatted.final_status,
+                                        &formatted.summary,
+                                        &formatted.content,
+                                        formatted.payload,
+                                    );
+                                    let _ = self.store.pa_finish_operation_with_event(
+                                        scope,
+                                        operation_id,
+                                        formatted.final_status,
+                                        Some(&formatted.summary),
+                                        result_str.as_deref(),
+                                        formatted.error_code.as_deref(),
+                                        formatted.error_message.as_deref(),
+                                        &ev,
+                                    );
+                                }
+                                Ok(Err((_, err_val))) => {
+                                    let (code, msg) = format_tool_error(&err_val);
+                                    let ev = build_outbox_event(
+                                        scope,
+                                        op,
+                                        "failed",
+                                        &msg,
+                                        "",
+                                        json!({ "tool": op.executor, "error_code": code, "error": msg }),
+                                    );
+                                    let _ = self.store.pa_finish_operation_with_event(
+                                        scope,
+                                        operation_id,
+                                        "failed",
+                                        Some(&msg),
+                                        None,
+                                        Some(&code),
+                                        Some(&msg),
+                                        &ev,
+                                    );
+                                }
+                                Err(join_err) => {
+                                    let msg = format!("本机工具线程异常：{join_err}");
+                                    let ev = build_outbox_event(
+                                        scope,
+                                        op,
+                                        "failed",
+                                        &msg,
+                                        "",
+                                        json!({ "tool": op.executor, "error_code": "worker_panicked", "error": msg }),
+                                    );
+                                    let _ = self.store.pa_finish_operation_with_event(
+                                        scope,
+                                        operation_id,
+                                        "failed",
+                                        Some(&msg),
+                                        None,
+                                        Some("worker_panicked"),
+                                        Some(&msg),
+                                        &ev,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1472,16 +1515,16 @@ impl HostRuntime {
                                 let result_str =
                                     serde_json::to_string(&formatted.compact_result).ok();
                                 let ev = build_outbox_event(
-                                    &scope,
-                                    &op,
+                                    scope,
+                                    op,
                                     formatted.final_status,
                                     &formatted.summary,
                                     &formatted.content,
                                     formatted.payload,
                                 );
                                 let _ = self.store.pa_finish_operation_with_event(
-                                    &scope,
-                                    &operation_id,
+                                    scope,
+                                    operation_id,
                                     formatted.final_status,
                                     Some(&formatted.summary),
                                     result_str.as_deref(),
@@ -1493,16 +1536,16 @@ impl HostRuntime {
                             Ok(RunCommandOutcome::Canceled) => {
                                 let summary = "命令已被中止（进程树已终止）".to_string();
                                 let ev = build_outbox_event(
-                                    &scope,
-                                    &op,
+                                    scope,
+                                    op,
                                     "canceled",
                                     &summary,
                                     "",
                                     json!({ "tool": "run_command", "stopped": true }),
                                 );
                                 let _ = self.store.pa_finish_operation_with_event(
-                                    &scope,
-                                    &operation_id,
+                                    scope,
+                                    operation_id,
                                     "canceled",
                                     Some(&summary),
                                     None,
@@ -1514,16 +1557,16 @@ impl HostRuntime {
                             Err((_, err_val)) => {
                                 let (code, msg) = format_tool_error(&err_val);
                                 let ev = build_outbox_event(
-                                    &scope,
-                                    &op,
+                                    scope,
+                                    op,
                                     "failed",
                                     &msg,
                                     "",
                                     json!({ "tool": "run_command", "error_code": code, "error": msg }),
                                 );
                                 let _ = self.store.pa_finish_operation_with_event(
-                                    &scope,
-                                    &operation_id,
+                                    scope,
+                                    operation_id,
                                     "failed",
                                     Some(&msg),
                                     None,
@@ -1537,16 +1580,16 @@ impl HostRuntime {
                     _ => {
                         let msg = format!("不支持的本机工具：{}", op.executor);
                         let ev = build_outbox_event(
-                            &scope,
-                            &op,
+                            scope,
+                            op,
                             "failed",
                             &msg,
                             "",
                             json!({ "error_code": "unsupported_local_tool", "error": msg }),
                         );
                         let _ = self.store.pa_finish_operation_with_event(
-                            &scope,
-                            &operation_id,
+                            scope,
+                            operation_id,
                             "failed",
                             Some(&msg),
                             None,
@@ -1559,10 +1602,10 @@ impl HostRuntime {
             }
             "harness" => {
                 if op.executor == "antigravity" {
-                    self.execute_antigravity_operation(&scope, &op, &req_val, &settings, cancel_rx)
+                    self.execute_antigravity_operation(scope, op, &req_val, settings, cancel_rx)
                         .await;
                 } else if cli_resolve::is_cli_harness(&op.executor) {
-                    self.execute_cli_harness_operation(&scope, &op, &req_val, &settings, cancel_rx)
+                    self.execute_cli_harness_operation(scope, op, &req_val, settings, cancel_rx)
                         .await;
                 } else {
                     let summary = format!(
@@ -1580,10 +1623,10 @@ impl HostRuntime {
                         MAX_PA_PAYLOAD_BYTES,
                     );
                     let result_str = serde_json::to_string(&payload).ok();
-                    let ev = build_outbox_event(&scope, &op, "failed", &summary, &summary, payload);
+                    let ev = build_outbox_event(scope, op, "failed", &summary, &summary, payload);
                     let _ = self.store.pa_finish_operation_with_event(
-                        &scope,
-                        &operation_id,
+                        scope,
+                        operation_id,
                         "failed",
                         Some(&summary),
                         result_str.as_deref(),
@@ -1595,11 +1638,18 @@ impl HostRuntime {
             }
             _ => {}
         }
-
-        self.flush_pa_outbox().await;
     }
 
     pub async fn flush_pa_outbox(&self) {
+        self.flush_pa_outbox_inner(false).await;
+    }
+
+    pub async fn flush_pa_outbox_due(&self) {
+        self.flush_pa_outbox_inner(true).await;
+    }
+
+    async fn flush_pa_outbox_inner(&self, due_only: bool) {
+        let _flush_guard = self.pa_outbox_flush_lock.lock().await;
         let Some(auth) = self.current_auth() else {
             return;
         };
@@ -1615,13 +1665,23 @@ impl HostRuntime {
         let Some(out_tx) = self.live_out_tx_clone() else {
             return;
         };
-        let Ok(events) = self
-            .store
-            .pa_list_pending_outbox(&auth.server_url, &host_id, 64)
-        else {
+        let events = if due_only {
+            self.store
+                .pa_list_due_outbox(&auth.server_url, &host_id, 64)
+        } else {
+            self.store
+                .pa_list_pending_outbox_prioritized(&auth.server_url, &host_id, 64)
+        };
+        let Ok(events) = events else {
             return;
         };
         for ev in events {
+            let Some(cur_tx) = self.live_out_tx_clone() else {
+                break;
+            };
+            if !out_tx.same_channel(&cur_tx) {
+                break;
+            }
             let norm = normalize_outbox_event(&ev);
             let frame = json!({
                 "type": "pa_task_event",
@@ -3250,6 +3310,555 @@ mod tests {
             .await
             .unwrap_err();
         assert!(revoked_exec.starts_with("unauthorized_host_role:"), "{revoked_exec}");
+
+        att_release.notify_waiters();
+        att_srv.abort();
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn m27_outbox_due_backoff_prioritization_and_reset() {
+        let (_dir, rt, auth, _sandbox, _rx) = setup_runtime().await;
+        let scope = PersonalAgentScope::new(&auth.server_url, "host-pa-exec", "owner-1").unwrap();
+        let now = Utc::now();
+
+        let insert_ev = |idx: usize, attempts: i64, last_sent_at: Option<String>, created_at: String| {
+            let task_id = Uuid::new_v4().to_string();
+            let op_id = Uuid::new_v4().to_string();
+            let req = json!({ "task_id": task_id, "idx": idx });
+            rt.store
+                .pa_submit_operation(
+                    &scope,
+                    &op_id,
+                    &task_id,
+                    "create",
+                    "local_tool",
+                    "read_file",
+                    &compute_pa_request_hash(&req),
+                    &req.to_string(),
+                    None,
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap();
+            let ev = PaOutboxEvent {
+                event_id: format!("pa:{op_id}:final"),
+                server_url: scope.server_url.clone(),
+                host_id: scope.host_id.clone(),
+                account_user_id: scope.account_user_id.clone(),
+                task_id,
+                operation_id: op_id.clone(),
+                kind: "completed".into(),
+                native_session_id: None,
+                native_turn_id: None,
+                summary: format!("ev-{idx}"),
+                content: format!("ev-{idx}"),
+                artifacts_json: "[]".into(),
+                payload_json: "{}".into(),
+                occurred_at: created_at.clone(),
+                acked_at: None,
+                attempts,
+                last_sent_at: last_sent_at.clone(),
+                created_at: created_at.clone(),
+            };
+            rt.store
+                .pa_finish_operation_with_event(
+                    &scope,
+                    &op_id,
+                    "completed",
+                    Some("done"),
+                    None,
+                    None,
+                    None,
+                    &ev,
+                )
+                .unwrap();
+            // Set exact attempts/last_sent_at/created_at for deterministic backoff verification.
+            let conn = rt.store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE pa_event_outbox SET attempts = ?2, last_sent_at = ?3, created_at = ?4 WHERE event_id = ?1",
+                rusqlite::params![ev.event_id, attempts, last_sent_at, created_at],
+            )
+            .unwrap();
+            ev.event_id
+        };
+
+        // 65 older backed-off rows (attempts=1, sent just now -> 2s backoff not elapsed).
+        for i in 0..65 {
+            let ts = (now - chrono::Duration::seconds(100 - i as i64)).to_rfc3339();
+            insert_ev(i, 1, Some(now.to_rfc3339()), ts);
+        }
+        // 1 newly created row (attempts=0) that MUST NOT starve behind the 65 older rows.
+        let fresh_id = insert_ev(999, 0, None, now.to_rfc3339());
+
+        let all_pending = rt
+            .store
+            .pa_list_pending_outbox(&auth.server_url, "host-pa-exec", 100)
+            .unwrap();
+        assert_eq!(all_pending.len(), 66);
+
+        let prioritized = rt
+            .store
+            .pa_list_pending_outbox_prioritized(&auth.server_url, "host-pa-exec", 64)
+            .unwrap();
+        assert_eq!(prioritized.len(), 64);
+        assert_eq!(prioritized[0].event_id, fresh_id);
+
+        let due_initial = rt
+            .store
+            .pa_list_due_outbox(&auth.server_url, "host-pa-exec", 64)
+            .unwrap();
+        assert_eq!(due_initial.len(), 1);
+        assert_eq!(due_initial[0].event_id, fresh_id);
+
+        // Verify exponential backoff thresholds (2s, 4s, ..., 30s) & unparseable timestamp fallback.
+        let not_due_a2 = insert_ev(
+            1000,
+            2,
+            Some((now - chrono::Duration::seconds(3)).to_rfc3339()),
+            now.to_rfc3339(),
+        );
+        let due_a2 = insert_ev(
+            1001,
+            2,
+            Some((now - chrono::Duration::seconds(5)).to_rfc3339()),
+            now.to_rfc3339(),
+        );
+        let not_due_a5 = insert_ev(
+            1002,
+            5,
+            Some((now - chrono::Duration::seconds(25)).to_rfc3339()),
+            now.to_rfc3339(),
+        );
+        let due_a5 = insert_ev(
+            1003,
+            5,
+            Some((now - chrono::Duration::seconds(31)).to_rfc3339()),
+            now.to_rfc3339(),
+        );
+        let due_bad_ts = insert_ev(
+            1004,
+            3,
+            Some("not-a-timestamp".to_string()),
+            now.to_rfc3339(),
+        );
+
+        let due_ids: Vec<String> = rt
+            .store
+            .pa_list_due_outbox(&auth.server_url, "host-pa-exec", 64)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event_id)
+            .collect();
+        assert!(due_ids.contains(&fresh_id));
+        assert!(due_ids.contains(&due_a2));
+        assert!(due_ids.contains(&due_a5));
+        assert!(due_ids.contains(&due_bad_ts));
+        assert!(!due_ids.contains(&not_due_a2));
+        assert!(!due_ids.contains(&not_due_a5));
+
+        // Reset backoff on reconnect clears last_sent_at so all unacked events become immediately due.
+        rt.store
+            .pa_reset_outbox_backoff(&auth.server_url, "host-pa-exec")
+            .unwrap();
+        let after_reset = rt
+            .store
+            .pa_list_due_outbox(&auth.server_url, "host-pa-exec", 100)
+            .unwrap();
+        assert_eq!(after_reset.len(), 71);
+        assert_eq!(after_reset[0].event_id, fresh_id);
+
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn m27_concurrent_flush_serializes_and_stops_on_channel_swap() {
+        let (_dir, rt, auth, _sandbox, mut rx) = setup_runtime().await;
+        let _ = rx.try_recv();
+        let scope = PersonalAgentScope::new(&auth.server_url, "host-pa-exec", "owner-1").unwrap();
+
+        let mut event_ids = Vec::new();
+        for idx in 0..3 {
+            let task_id = Uuid::new_v4().to_string();
+            let op_id = Uuid::new_v4().to_string();
+            let req = json!({ "task_id": task_id, "idx": idx });
+            rt.store
+                .pa_submit_operation(
+                    &scope,
+                    &op_id,
+                    &task_id,
+                    "create",
+                    "local_tool",
+                    "read_file",
+                    &compute_pa_request_hash(&req),
+                    &req.to_string(),
+                    None,
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap();
+            let ev = PaOutboxEvent {
+                event_id: format!("pa:{op_id}:final"),
+                server_url: scope.server_url.clone(),
+                host_id: scope.host_id.clone(),
+                account_user_id: scope.account_user_id.clone(),
+                task_id,
+                operation_id: op_id.clone(),
+                kind: "completed".into(),
+                native_session_id: None,
+                native_turn_id: None,
+                summary: format!("msg-{idx}"),
+                content: format!("msg-{idx}"),
+                artifacts_json: "[]".into(),
+                payload_json: "{}".into(),
+                occurred_at: now_rfc3339(),
+                acked_at: None,
+                attempts: 0,
+                last_sent_at: None,
+                created_at: now_rfc3339(),
+            };
+            rt.store
+                .pa_finish_operation_with_event(
+                    &scope,
+                    &op_id,
+                    "completed",
+                    Some("done"),
+                    None,
+                    None,
+                    None,
+                    &ev,
+                )
+                .unwrap();
+            event_ids.push(ev.event_id);
+        }
+
+        // Concurrent flush_pa_outbox + flush_pa_outbox_due serialize via pa_outbox_flush_lock:
+        // first flush sends all 3 (attempts=1, last_sent_at=now), second due flush sends 0.
+        tokio::join!(rt.flush_pa_outbox(), rt.flush_pa_outbox_due());
+
+        let mut received = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            if frame["type"] == "pa_task_event" {
+                received.push(frame["event_id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(received.len(), 3, "expected exactly 3 frames, got {received:?}");
+
+        // Verify pa_outbox_flush_lock blocks a concurrent flush until the holder releases it.
+        let (lock_tx, mut lock_rx) = mpsc::channel::<Value>(16);
+        rt.handle_frame_for_test(
+            &json!({ "type": "host_ready", "host_id": "host-pa-exec" }).to_string(),
+            &auth,
+            &lock_tx,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        while lock_rx.try_recv().is_ok() {}
+        // Clear backoff so flush_pa_outbox has work to do, then hold pa_outbox_flush_lock.
+        rt.store
+            .pa_reset_outbox_backoff(&auth.server_url, "host-pa-exec")
+            .unwrap();
+        let held = rt.pa_outbox_flush_lock.lock().await;
+        let rt_blocked = rt.clone();
+        let blocked_handle = tokio::spawn(async move {
+            rt_blocked.flush_pa_outbox().await;
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            lock_rx.try_recv().is_err(),
+            "flush_pa_outbox must wait for pa_outbox_flush_lock"
+        );
+        drop(held);
+        blocked_handle.await.unwrap();
+        let mut after_release = 0usize;
+        while let Ok(frame) = lock_rx.try_recv() {
+            if frame["type"] == "pa_task_event" {
+                after_release += 1;
+            }
+        }
+        assert_eq!(after_release, 3);
+
+        // Now verify mid-flush channel swap stops cleanly without sending remaining frames on old channel.
+        let (cap1_tx, mut cap1_rx) = mpsc::channel::<Value>(1);
+        cap1_tx.send(json!({ "type": "filler" })).await.unwrap();
+        rt.handle_frame_for_test(
+            &json!({ "type": "host_ready", "host_id": "host-pa-exec" }).to_string(),
+            &auth,
+            &cap1_tx,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Swap live_out_tx to a fresh channel while the old flush is suspended on cap1_tx.
+        let (new_tx, mut new_rx) = mpsc::channel::<Value>(16);
+        rt.handle_frame_for_test(
+            &json!({ "type": "host_ready", "host_id": "host-pa-exec" }).to_string(),
+            &auth,
+            &new_tx,
+        )
+        .await;
+        // Unblock cap1_tx so the old flush finishes the single in-flight send, observes channel swap, and exits.
+        let filler = cap1_rx.recv().await.unwrap();
+        assert_eq!(filler["type"], "filler");
+        let first_on_old = tokio::time::timeout(Duration::from_secs(2), cap1_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_on_old["type"], "pa_task_event");
+
+        // Wait until the new channel receives the flush that ran after the old flush exited.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(frame) = new_rx.recv().await {
+                    if frame["type"] == "pa_task_event" {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Old channel must NOT receive the remaining 2 events.
+        assert!(
+            cap1_rx.try_recv().is_err(),
+            "old channel should not receive remaining events after live_out_tx changed"
+        );
+
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn m26_cancel_during_antigravity_staging_returns_stopping_and_settles_canceled() {
+        use crate::antigravity::SIDECAR_ID;
+        use crate::http_client_for_url;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let att_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let att_base = format!("http://{}", att_listener.local_addr().unwrap());
+        let att_started = Arc::new(Notify::new());
+        let att_release = Arc::new(Notify::new());
+        let att_started_srv = att_started.clone();
+        let att_release_srv = att_release.clone();
+        let att_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = att_listener.accept().await else {
+                    break;
+                };
+                let started = att_started_srv.clone();
+                let release = att_release_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    started.notify_one();
+                    release.notified().await;
+                    let body = b"ok";
+                    let sha = hex::encode(Sha256::digest(body));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Attachment-Sha256: {sha}\r\nX-Attachment-Size: {}\r\nX-Attachment-Name: note.txt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("host-data");
+        let sandbox = dir.path().join("sandbox");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(home_dir.join(".gemini").join("antigravity")).unwrap();
+
+        let rt = HostRuntime::with_data_dir(
+            data_dir,
+            HostRuntimeOptions {
+                home_dir_override: Some(home_dir.clone()),
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        let auth = HostAuthStore {
+            server_url: att_base.clone(),
+            host_id: Some("host-m26".into()),
+            host_token: Some("chost_m26".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("M26Host".into()),
+            account_user_id: Some("owner-1".into()),
+        };
+        rt.set_auth(auth.clone());
+        let (tx, _rx) = mpsc::channel(32);
+        rt.handle_frame_for_test(
+            &json!({ "type": "host_ready", "host_id": "host-m26" }).to_string(),
+            &auth,
+            &tx,
+        )
+        .await;
+        rt.handle_frame_for_test(
+            &json!({
+                "type": "host_grants_sync",
+                "host_id": "host-m26",
+                "grants_version": 1,
+                "ttl_secs": 3600,
+                "grants": [{ "user_id": "owner-1", "role": "owner" }]
+            })
+            .to_string(),
+            &auth,
+            &tx,
+        )
+        .await;
+
+        let scope = PersonalAgentScope::new(&att_base, "host-m26", "owner-1").unwrap();
+        rt.update_personal_agent_settings(
+            &scope,
+            PersonalAgentLocalSettingsPatch {
+                local_tools_enabled: Some(true),
+                approval_mode: Some("allow_all".into()),
+                allowed_roots: Some(vec![sandbox.to_string_lossy().into_owned()]),
+                harnesses: Some(vec![HarnessTogglePatch {
+                    id: "antigravity".into(),
+                    enabled: Some(true),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ag_port = rt.sidecar_bridge().ensure_started().await.unwrap();
+        rt.install_antigravity_sidecar(Some(&home_dir), Some(true))
+            .await
+            .unwrap();
+        let bridge_desc: Value = serde_json::from_str(
+            &std::fs::read_to_string(rt.sidecar_bridge().config_path()).unwrap(),
+        )
+        .unwrap();
+        let ag_secret = bridge_desc["secret"].as_str().unwrap().to_string();
+        let ag_client = http_client_for_url(&format!("http://127.0.0.1:{ag_port}"));
+        let hb_res = ag_client
+            .post(format!("http://127.0.0.1:{ag_port}/sidecar/heartbeat"))
+            .bearer_auth(&ag_secret)
+            .json(&json!({
+                "sidecar_id": SIDECAR_ID,
+                "sidecar_version": "1",
+                "agentapi_available": true,
+                "agentapi_mode": "direct"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb_res.status().as_u16(), 200);
+
+        let task_id = Uuid::new_v4().to_string();
+        let op_id = Uuid::new_v4().to_string();
+        let att_id = Uuid::new_v4().to_string();
+        rt.handle_rpc(
+            "pa_op_submit",
+            json!({
+                "protocol": "personal_agent_v1",
+                "host_id": "host-m26",
+                "requester_user_id": "owner-1",
+                "grants_version": 1,
+                "task_id": task_id,
+                "operation_id": op_id,
+                "kind": "append",
+                "task_kind": "harness",
+                "executor": "antigravity",
+                "native_session_id": "conv-m26",
+                "work_dir": sandbox.to_string_lossy(),
+                "instruction": "cancel during staging",
+                "attachment_ids": [att_id]
+            }),
+        )
+        .await
+        .unwrap();
+
+        att_started.notified().await;
+
+        let cancel_resp = rt
+            .handle_rpc(
+                "pa_op_cancel",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-m26",
+                    "requester_user_id": "owner-1",
+                    "grants_version": 1,
+                    "task_id": task_id,
+                    "operation_id": op_id,
+                    "reason": "user canceled during staging"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp["cancel_state"], "stopping");
+        assert_eq!(cancel_resp["cancel_supported"], true);
+
+        let final_st = wait_status(
+            &rt,
+            json!({
+                "protocol": "personal_agent_v1",
+                "host_id": "host-m26",
+                "requester_user_id": "owner-1",
+                "grants_version": 1,
+                "task_id": task_id,
+                "operation_id": op_id
+            }),
+            &["canceled"],
+        )
+        .await;
+        assert_eq!(final_st["status"], "canceled");
+        assert_eq!(final_st["latest_event"]["kind"], "canceled");
+        assert_eq!(final_st["latest_event"]["payload"]["canceled_before_start"], true);
+
+        // Also verify pre-spawn_blocking local_tool cancel guard when cancel_rx is true.
+        let lt_task = Uuid::new_v4().to_string();
+        let lt_op = Uuid::new_v4().to_string();
+        let target_file = sandbox.join("must-not-be-written.txt");
+        let lt_req = json!({
+            "task_id": lt_task,
+            "kind": "create",
+            "task_kind": "local_tool",
+            "executor": "write_file",
+            "params": { "path": target_file.to_string_lossy(), "content": "nope" }
+        });
+        rt.store
+            .pa_submit_operation(
+                &scope,
+                &lt_op,
+                &lt_task,
+                "create",
+                "local_tool",
+                "write_file",
+                &compute_pa_request_hash(&lt_req),
+                &lt_req.to_string(),
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        // Register in running_pa_ops and trigger cancel_tx immediately after claim simulation:
+        let key = op_runtime_key(&scope, &lt_op);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        rt.running_pa_ops.lock().unwrap().insert(key.clone(), cancel_tx.clone());
+        let _guard = RunningOpGuard { rt: rt.clone(), key };
+        let claimed = rt.store.pa_claim_for_execution(&scope, &lt_op).unwrap().unwrap();
+        let _ = cancel_tx.send(true);
+        let lt_settings = rt.store.personal_agent_settings(&scope).unwrap();
+        rt.execute_claimed_pa_operation(&scope, &claimed, &lt_settings, cancel_rx)
+            .await;
+        let (lt_row, lt_ev) = rt.store.pa_get_operation(&scope, &lt_op).unwrap().unwrap();
+        assert_eq!(lt_row.status, "canceled");
+        assert_eq!(lt_ev.unwrap().kind, "canceled");
+        assert!(!target_file.exists());
 
         att_release.notify_waiters();
         att_srv.abort();

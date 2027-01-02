@@ -7,6 +7,8 @@ use std::{
 
 #[cfg(not(windows))]
 use std::sync::Mutex;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 #[cfg(windows)]
 mod windows_job {
@@ -93,10 +95,49 @@ mod windows_job {
     }
 }
 
+#[cfg(not(windows))]
+mod unix_job {
+    pub const SIGTERM: i32 = 15;
+    pub const SIGKILL: i32 = 9;
+    pub const ESRCH: i32 = 3;
+
+    extern "C" {
+        pub fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    pub fn pgid_from_u32(pid: u32) -> Option<i32> {
+        let raw = i32::try_from(pid).ok()?;
+        if raw <= 1 {
+            return None;
+        }
+        Some(-raw)
+    }
+
+    pub fn is_esrch() -> bool {
+        std::io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+    }
+
+    pub fn terminate_pgids_sync<F>(pids: Vec<u32>, mut signal_fn: F)
+    where
+        F: FnMut(i32, i32) -> (i32, Option<i32>),
+    {
+        for pid in pids {
+            let Some(pgid) = pgid_from_u32(pid) else {
+                continue;
+            };
+            let (rc, errno) = signal_fn(pgid, SIGTERM);
+            if rc < 0 && errno == Some(ESRCH) {
+                continue;
+            }
+            let _ = signal_fn(pgid, SIGKILL);
+        }
+    }
+}
+
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct ProcessJobGuard {
-    handle: isize,
+    handle: AtomicIsize,
 }
 
 #[cfg(not(windows))]
@@ -104,11 +145,6 @@ pub struct ProcessJobGuard {
 pub struct ProcessJobGuard {
     pids: Mutex<Vec<u32>>,
 }
-
-#[cfg(windows)]
-unsafe impl Send for ProcessJobGuard {}
-#[cfg(windows)]
-unsafe impl Sync for ProcessJobGuard {}
 
 impl ProcessJobGuard {
     pub fn new() -> Result<Self, String> {
@@ -159,7 +195,9 @@ impl ProcessJobGuard {
                 }
                 return Err(windows_job::last_error());
             }
-            Ok(Self { handle })
+            Ok(Self {
+                handle: AtomicIsize::new(handle),
+            })
         }
         #[cfg(not(windows))]
         {
@@ -172,6 +210,10 @@ impl ProcessJobGuard {
     pub fn assign_pid(&self, pid: u32) -> Result<(), String> {
         #[cfg(windows)]
         {
+            let handle = self.handle.load(Ordering::Acquire);
+            if windows_job::null_handle(handle) {
+                return Err("job handle already closed".to_string());
+            }
             let process = unsafe {
                 windows_job::OpenProcess(
                     windows_job::PROCESS_SET_QUOTA | windows_job::PROCESS_TERMINATE,
@@ -182,7 +224,7 @@ impl ProcessJobGuard {
             if windows_job::null_handle(process) {
                 return Err(windows_job::last_error());
             }
-            let ok = unsafe { windows_job::AssignProcessToJobObject(self.handle, process) };
+            let ok = unsafe { windows_job::AssignProcessToJobObject(handle, process) };
             unsafe {
                 windows_job::CloseHandle(process);
             }
@@ -200,29 +242,77 @@ impl ProcessJobGuard {
             Ok(())
         }
     }
+
+    pub fn terminate_sync(&self) {
+        #[cfg(windows)]
+        {
+            let handle = self.handle.swap(0, Ordering::AcqRel);
+            if !windows_job::null_handle(handle) {
+                unsafe {
+                    windows_job::CloseHandle(handle);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let pids = match self.pids.lock() {
+                Ok(mut guard) => std::mem::take(&mut *guard),
+                Err(_) => return,
+            };
+            unix_job::terminate_pgids_sync(pids, |pgid, sig| {
+                let rc = unsafe { unix_job::kill(pgid, sig) };
+                let errno = if rc < 0 {
+                    std::io::Error::last_os_error().raw_os_error()
+                } else {
+                    None
+                };
+                (rc, errno)
+            });
+        }
+    }
+
+    pub async fn terminate_async(&self) {
+        #[cfg(windows)]
+        {
+            self.terminate_sync();
+        }
+        #[cfg(not(windows))]
+        {
+            let pids = match self.pids.lock() {
+                Ok(mut guard) => std::mem::take(&mut *guard),
+                Err(_) => return,
+            };
+            let mut live_pgids = Vec::new();
+            for pid in pids {
+                let Some(pgid) = unix_job::pgid_from_u32(pid) else {
+                    continue;
+                };
+                let rc = unsafe { unix_job::kill(pgid, unix_job::SIGTERM) };
+                if rc < 0 && unix_job::is_esrch() {
+                    continue;
+                }
+                live_pgids.push(pgid);
+            }
+            if live_pgids.is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            for pgid in live_pgids {
+                let rc = unsafe { unix_job::kill(pgid, 0) };
+                if rc < 0 && unix_job::is_esrch() {
+                    continue;
+                }
+                unsafe {
+                    unix_job::kill(pgid, unix_job::SIGKILL);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for ProcessJobGuard {
     fn drop(&mut self) {
-        #[cfg(windows)]
-        unsafe {
-            windows_job::CloseHandle(self.handle);
-        }
-        #[cfg(not(windows))]
-        if let Ok(mut pids) = self.pids.lock() {
-            for pid in pids.drain(..) {
-                let pgid = format!("-{pid}");
-                let _ = std::process::Command::new("kill")
-                    .args(["-TERM", &pgid])
-                    .status();
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &pgid])
-                    .status();
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-            }
-        }
+        self.terminate_sync();
     }
 }
 
@@ -336,9 +426,13 @@ fn terminate_pid(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
+        if let Ok(raw) = i32::try_from(pid) {
+            if raw > 1 {
+                unsafe {
+                    unix_job::kill(raw, unix_job::SIGTERM);
+                }
+            }
+        }
     }
 }
 
@@ -384,5 +478,93 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         panic!("child was not terminated by job close");
+    }
+
+    #[tokio::test]
+    async fn terminate_async_and_sync_are_idempotent_and_kill_child() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1", ">nul"])
+            .spawn()
+            .unwrap();
+        let guard = ProcessJobGuard::new().unwrap();
+        guard.assign_pid(child.id()).unwrap();
+        guard.terminate_async().await;
+        // Second call (sync) and subsequent Drop must be safe no-ops.
+        guard.terminate_sync();
+        assert!(guard.assign_pid(child.id()).is_err());
+        drop(guard);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("child was not terminated by terminate_async");
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod unix_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn terminate_pgids_sync_skips_sigkill_on_esrch_and_never_uses_bare_pid() {
+        let mut calls = Vec::new();
+        unix_job::terminate_pgids_sync(vec![0, 1, 4242, 4243], |pgid, sig| {
+            calls.push((pgid, sig));
+            if pgid == -4242 && sig == unix_job::SIGTERM {
+                (-1, Some(unix_job::ESRCH))
+            } else {
+                (0, None)
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (-4242, unix_job::SIGTERM),
+                (-4243, unix_job::SIGTERM),
+                (-4243, unix_job::SIGKILL),
+            ]
+        );
+        assert!(calls.iter().all(|(pgid, _)| *pgid < 0));
+    }
+
+    #[tokio::test]
+    async fn terminate_async_kills_process_group_and_is_idempotent() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & wait"]);
+        cmd.process_group(0);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+
+        let guard = ProcessJobGuard::new().unwrap();
+        guard.assign_pid(pid).unwrap();
+        guard.terminate_async().await;
+        // Already drained; subsequent calls are no-ops.
+        guard.terminate_sync();
+        drop(guard);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut reaped = false;
+        while Instant::now() < deadline {
+            if !reaped && child.try_wait().unwrap().is_some() {
+                reaped = true;
+            }
+            if reaped {
+                let pgid = -(pid as i32);
+                let rc = unsafe { unix_job::kill(pgid, 0) };
+                if rc < 0 && unix_job::is_esrch() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("unix child group was not terminated (reaped={reaped})");
     }
 }
