@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-import { act } from "react";
+import { act, createRef } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../api";
 import {
   applyUpdatedMessage,
+  getDraft,
   getState,
+  patchDraftAi,
   personalAgentAccountKeyOf,
   resetSessionState,
   setState,
@@ -20,6 +22,7 @@ const mockApi = vi.hoisted(() => ({
   convsMessages: vi.fn(),
   filesUpload: vi.fn(),
   filesAccess: vi.fn(),
+  sessionGen: 1,
 }));
 
 const mockWs = vi.hoisted(() => ({
@@ -37,6 +40,7 @@ vi.mock("../../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api")>();
   return {
     ...actual,
+    session: () => mockApi.sessionGen,
     convs: { ...actual.convs, messages: mockApi.convsMessages },
     files: { ...actual.files, upload: mockApi.filesUpload, access: mockApi.filesAccess },
     msgs: { ...actual.msgs, refresh: mockApi.msgsRefresh },
@@ -73,6 +77,10 @@ import {
 import MessageRow from "./MessageRow";
 import VoiceRecorder from "./VoiceRecorder";
 import AttachmentImage from "./AttachmentImage";
+import ChatComposer from "./ChatComposer";
+import { toDraftAiReplyTarget } from "./aiComposer";
+import type { ComposerHandle } from "./chatTypes";
+import { MIC_DENIED, VOICE_TOO_SHORT } from "./voice";
 
 function makeMsg(overrides: Partial<MessageView> = {}): MessageView {
   return {
@@ -400,6 +408,390 @@ describe("VoiceRecorder quoted voice & cancel/re-record", () => {
     expect(mockApi.filesUpload).toHaveBeenCalledTimes(1);
     expect(mockWs.sendChat).toHaveBeenCalledWith("dm-pa", "", uploadedAtt, replyTarget);
     expect(onSent).toHaveBeenCalledWith("dm-pa", replyTarget);
+    await act(async () => root.unmount());
+  });
+
+  function installFakeMediaRecorder() {
+    const instances: FakeRecorder[] = [];
+    class FakeRecorder {
+      static isTypeSupported = () => true;
+      state: "inactive" | "recording" = "inactive";
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      constructor(public stream: MediaStream) {
+        instances.push(this);
+      }
+      start() {
+        this.state = "recording";
+      }
+      requestData() {
+        this.ondataavailable?.({ data: new Blob(["voice-bytes"], { type: "audio/webm" }) });
+      }
+      stop() {
+        this.state = "inactive";
+        this.onstop?.();
+      }
+    }
+    globalThis.MediaRecorder = FakeRecorder as unknown as typeof MediaRecorder;
+    return instances;
+  }
+
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it("deduplicates double-clicking mic while getUserMedia is pending and stops tracks cleanly", async () => {
+    const d1 = deferred<MediaStream>();
+    const getUserMedia = vi.fn().mockReturnValue(d1.promise);
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia },
+      configurable: true,
+    });
+    const recorders = installFakeMediaRecorder();
+    const stopTrack = vi.fn();
+
+    const root = createRoot(container);
+    const onError = vi.fn();
+    await act(async () => {
+      root.render(<VoiceRecorder convId="conv-1" onError={onError} />);
+    });
+
+    const micBtn = () => container.querySelector<HTMLButtonElement>('button[aria-label="发送语音"]')!;
+    await act(async () => {
+      micBtn().click();
+      micBtn().click();
+    });
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect(micBtn().disabled).toBe(true);
+
+    await act(async () => {
+      d1.resolve({ getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream);
+    });
+    expect(recorders).toHaveLength(1);
+    expect(container.querySelector('button[aria-label="发送语音消息"]')).not.toBeNull();
+
+    await act(async () => root.unmount());
+    expect(stopTrack).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("ignores stale getUserMedia rejection after conv switch & re-start without clearing newer starting", async () => {
+    mockApi.sessionGen = 1;
+    const d1 = deferred<MediaStream>();
+    const d2 = deferred<MediaStream>();
+    const getUserMedia = vi
+      .fn()
+      .mockReturnValueOnce(d1.promise)
+      .mockReturnValueOnce(d2.promise);
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia },
+      configurable: true,
+    });
+    const recorders = installFakeMediaRecorder();
+    const stopTrack2 = vi.fn();
+
+    const onError = vi.fn();
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<VoiceRecorder convId="conv-a" onError={onError} />);
+    });
+
+    const micBtn = () => container.querySelector<HTMLButtonElement>('button[aria-label="发送语音"]')!;
+    await act(async () => {
+      micBtn().click();
+    });
+    expect(micBtn().disabled).toBe(true);
+
+    // Switch to conv-b while conv-a getUserMedia is pending -> button must not stay stuck
+    await act(async () => {
+      root.render(<VoiceRecorder convId="conv-b" onError={onError} />);
+    });
+    expect(micBtn().disabled).toBe(false);
+
+    // Start new getUserMedia on conv-b
+    await act(async () => {
+      micBtn().click();
+    });
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(micBtn().disabled).toBe(true);
+
+    // Stale rejection from conv-a must neither emit MIC_DENIED nor clear conv-b's starting state
+    await act(async () => {
+      d1.reject(new Error("Permission denied"));
+    });
+    expect(onError).not.toHaveBeenCalled();
+    expect(micBtn().disabled).toBe(true);
+
+    // Resolving conv-b starts recording normally
+    await act(async () => {
+      d2.resolve({ getTracks: () => [{ stop: stopTrack2 }] } as unknown as MediaStream);
+    });
+    expect(recorders).toHaveLength(1);
+    expect(container.querySelector('button[aria-label="发送语音消息"]')).not.toBeNull();
+
+    await act(async () => root.unmount());
+    expect(stopTrack2).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops stale getUserMedia resolution after conv switch A->B->A and ignores rejection after session change", async () => {
+    mockApi.sessionGen = 10;
+    const d1 = deferred<MediaStream>();
+    const d2 = deferred<MediaStream>();
+    const getUserMedia = vi
+      .fn()
+      .mockReturnValueOnce(d1.promise)
+      .mockReturnValueOnce(d2.promise);
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia },
+      configurable: true,
+    });
+    const recorders = installFakeMediaRecorder();
+    const staleTrackStop = vi.fn();
+
+    const onError = vi.fn();
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<VoiceRecorder convId="conv-a" onError={onError} />);
+    });
+
+    const micBtn = () => container.querySelector<HTMLButtonElement>('button[aria-label="发送语音"]')!;
+    await act(async () => {
+      micBtn().click();
+    });
+    // Switch A -> B -> A while d1 is pending
+    await act(async () => {
+      root.render(<VoiceRecorder convId="conv-b" onError={onError} />);
+    });
+    await act(async () => {
+      root.render(<VoiceRecorder convId="conv-a" onError={onError} />);
+    });
+    await act(async () => {
+      d1.resolve({ getTracks: () => [{ stop: staleTrackStop }] } as unknown as MediaStream);
+    });
+    expect(staleTrackStop).toHaveBeenCalledTimes(1);
+    expect(recorders).toHaveLength(0);
+    expect(micBtn().disabled).toBe(false);
+
+    // Start again and simulate logout/account switch (session() changes) before rejection
+    await act(async () => {
+      micBtn().click();
+    });
+    mockApi.sessionGen = 11;
+    await act(async () => {
+      d2.reject(new Error("denied"));
+    });
+    expect(onError).not.toHaveBeenCalled();
+    expect(micBtn().disabled).toBe(false);
+
+    // Verify genuine current-epoch rejection still surfaces MIC_DENIED
+    const d3 = deferred<MediaStream>();
+    getUserMedia.mockReturnValueOnce(d3.promise);
+    await act(async () => {
+      micBtn().click();
+    });
+    await act(async () => {
+      d3.reject(new Error("denied"));
+    });
+    expect(onError).toHaveBeenCalledWith(MIC_DENIED);
+
+    await act(async () => root.unmount());
+  });
+
+  it("clears pendingReplySelectionRef on too-short recording so a later send does not leak stale reply refs", async () => {
+    const stopTrack = vi.fn();
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [{ stop: stopTrack }] }),
+      },
+      configurable: true,
+    });
+    installFakeMediaRecorder();
+    const uploadedAtt = {
+      id: "att-voice-2",
+      file_name: "voice.webm",
+      mime: "audio/webm;codecs=opus",
+      size: 64,
+      duration_ms: 1400,
+    };
+    mockApi.filesUpload.mockResolvedValue(uploadedAtt);
+
+    const replyTarget = makeMsg({ id: "task-msg-short", seq: 11, content: "短录音测试" });
+    const captureReplyRef = vi.fn(() => ({ id: replyTarget.id, selection_id: "rs-short-1" }));
+    const onSent = vi.fn();
+    const onError = vi.fn();
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <VoiceRecorder
+          convId="dm-pa"
+          replyTo={replyTarget}
+          captureReplyRef={captureReplyRef}
+          onSent={onSent}
+          onError={onError}
+        />,
+      );
+    });
+
+    // 1. Short recording (< 500ms) -> VOICE_TOO_SHORT, no upload
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(20_000);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="发送语音"]')?.click();
+    });
+    nowSpy.mockReturnValue(20_200);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="发送语音消息"]')?.click();
+    });
+    expect(onError).toHaveBeenCalledWith(VOICE_TOO_SHORT);
+    expect(mockApi.filesUpload).not.toHaveBeenCalled();
+
+    // 2. Re-render without replyTo, re-record (> 1s) and send -> must not leak rs-short-1
+    await act(async () => {
+      root.render(
+        <VoiceRecorder
+          convId="dm-pa"
+          replyTo={null}
+          captureReplyRef={captureReplyRef}
+          onSent={onSent}
+          onError={onError}
+        />,
+      );
+    });
+    nowSpy.mockReturnValue(30_000);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="发送语音"]')?.click();
+    });
+    nowSpy.mockReturnValue(31_500);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="发送语音消息"]')?.click();
+    });
+    nowSpy.mockRestore();
+
+    expect(mockApi.filesUpload).toHaveBeenCalledTimes(1);
+    expect(mockWs.sendChat).toHaveBeenCalledWith("dm-pa", "", uploadedAtt, undefined);
+    expect(onSent).toHaveBeenCalledWith("dm-pa", undefined);
+
+    await act(async () => root.unmount());
+  });
+
+  it("preserves re-selected AI reply target in ChatComposer if changed during slow voice upload", async () => {
+    resetSessionState();
+    mockApi.sessionGen = 1;
+    const stopTrack = vi.fn();
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [{ stop: stopTrack }] }),
+      },
+      configurable: true,
+    });
+    installFakeMediaRecorder();
+
+    const uploadDeferred = deferred<{
+      id: string;
+      file_name: string;
+      mime: string;
+      size: number;
+      duration_ms: number;
+    }>();
+    mockApi.filesUpload.mockReturnValueOnce(uploadDeferred.promise);
+
+    const conv = makeConv("dm-pa");
+    const msg1 = makeMsg({ id: "task-msg-100", conversation_id: "dm-pa", seq: 10, content: "结果一" });
+    const initialDraftReply = { ...toDraftAiReplyTarget(msg1), selection_id: "rs-initial" };
+    setState({
+      me: {
+        id: "owner-1",
+        username: "owner",
+        display_name: "主人",
+        role: "admin",
+        last_seen_at: null,
+      },
+      conversations: [conv],
+      activeConv: "dm-pa",
+      messages: { "dm-pa": [msg1] },
+      replyingTo: msg1,
+    });
+    patchDraftAi("dm-pa", { reply_to: initialDraftReply });
+
+    const composerRef = createRef<ComposerHandle>();
+    const viewOwnerRef = { current: {} };
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <ChatComposer
+          ref={composerRef}
+          conv={conv}
+          readonly={false}
+          isLocalSupDm={false}
+          members={[]}
+          msMode={false}
+          ms={null}
+          activeConvHasSupervisor={true}
+          activeSupervisorTarget={{ bot_user_id: "agent-1", username: "pa_1" }}
+          starterSummary={null}
+          isActiveSupervisorLocal={false}
+          onShowHint={vi.fn()}
+          onRestoreSelection={vi.fn()}
+          msSelectedCount={0}
+          reuseUrls={{}}
+          emojiPickOpen={false}
+          mutBusy={false}
+          mutErr={null}
+          viewOwnerRef={viewOwnerRef}
+          onSetMutBusy={vi.fn()}
+          onSetMutErr={vi.fn()}
+          onClearEmojiPick={vi.fn()}
+          onOpenPoll={vi.fn()}
+          onOpenPendingFilePreview={vi.fn()}
+          onOpenReusePreview={vi.fn()}
+          onClearStagedPreviewForFile={vi.fn()}
+          onClearStagedPreviewForFiles={vi.fn()}
+          onClearStagedPreviewForReuse={vi.fn()}
+          onOpenBatchForward={vi.fn()}
+          onExitMultiSelect={vi.fn()}
+          onScrollToBottom={vi.fn()}
+        />,
+      );
+    });
+
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(40_000);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="发送语音"]')?.click();
+    });
+    nowSpy.mockReturnValue(41_500);
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="发送语音消息"]')?.click();
+    });
+    nowSpy.mockRestore();
+
+    // While upload is in flight, user re-selects the same message with a fresh selection_id
+    const reselectedDraftReply = { ...toDraftAiReplyTarget(msg1), selection_id: "rs-reselected" };
+    await act(async () => {
+      patchDraftAi("dm-pa", { reply_to: reselectedDraftReply });
+      setState({ replyingTo: { ...msg1 } });
+    });
+
+    await act(async () => {
+      uploadDeferred.resolve({
+        id: "att-voice-slow",
+        file_name: "voice.webm",
+        mime: "audio/webm;codecs=opus",
+        size: 128,
+        duration_ms: 1500,
+      });
+    });
+
+    expect(mockWs.sendChat).toHaveBeenCalledTimes(1);
+    expect(getState().replyingTo?.id).toBe("task-msg-100");
+    expect(getDraft("dm-pa")?.ai?.reply_to?.selection_id).toBe("rs-reselected");
+
     await act(async () => root.unmount());
   });
 });

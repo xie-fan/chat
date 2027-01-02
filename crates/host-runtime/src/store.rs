@@ -1660,6 +1660,86 @@ impl HostStore {
         Ok(s)
     }
 
+    /// Upserts a schedule definition from configuration/API callers without clobbering
+    /// existing runtime execution statistics (`run_count`, `last_run_at`) or `created_at`.
+    pub fn save_schedule_definition(&self, mut s: Schedule) -> Result<Schedule, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let ts = now();
+        s.id = s.id.trim().to_string();
+        if s.id.is_empty() {
+            s.id = Uuid::new_v4().to_string();
+        }
+        if s.created_at.trim().is_empty() {
+            s.created_at = ts.clone();
+        }
+        s.updated_at = ts;
+        tx.execute(
+            "INSERT INTO schedules(id, conversation_id, name, schedule_kind, interval_secs, cron_expr, prompt, enabled, max_runs, run_count, next_run_at, last_run_at, expires_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(id) DO UPDATE SET
+               conversation_id = excluded.conversation_id,
+               name = excluded.name,
+               schedule_kind = excluded.schedule_kind,
+               interval_secs = excluded.interval_secs,
+               cron_expr = excluded.cron_expr,
+               prompt = excluded.prompt,
+               enabled = excluded.enabled,
+               max_runs = excluded.max_runs,
+               next_run_at = excluded.next_run_at,
+               expires_at = excluded.expires_at,
+               updated_at = excluded.updated_at",
+            params![
+                s.id,
+                s.conversation_id,
+                s.name,
+                s.schedule_kind,
+                s.interval_secs,
+                s.cron_expr,
+                s.prompt,
+                s.enabled as i64,
+                s.max_runs,
+                s.run_count,
+                s.next_run_at,
+                s.last_run_at,
+                s.expires_at,
+                s.created_at,
+                s.updated_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let saved = tx
+            .query_row(
+                "SELECT id, conversation_id, name, schedule_kind, interval_secs, cron_expr, prompt, enabled, max_runs, run_count, next_run_at, last_run_at, expires_at, created_at, updated_at
+                 FROM schedules WHERE id = ?1",
+                [&s.id],
+                |r| {
+                    Ok(Schedule {
+                        id: r.get(0)?,
+                        conversation_id: r.get(1)?,
+                        name: r.get(2)?,
+                        schedule_kind: r.get(3)?,
+                        interval_secs: r.get(4)?,
+                        cron_expr: r.get(5)?,
+                        prompt: r.get(6)?,
+                        enabled: r.get::<_, i64>(7)? != 0,
+                        max_runs: r.get(8)?,
+                        run_count: r.get(9)?,
+                        next_run_at: r.get(10)?,
+                        last_run_at: r.get(11)?,
+                        expires_at: r.get(12)?,
+                        created_at: r.get(13)?,
+                        updated_at: r.get(14)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(saved)
+    }
+
     pub fn delete_schedule(&self, id: &str) -> Result<bool, String> {
         let conn = self.conn.lock().unwrap();
         let n = conn
@@ -2258,5 +2338,87 @@ mod tests {
         assert!(!store2
             .is_account_revoked("https://chat.example.com", "host-1", "user-a")
             .unwrap());
+    }
+
+    #[test]
+    fn save_schedule_definition_preserves_run_stats_and_created_at_on_same_id_update() {
+        let dir = tempdir().unwrap();
+        let store = HostStore::open(dir.path()).unwrap();
+
+        let original_created_at = "2027-01-01T00:00:00Z".to_string();
+        let initial = Schedule {
+            id: "sched-m33".into(),
+            conversation_id: "conv-1".into(),
+            name: "Initial Check".into(),
+            schedule_kind: "interval".into(),
+            interval_secs: Some(300),
+            cron_expr: None,
+            prompt: "check status".into(),
+            enabled: true,
+            max_runs: Some(10),
+            run_count: 0,
+            next_run_at: "2027-01-01T00:05:00Z".into(),
+            last_run_at: None,
+            expires_at: Some("2027-02-01T00:00:00Z".into()),
+            created_at: original_created_at.clone(),
+            updated_at: original_created_at.clone(),
+        };
+        let created = store.save_schedule_definition(initial).unwrap();
+        assert_eq!(created.run_count, 0);
+        assert_eq!(created.last_run_at, None);
+        assert_eq!(created.created_at, original_created_at);
+
+        // Runtime tick advances run_count and sets last_run_at via upsert_schedule.
+        let mut ticked = created.clone();
+        ticked.run_count = 4;
+        ticked.last_run_at = Some("2027-01-01T00:20:00Z".into());
+        ticked.next_run_at = "2027-01-01T00:25:00Z".into();
+        let ticked_saved = store.upsert_schedule(ticked).unwrap();
+        assert_eq!(ticked_saved.run_count, 4);
+        assert_eq!(
+            ticked_saved.last_run_at.as_deref(),
+            Some("2027-01-01T00:20:00Z")
+        );
+
+        // Updating definition with same id and zeroed stats preserves run_count, last_run_at, and created_at.
+        let edited = Schedule {
+            id: "sched-m33".into(),
+            conversation_id: "conv-2".into(),
+            name: "Updated Check".into(),
+            schedule_kind: "cron".into(),
+            interval_secs: None,
+            cron_expr: Some("*/10 * * * *".into()),
+            prompt: "updated prompt".into(),
+            enabled: false,
+            max_runs: Some(25),
+            run_count: 0,
+            next_run_at: "2027-01-01T00:30:00Z".into(),
+            last_run_at: None,
+            expires_at: Some("2027-03-01T00:00:00Z".into()),
+            created_at: "2099-01-01T00:00:00Z".into(),
+            updated_at: String::new(),
+        };
+        let saved = store.save_schedule_definition(edited).unwrap();
+        assert_eq!(saved.conversation_id, "conv-2");
+        assert_eq!(saved.name, "Updated Check");
+        assert_eq!(saved.schedule_kind, "cron");
+        assert_eq!(saved.interval_secs, None);
+        assert_eq!(saved.cron_expr.as_deref(), Some("*/10 * * * *"));
+        assert_eq!(saved.prompt, "updated prompt");
+        assert!(!saved.enabled);
+        assert_eq!(saved.max_runs, Some(25));
+        assert_eq!(saved.next_run_at, "2027-01-01T00:30:00Z");
+        assert_eq!(saved.run_count, 4);
+        assert_eq!(saved.last_run_at.as_deref(), Some("2027-01-01T00:20:00Z"));
+        assert_eq!(saved.created_at, original_created_at);
+
+        let listed = store.list_schedules(None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].run_count, 4);
+        assert_eq!(
+            listed[0].last_run_at.as_deref(),
+            Some("2027-01-01T00:20:00Z")
+        );
+        assert_eq!(listed[0].created_at, original_created_at);
     }
 }
