@@ -1,6 +1,9 @@
 import { initialHarnessState } from "./stores/harnessSlice";
 import { initialPersonalAgentState } from "./stores/personalAgentSlice";
-import { describe, expect, it } from "vitest";
+import { mergePersonalAgentTaskStatus, selectMessage } from "./stores/chatSlice";
+import { handlePersonalAgentTaskUpdated, resetPaTaskWsState } from "./personalAgentTaskSync";
+import { msgs } from "./api";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   applyGroupLeft,
   applyLiveMessage,
@@ -10,10 +13,13 @@ import {
   applyUpdatedMessage,
   convTitle,
   fetchForward,
+  getState,
   isOwnMessage,
   isReadonlyDm,
   mergeConversationLists,
+  resetSessionState,
   resolveAck,
+  setState,
   shouldNotify,
   sortConversations,
   upsertMessage,
@@ -23,6 +29,7 @@ import type {
   ConversationPref,
   ConversationView,
   MessageView,
+  PersonalAgentMessageStatusView,
   PollView,
 } from "./types";
 
@@ -709,5 +716,476 @@ describe("partitioned confirmed vs optimistic ordering", () => {
 
     const afterAck = resolveAck(refreshed.messages?.[CONV] ?? [], "a", msg({ id: "m4", seq: 4, content: "opt1" }));
     expect(afterAck.map((m) => m.id)).toEqual(["m1", "m2", "m3", "m4", "client:b"]);
+  });
+});
+
+// ---------- H-26 & L-01: Personal Agent Task Merge, Bounded Follow-Up Refresh & Edit Hydration ----------
+
+function paTask(
+  patch: Partial<PersonalAgentMessageStatusView> = {},
+): PersonalAgentMessageStatusView {
+  return {
+    task_id: "task-1",
+    operation_id: "op-1",
+    event_id: "ev-1",
+    link_source: "operation_reply",
+    task_kind: "harness",
+    executor: "codex",
+    status: "waiting",
+    task_status: "waiting",
+    cancel_requested: false,
+    has_detail: true,
+    has_instruction: true,
+    has_result: false,
+    artifact_count: 0,
+    approval_pending: true,
+    approval_id: "appr-1",
+    approval_callback_supported: true,
+    can_cancel: true,
+    can_approve: true,
+    can_reject: true,
+    ...patch,
+  };
+}
+
+describe("mergePersonalAgentTaskStatus (H-26)", () => {
+  it("preserves HTTP-only fields while adopting newer WS lifecycle fields", () => {
+    const inc = paTask({
+      status: "queued",
+      task_status: "queued",
+      approval_pending: false,
+      approval_id: null,
+      can_approve: false,
+      can_reject: false,
+      has_detail: true,
+      has_instruction: true,
+      has_result: false,
+      approval_callback_supported: true,
+      operation_id: "op-1",
+      event_id: "ev-1",
+      artifact_count: 1,
+    });
+    const live = paTask({
+      task_id: "",
+      link_source: "",
+      task_kind: "",
+      executor: "",
+      operation_id: null,
+      event_id: null,
+      has_detail: false,
+      has_instruction: false,
+      has_result: true,
+      approval_callback_supported: false,
+      status: "waiting",
+      task_status: "waiting",
+      approval_pending: true,
+      approval_id: null,
+      can_approve: true,
+      can_reject: true,
+      artifact_count: 2,
+    });
+    const merged = mergePersonalAgentTaskStatus(inc, live);
+    expect(merged).toMatchObject({
+      task_id: "task-1",
+      link_source: "operation_reply",
+      task_kind: "harness",
+      executor: "codex",
+      operation_id: "op-1",
+      event_id: "ev-1",
+      status: "waiting",
+      task_status: "waiting",
+      approval_pending: true,
+      approval_id: null,
+      can_approve: true,
+      can_reject: true,
+      has_detail: true,
+      has_instruction: true,
+      has_result: true,
+      approval_callback_supported: true,
+      artifact_count: 2,
+    });
+  });
+
+  it("preserves approval_id when sameOp holds and clears it when approval_pending is false", () => {
+    const inc = paTask({ operation_id: "op-1", approval_id: "appr-1", event_id: "ev-1" });
+    const liveSameOp = paTask({
+      operation_id: null,
+      event_id: null,
+      approval_id: null,
+      approval_pending: true,
+    });
+    expect(mergePersonalAgentTaskStatus(inc, liveSameOp)).toMatchObject({
+      operation_id: "op-1",
+      event_id: "ev-1",
+      approval_id: "appr-1",
+    });
+
+    const liveDone = paTask({
+      operation_id: "op-1",
+      approval_pending: false,
+      approval_id: "appr-stale",
+      status: "running",
+      task_status: "running",
+    });
+    expect(mergePersonalAgentTaskStatus(inc, liveDone).approval_id).toBeNull();
+  });
+
+  it("never pairs an older operation's approval_id or event_id when operation_id changes", () => {
+    const inc = paTask({ operation_id: "op-1", approval_id: "appr-1", event_id: "ev-1" });
+    const liveNewOp = paTask({
+      operation_id: "op-2",
+      approval_id: null,
+      event_id: null,
+      approval_pending: true,
+    });
+    const merged = mergePersonalAgentTaskStatus(inc, liveNewOp);
+    expect(merged.operation_id).toBe("op-2");
+    expect(merged.approval_id).toBeNull();
+    expect(merged.event_id).toBeNull();
+  });
+
+  it.each(["completed", "failed", "canceled", "superseded"] as const)(
+    "enforces terminal precedence for %s over non-terminal live status",
+    (terminal) => {
+      const inc = paTask({
+        status: terminal,
+        task_status: terminal,
+        approval_pending: false,
+        approval_id: null,
+        can_cancel: false,
+        can_approve: false,
+        can_reject: false,
+        artifact_count: 1,
+      });
+      const live = paTask({
+        status: "waiting",
+        task_status: "waiting",
+        approval_pending: true,
+        approval_id: "appr-old",
+        can_cancel: true,
+        can_approve: true,
+        can_reject: true,
+        artifact_count: 3,
+      });
+      const merged = mergePersonalAgentTaskStatus(inc, live);
+      expect(merged.status).toBe(terminal);
+      expect(merged.task_status).toBe(terminal);
+      expect(merged.approval_pending).toBe(false);
+      expect(merged.approval_id).toBeNull();
+      expect(merged.can_cancel).toBe(false);
+      expect(merged.can_approve).toBe(false);
+      expect(merged.can_reject).toBe(false);
+      expect(merged.artifact_count).toBe(3);
+    },
+  );
+});
+
+describe("selectMessage (L-01 edit hydration, merge & recall)", () => {
+  it("delta > 0 preserves task and retry fields omitted by incoming, merges tasks, and clears on recall/null", () => {
+    const task = paTask({ status: "completed", task_status: "completed", approval_pending: false, approval_id: null });
+    const local = msg({
+      edit_version: 0,
+      personal_agent_task: task,
+      personal_agent_retry_input_id: "in-1",
+    });
+
+    // Edit omits task & retry -> preserved
+    const edited = selectMessage(local, msg({ edit_version: 1, content: "edited" }));
+    expect(edited.content).toBe("edited");
+    expect(edited.personal_agent_task).toEqual(task);
+    expect(edited.personal_agent_retry_input_id).toBe("in-1");
+
+    // Edit carries stale non-terminal task -> terminal local wins + HTTP metadata preserved
+    const staleTask = paTask({
+      status: "waiting",
+      task_status: "waiting",
+      approval_pending: true,
+      approval_id: "appr-old",
+      has_detail: false,
+      artifact_count: 2,
+    });
+    const mergedEdit = selectMessage(
+      local,
+      msg({ edit_version: 1, content: "edited", personal_agent_task: staleTask }),
+    );
+    expect(mergedEdit.personal_agent_task?.status).toBe("completed");
+    expect(mergedEdit.personal_agent_task?.has_detail).toBe(true);
+    expect(mergedEdit.personal_agent_task?.artifact_count).toBe(2);
+
+    // Explicit retry null clears retry_input_id instead of falling back to local
+    const retryCleared = selectMessage(
+      local,
+      msg({ edit_version: 1, personal_agent_retry_input_id: null }),
+    );
+    expect(retryCleared.personal_agent_retry_input_id).toBeNull();
+
+    // Recall (deleted_at) drops both task and retry_input_id
+    const recalled = selectMessage(
+      local,
+      msg({ edit_version: 1, deleted_at: "2026-01-01T00:01:00Z", content: "" }),
+    );
+    expect(recalled.personal_agent_task).toBeUndefined();
+    expect(recalled.personal_agent_retry_input_id).toBeUndefined();
+
+    // attachment.recalled or personal_agent_task: null drops task
+    const attRecalled = selectMessage(
+      local,
+      msg({
+        edit_version: 1,
+        attachment: { id: "a1", file_name: "f", mime: "text/plain", size: 1, recalled: true },
+        personal_agent_task: task,
+      }),
+    );
+    expect(attRecalled.personal_agent_task).toBeUndefined();
+
+    const nullTask = selectMessage(local, msg({ edit_version: 1, personal_agent_task: null }));
+    expect(nullTask.personal_agent_task).toBeUndefined();
+  });
+
+  it("delta === 0 clears omitted retry_input_id, merges task status with terminal precedence, and clears on recall/null", () => {
+    const local = msg({
+      edit_version: 1,
+      personal_agent_retry_input_id: "in-1",
+      personal_agent_task: paTask({
+        status: "completed",
+        task_status: "completed",
+        approval_pending: false,
+        approval_id: null,
+        has_result: true,
+      }),
+    });
+
+    const clearedRetry = selectMessage(
+      local,
+      msg({
+        edit_version: 1,
+        personal_agent_task: paTask({
+          status: "waiting",
+          task_status: "waiting",
+          approval_pending: true,
+          has_result: false,
+          artifact_count: 4,
+        }),
+      }),
+    );
+    expect(clearedRetry.personal_agent_retry_input_id).toBeUndefined();
+    expect(clearedRetry.personal_agent_task?.status).toBe("completed");
+    expect(clearedRetry.personal_agent_task?.has_result).toBe(true);
+    expect(clearedRetry.personal_agent_task?.artifact_count).toBe(4);
+
+    const clearedTask = selectMessage(local, msg({ edit_version: 1, personal_agent_task: null }));
+    expect(clearedTask.personal_agent_task).toBeUndefined();
+  });
+});
+
+describe("personalAgentTaskSync preserveNewer & bounded follow-up (H-26)", () => {
+  beforeEach(() => {
+    resetPaTaskWsState();
+    setState(resetSessionState());
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetPaTaskWsState();
+    setState(resetSessionState());
+  });
+
+  it("preserves HTTP-only fields when WS update interleaves with in-flight refresh and bounds follow-up refresh to 1", async () => {
+    const initial = msg({
+      id: "m-sync",
+      conversation_id: CONV,
+      personal_agent_task: paTask({
+        status: "running",
+        task_status: "running",
+        approval_pending: false,
+        approval_id: null,
+        can_approve: false,
+        can_reject: false,
+        has_detail: true,
+        has_instruction: true,
+        approval_callback_supported: true,
+      }),
+    });
+    setState({
+      conversations: [conv(CONV, { kind: "dm" })],
+      messages: { [CONV]: [initial] },
+    });
+
+    let resolveFirst!: (v: { messages: MessageView[]; has_more: boolean }) => void;
+    const refreshSpy = vi
+      .spyOn(msgs, "refresh")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValue({
+        messages: [
+          msg({
+            id: "m-sync",
+            conversation_id: CONV,
+            personal_agent_task: paTask({
+              status: "waiting",
+              task_status: "waiting",
+              approval_pending: true,
+              approval_id: null,
+              approval_callback_supported: true,
+            }),
+          }),
+        ],
+        has_more: false,
+      });
+
+    // 1. WS frame triggers refresh #1 (without operation_id/approval_status)
+    handlePersonalAgentTaskUpdated(
+      {
+        type: "personal_agent_task_updated",
+        conversation_id: CONV,
+        task_id: "task-1",
+        task_status: "running",
+        cancel_requested: false,
+        message_ids: ["m-sync"],
+        message_updates: [
+          {
+            message_id: "m-sync",
+            status: "running",
+            approval_pending: false,
+            can_cancel: true,
+            can_approve: false,
+            can_reject: false,
+            artifact_count: 0,
+          },
+        ],
+        artifact_count: 0,
+        updated_at: "2026-01-01T00:01:00.000000Z",
+      },
+      () => true,
+    );
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+    // 2. While refresh #1 is in flight, a newer non-terminal WS frame updates artifact_count & status
+    //    (with operation_id set, so it does not fire a competing refresh)
+    handlePersonalAgentTaskUpdated(
+      {
+        type: "personal_agent_task_updated",
+        conversation_id: CONV,
+        task_id: "task-1",
+        task_status: "progress",
+        cancel_requested: false,
+        message_ids: ["m-sync"],
+        message_updates: [
+          {
+            message_id: "m-sync",
+            status: "progress",
+            approval_pending: false,
+            can_cancel: true,
+            can_approve: false,
+            can_reject: false,
+            artifact_count: 2,
+          },
+        ],
+        operation_id: "op-1",
+        artifact_count: 2,
+        updated_at: "2026-01-01T00:02:00.000000Z",
+      },
+      () => true,
+    );
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Refresh #1 resolves with older HTTP status (running) + HTTP-only has_result=true
+    resolveFirst({
+      messages: [
+        msg({
+          id: "m-sync",
+          conversation_id: CONV,
+          personal_agent_task: paTask({
+            status: "running",
+            task_status: "running",
+            approval_pending: false,
+            approval_id: null,
+            has_detail: true,
+            has_instruction: true,
+            has_result: true,
+            approval_callback_supported: true,
+            artifact_count: 0,
+          }),
+        }),
+      ],
+      has_more: false,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    const afterInterleave = getState().messages[CONV][0].personal_agent_task!;
+    expect(afterInterleave.status).toBe("progress");
+    expect(afterInterleave.has_detail).toBe(true);
+    expect(afterInterleave.has_result).toBe(true);
+    expect(afterInterleave.artifact_count).toBe(2);
+
+    // 4. Waiting frame with !approval_id triggers refresh #2; response still has !approval_id ->
+    //    bounded follow-up fires refresh #3 (allowFollowUp=false), and stops there (no #4).
+    handlePersonalAgentTaskUpdated(
+      {
+        type: "personal_agent_task_updated",
+        conversation_id: CONV,
+        task_id: "task-1",
+        task_status: "waiting",
+        cancel_requested: false,
+        message_ids: ["m-sync"],
+        message_updates: [
+          {
+            message_id: "m-sync",
+            status: "waiting",
+            approval_pending: true,
+            can_cancel: true,
+            can_approve: true,
+            can_reject: true,
+            artifact_count: 2,
+          },
+        ],
+        operation_id: "op-1",
+        approval_status: "pending",
+        artifact_count: 2,
+        updated_at: "2026-01-01T00:03:00.000000Z",
+      },
+      () => true,
+    );
+
+    await vi.waitFor(() => {
+      expect(refreshSpy).toHaveBeenCalledTimes(3);
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(refreshSpy).toHaveBeenCalledTimes(3);
+
+    // 5. A subsequent WS approval frame on the same shared message can still refresh again
+    handlePersonalAgentTaskUpdated(
+      {
+        type: "personal_agent_task_updated",
+        conversation_id: CONV,
+        task_id: "task-1",
+        task_status: "waiting",
+        cancel_requested: false,
+        message_ids: ["m-sync"],
+        message_updates: [
+          {
+            message_id: "m-sync",
+            status: "waiting",
+            approval_pending: true,
+            can_cancel: true,
+            can_approve: true,
+            can_reject: true,
+            artifact_count: 2,
+          },
+        ],
+        operation_id: "op-2",
+        approval_status: "pending",
+        artifact_count: 2,
+        updated_at: "2026-01-01T00:04:00.000000Z",
+      },
+      () => true,
+    );
+    await vi.waitFor(() => {
+      expect(refreshSpy).toHaveBeenCalledTimes(5);
+    });
   });
 });

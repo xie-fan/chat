@@ -2,7 +2,7 @@ import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from "
 import { ApiError } from "../../api";
 import { copyPlainText } from "../../clipboard";
 import { saveAttachment } from "../../download";
-import { useAppSelector } from "../../store";
+import { getState, useAppSelector } from "../../store";
 import { bindStyles } from "../../styles/cx";
 import type {
   AttachmentView,
@@ -21,10 +21,12 @@ import {
   executePersonalAgentTaskAction,
   fetchMessageTaskDetail,
   getCachedMessageTaskDetail,
+  getInflightTaskAction,
   invalidateMessageTaskDetails,
   isTerminalTaskStatus,
   purgeMessageTaskDetail,
   shortSessionTag,
+  subscribeInflightTaskActions,
   taskArtifactToView,
   taskAttachmentToView,
   taskExecutorLabel,
@@ -141,6 +143,15 @@ const PersonalAgentTaskBlock = memo(function PersonalAgentTaskBlock({
   const [detailError, setDetailError] = useState<{ message: string; gone: boolean } | null>(null);
 
   const [pendingAction, setPendingAction] = useState<TaskActionKind | null>(null);
+  const effectiveOpId =
+    task.operation_id ??
+    detail?.actions.approval_op_id ??
+    detail?.actions.cancel_target_op_id ??
+    null;
+  const [sharedPending, setSharedPending] = useState<TaskActionKind | null>(() =>
+    getInflightTaskAction(task.task_id, effectiveOpId, m.id),
+  );
+  const activePending = pendingAction ?? sharedPending;
   const [actionError, setActionError] = useState<{
     action: TaskActionKind;
     message: string;
@@ -148,8 +159,13 @@ const PersonalAgentTaskBlock = memo(function PersonalAgentTaskBlock({
   } | null>(null);
 
   const mountedRef = useRef(true);
+  const actionPendingRef = useRef(false);
+  const actionGenRef = useRef(0);
   const detailReqGenRef = useRef(0);
   const lastEventSeqRef = useRef(0);
+  const expandEventSeqRef = useRef(0);
+  const wasOpenRef = useRef(false);
+  const wasOpenWsRef = useRef(false);
   const prevWsReadyRef = useRef(true);
 
   const taskEvent = useAppSelector((s) => (isOpen ? s.personalAgentTaskEvent : null));
@@ -162,11 +178,22 @@ const PersonalAgentTaskBlock = memo(function PersonalAgentTaskBlock({
     };
   }, []);
 
+  useEffect(() => {
+    const sync = () =>
+      setSharedPending(getInflightTaskAction(task.task_id, effectiveOpId, m.id));
+    sync();
+    return subscribeInflightTaskActions(sync);
+  }, [task.task_id, effectiveOpId, m.id]);
+
   // 消息切换或撤回时重置本地展开态与详情缓存
   useEffect(() => {
     if (m.deleted_at) {
       purgeMessageTaskDetail(m.id);
     }
+    actionPendingRef.current = false;
+    expandEventSeqRef.current = 0;
+    wasOpenRef.current = false;
+    wasOpenWsRef.current = false;
     setOpenInstruction(false);
     setOpenResult(false);
     setDetail(m.deleted_at ? null : getCachedMessageTaskDetail(m.id));
@@ -219,8 +246,19 @@ const PersonalAgentTaskBlock = memo(function PersonalAgentTaskBlock({
 
   // 详情展开期间，收到当前消息的 WS 任务更新或撤回事件时按需刷新
   useEffect(() => {
-    if (!isOpen || !taskEvent) return;
-    if (taskEvent.seq === lastEventSeqRef.current) return;
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      lastEventSeqRef.current = getState().personalAgentTaskEvent?.seq ?? 0;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      if (!taskEvent || taskEvent.seq <= expandEventSeqRef.current) {
+        lastEventSeqRef.current = taskEvent?.seq ?? 0;
+        return;
+      }
+    }
+    if (!taskEvent || taskEvent.seq === lastEventSeqRef.current) return;
     lastEventSeqRef.current = taskEvent.seq;
     if (taskEvent.convId !== convId) return;
     const hit = taskEvent.recalled || taskEvent.messageIds.includes(m.id);
@@ -231,9 +269,16 @@ const PersonalAgentTaskBlock = memo(function PersonalAgentTaskBlock({
 
   // 断网重连后，若详情正处于展开状态则同步最新详情
   useEffect(() => {
+    if (!isOpen) {
+      wasOpenWsRef.current = false;
+      prevWsReadyRef.current = wsReady;
+      return;
+    }
+    const wasOpen = wasOpenWsRef.current;
+    wasOpenWsRef.current = true;
     const wasReady = prevWsReadyRef.current;
     prevWsReadyRef.current = wsReady;
-    if (isOpen && !wasReady && wsReady) {
+    if (wasOpen && !wasReady && wsReady) {
       invalidateMessageTaskDetails([m.id]);
       void loadDetail(true);
     }
@@ -254,17 +299,25 @@ const PersonalAgentTaskBlock = memo(function PersonalAgentTaskBlock({
   const handleToggleInstruction = () => {
     const next = !openInstruction;
     setOpenInstruction(next);
-    if (next) void loadDetail(false);
+    if (next) {
+      expandEventSeqRef.current = getState().personalAgentTaskEvent?.seq ?? 0;
+      void loadDetail(false);
+    }
   };
 
   const handleToggleResult = () => {
     const next = !openResult;
     setOpenResult(next);
-    if (next) void loadDetail(false);
+    if (next) {
+      expandEventSeqRef.current = getState().personalAgentTaskEvent?.seq ?? 0;
+      void loadDetail(false);
+    }
   };
 
   const runAction = async (action: TaskActionKind) => {
-    if (pendingAction) return;
+    if (actionPendingRef.current || activePending) return;
+    actionPendingRef.current = true;
+    const gen = ++actionGenRef.current;
     setPendingAction(action);
     setActionError(null);
     try {
@@ -291,6 +344,7 @@ const PersonalAgentTaskBlock = memo(function PersonalAgentTaskBlock({
         }
       }
     } finally {
+      if (actionGenRef.current === gen) actionPendingRef.current = false;
       if (mountedRef.current) setPendingAction(null);
     }
   };
@@ -385,10 +439,10 @@ const PersonalAgentTaskBlock = memo(function PersonalAgentTaskBlock({
           <button
             type="button"
             className={cx("pa-btn-cancel")}
-            disabled={pendingAction !== null}
+            disabled={activePending !== null}
             onClick={() => void runAction("cancel")}
           >
-            {pendingAction === "cancel"
+            {activePending === "cancel"
               ? "取消中…"
               : task.status === "queued"
                 ? "取消排队"
@@ -403,20 +457,20 @@ const PersonalAgentTaskBlock = memo(function PersonalAgentTaskBlock({
             <button
               type="button"
               className={cx("pa-btn-approve")}
-              disabled={pendingAction !== null}
+              disabled={activePending !== null}
               onClick={() => void runAction("approve")}
             >
-              {pendingAction === "approve" ? "提交中…" : "允许执行"}
+              {activePending === "approve" ? "提交中…" : "允许执行"}
             </button>
           )}
           {canReject && (
             <button
               type="button"
               className={cx("pa-btn-reject")}
-              disabled={pendingAction !== null}
+              disabled={activePending !== null}
               onClick={() => void runAction("reject")}
             >
-              {pendingAction === "reject" ? "提交中…" : "拒绝"}
+              {activePending === "reject" ? "提交中…" : "拒绝"}
             </button>
           )}
           {task.approval_callback_supported && (
@@ -438,7 +492,7 @@ const PersonalAgentTaskBlock = memo(function PersonalAgentTaskBlock({
             <button
               type="button"
               className={cx("pa-err-retry")}
-              disabled={pendingAction !== null}
+              disabled={activePending !== null}
               onClick={() => void runAction(actionError.action)}
             >
               重试

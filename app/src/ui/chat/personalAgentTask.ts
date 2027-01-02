@@ -40,10 +40,12 @@ export function taskExecutorLabel(taskKind: string, executor: string): string {
       return "Antigravity";
     case "codex":
       return "Codex";
+    case "claude":
     case "claude_code":
       return "Claude Code";
     case "pi":
       return "Pi";
+    case "deepseek":
     case "dsh":
       return "DeepSeek Harness";
     case "auto":
@@ -234,20 +236,40 @@ interface CachedDetail {
   eventSeq: number;
 }
 
+interface InflightDetail {
+  promise: Promise<MessageTaskDetailView>;
+  eventSeq: number;
+  invalidated: boolean;
+}
+
 let cacheSession = -1;
 const detailCache = new Map<string, CachedDetail>();
-const detailInflight = new Map<string, Promise<MessageTaskDetailView>>();
+const detailInflight = new Map<string, InflightDetail>();
 const pendingClientOps = new Map<string, string>();
-const inflightActions = new Set<string>();
+const inflightActions = new Map<string, TaskActionKind>();
+const inflightOpActions = new Map<string, TaskActionKind>();
+const inflightActionListeners = new Set<() => void>();
+
+function notifyInflightTaskActions(): void {
+  for (const cb of [...inflightActionListeners]) cb();
+}
+
+function clearInflightDetails(): void {
+  for (const inflight of detailInflight.values()) inflight.invalidated = true;
+  detailInflight.clear();
+}
 
 function ensureSessionScope(): number {
   const cur = session();
   if (cur !== cacheSession) {
     cacheSession = cur;
     detailCache.clear();
-    detailInflight.clear();
+    clearInflightDetails();
     pendingClientOps.clear();
+    const hadInflight = inflightActions.size > 0 || inflightOpActions.size > 0;
     inflightActions.clear();
+    inflightOpActions.clear();
+    if (hadInflight) notifyInflightTaskActions();
   }
   return cur;
 }
@@ -255,9 +277,36 @@ function ensureSessionScope(): number {
 export function resetPersonalAgentTaskCache(): void {
   cacheSession = -1;
   detailCache.clear();
-  detailInflight.clear();
+  clearInflightDetails();
   pendingClientOps.clear();
+  const hadInflight = inflightActions.size > 0 || inflightOpActions.size > 0;
   inflightActions.clear();
+  inflightOpActions.clear();
+  if (hadInflight) notifyInflightTaskActions();
+}
+
+export function subscribeInflightTaskActions(cb: () => void): () => void {
+  inflightActionListeners.add(cb);
+  return () => {
+    inflightActionListeners.delete(cb);
+  };
+}
+
+export function getInflightTaskAction(
+  taskId: string,
+  opId?: string | null,
+  messageId?: string | null,
+): TaskActionKind | null {
+  ensureSessionScope();
+  if (opId) {
+    const opAct = inflightOpActions.get(`${taskId}:${opId}`);
+    if (opAct) return opAct;
+  }
+  if (messageId) {
+    const msgAct = inflightActions.get(`${taskId}:${messageId}`);
+    if (msgAct) return msgAct;
+  }
+  return null;
 }
 
 export function getCachedMessageTaskDetail(messageId: string): MessageTaskDetailView | null {
@@ -269,17 +318,22 @@ export function invalidateMessageTaskDetails(messageIds?: readonly string[]): vo
   ensureSessionScope();
   if (!messageIds) {
     for (const entry of detailCache.values()) entry.stale = true;
+    for (const inflight of detailInflight.values()) inflight.invalidated = true;
     return;
   }
   for (const id of messageIds) {
     const entry = detailCache.get(id);
     if (entry) entry.stale = true;
+    const inflight = detailInflight.get(id);
+    if (inflight) inflight.invalidated = true;
   }
 }
 
 export function purgeMessageTaskDetail(messageId: string): void {
   ensureSessionScope();
   detailCache.delete(messageId);
+  const inflight = detailInflight.get(messageId);
+  if (inflight) inflight.invalidated = true;
   detailInflight.delete(messageId);
 }
 
@@ -294,12 +348,26 @@ export async function fetchMessageTaskDetail(
     return cached.detail;
   }
   const existing = detailInflight.get(messageId);
-  if (existing && !opts?.force) return existing;
+  if (
+    existing &&
+    !existing.invalidated &&
+    (!opts?.force || existing.eventSeq === curEventSeq)
+  ) {
+    return existing.promise;
+  }
+  if (existing) {
+    existing.invalidated = true;
+  }
 
-  const req = personalAgentApi
+  const entry: InflightDetail = {
+    promise: null as unknown as Promise<MessageTaskDetailView>,
+    eventSeq: curEventSeq,
+    invalidated: false,
+  };
+  entry.promise = personalAgentApi
     .messageDetail(messageId)
     .then((detail) => {
-      if (sess === session()) {
+      if (sess === session() && detailInflight.get(messageId) === entry && !entry.invalidated) {
         detailCache.set(messageId, {
           detail,
           stale: false,
@@ -309,18 +377,24 @@ export async function fetchMessageTaskDetail(
       return detail;
     })
     .catch((err) => {
-      if (sess === session() && err instanceof ApiError && err.status === 404) {
+      if (
+        sess === session() &&
+        detailInflight.get(messageId) === entry &&
+        !entry.invalidated &&
+        err instanceof ApiError &&
+        err.status === 404
+      ) {
         detailCache.delete(messageId);
       }
       throw err;
     })
     .finally(() => {
-      if (detailInflight.get(messageId) === req) {
+      if (detailInflight.get(messageId) === entry) {
         detailInflight.delete(messageId);
       }
     });
-  detailInflight.set(messageId, req);
-  return req;
+  detailInflight.set(messageId, entry);
+  return entry.promise;
 }
 
 // ---------- 任务动作执行（精确目标 + 幂等重试 + 服务端事实为准） ----------
@@ -371,18 +445,38 @@ export function formatTaskActionError(err: unknown, action: TaskActionKind): str
 function patchMessageStatusFromResp(
   convId: string,
   messageId: string,
+  targetOpId: string,
   resp: OperateTaskResp,
   action: TaskActionKind,
 ): void {
+  const taskId = resp.task.id;
+  const matches = (m: MessageView): boolean => {
+    if (m.deleted_at || !m.personal_agent_task) return false;
+    if (m.id === messageId) return true;
+    const t = m.personal_agent_task;
+    return (
+      t.task_id === taskId &&
+      (!t.operation_id ||
+        t.operation_id === targetOpId ||
+        t.operation_id === resp.operation.id)
+    );
+  };
+  const invalidateIds = new Set<string>([messageId]);
   setState((cur) => {
     const patch = (m: MessageView): MessageView => {
-      if (m.id !== messageId || m.deleted_at || !m.personal_agent_task) return m;
-      const t = m.personal_agent_task;
-      const nextStatus = action === "cancel"
-        ? resp.task.status === "canceled" || resp.operation.status === "canceled"
-          ? "canceled"
-          : t.status
-        : resp.operation.status;
+      if (!matches(m)) return m;
+      const t = m.personal_agent_task!;
+      const nextStatus =
+        action === "cancel"
+          ? (t.operation_id
+              ? resp.task.status === "canceled" ||
+                (resp.operation.id === targetOpId && resp.operation.status === "canceled")
+              : resp.task.status === "canceled")
+            ? "canceled"
+            : t.operation_id
+              ? t.status
+              : resp.task.status
+          : resp.operation.status;
       const terminal = isTerminalTaskStatus(nextStatus);
       const pendingApproval = !terminal && nextStatus === "waiting" && t.approval_pending;
       return {
@@ -401,10 +495,22 @@ function patchMessageStatusFromResp(
       };
     };
     const list = cur.messages[convId];
-    const hasInList = list?.some((m) => m.id === messageId && Boolean(m.personal_agent_task));
-    const hasInConv = cur.conversations.some(
-      (c) => c.id === convId && c.last_message?.id === messageId && Boolean(c.last_message.personal_agent_task),
-    );
+    let hasInList = false;
+    if (list) {
+      for (const m of list) {
+        if (matches(m)) {
+          hasInList = true;
+          invalidateIds.add(m.id);
+        }
+      }
+    }
+    let hasInConv = false;
+    for (const c of cur.conversations) {
+      if (c.id === convId && c.last_message && matches(c.last_message)) {
+        hasInConv = true;
+        invalidateIds.add(c.last_message.id);
+      }
+    }
     if (!hasInList && !hasInConv) return {};
     return {
       ...(hasInList && list ? { messages: { ...cur.messages, [convId]: list.map(patch) } } : {}),
@@ -417,6 +523,7 @@ function patchMessageStatusFromResp(
         : {}),
     };
   });
+  invalidateMessageTaskDetails(Array.from(invalidateIds));
 }
 
 function refreshSingleMessage(convId: string, messageId: string, sess: number): void {
@@ -444,12 +551,15 @@ export async function executePersonalAgentTaskAction(params: {
   const sess = ensureSessionScope();
   const lockKey = `${taskId}:${messageId}`;
   if (inflightActions.has(lockKey)) return { ok: true, skipped: true };
-  inflightActions.add(lockKey);
+  inflightActions.set(lockKey, action);
+  notifyInflightTaskActions();
 
   let detail = params.detail ?? getCachedMessageTaskDetail(messageId);
   let opId: string | null = null;
   let approvalId: string | null = null;
   let opKey = "";
+  let opLockKey = "";
+  let acquiredOpLock = false;
 
   try {
     if (action === "cancel") {
@@ -496,6 +606,14 @@ export async function executePersonalAgentTaskAction(params: {
       }
     }
 
+    opLockKey = `${taskId}:${opId}`;
+    if (inflightOpActions.has(opLockKey)) {
+      return { ok: true, skipped: true };
+    }
+    inflightOpActions.set(opLockKey, action);
+    acquiredOpLock = true;
+    notifyInflightTaskActions();
+
     opKey = `${taskId}:${opId}:${action}`;
     let clientOpId = pendingClientOps.get(opKey);
     if (!clientOpId) {
@@ -513,8 +631,7 @@ export async function executePersonalAgentTaskAction(params: {
     if (sess !== session()) return { ok: false, skipped: true };
 
     pendingClientOps.delete(opKey);
-    invalidateMessageTaskDetails([messageId]);
-    patchMessageStatusFromResp(convId, messageId, resp, action);
+    patchMessageStatusFromResp(convId, messageId, opId, resp, action);
     return { ok: true, resp };
   } catch (err) {
     if (sess !== session()) return { ok: false, skipped: true };
@@ -544,6 +661,13 @@ export async function executePersonalAgentTaskAction(params: {
       message: formatTaskActionError(err, action),
     };
   } finally {
-    inflightActions.delete(lockKey);
+    let changed = false;
+    if (acquiredOpLock && opLockKey && inflightOpActions.delete(opLockKey)) {
+      changed = true;
+    }
+    if (inflightActions.delete(lockKey)) {
+      changed = true;
+    }
+    if (changed) notifyInflightTaskActions();
   }
 }

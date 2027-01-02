@@ -21,6 +21,7 @@ import {
   selectPersonalAgent,
   setState,
 } from "./store";
+import { mergePersonalAgentTaskStatus } from "./stores/chatSlice";
 import type {
   MessageView,
   PersonalAgentMessageStatusUpdate,
@@ -169,8 +170,55 @@ function preserveNewer(
   return incoming.map((m) => {
     if (m.deleted_at || (wsSeqByMsg.get(m.id) ?? 0) <= beforeSeq) return m;
     const live = byId.get(m.id)?.personal_agent_task;
-    return live ? { ...m, personal_agent_task: live } : m;
+    return live
+      ? {
+          ...m,
+          personal_agent_task: m.personal_agent_task
+            ? mergePersonalAgentTaskStatus(m.personal_agent_task, live)
+            : live,
+        }
+      : m;
   });
+}
+
+function refreshMessagesForTask(
+  convId: string,
+  ids: string[],
+  isCurrent: () => boolean,
+  sess: number,
+  allowFollowUp: boolean,
+): void {
+  if (!ids.length) return;
+  const beforeSeq = wsSeq;
+  void msgs
+    .refresh(convId, ids)
+    .then((p) => {
+      if (!isCurrent() || sess !== session() || !p.messages.length) return;
+      let followUpIds: string[] = [];
+      setState((cur) => {
+        const merged = preserveNewer(cur.messages[convId], p.messages, beforeSeq);
+        const patch = applyRefreshed(cur, convId, merged);
+        if (allowFollowUp) {
+          const mergedIds = new Set(merged.map((m) => m.id));
+          const list = patch.messages?.[convId] ?? merged;
+          followUpIds = list
+            .filter(
+              (m) =>
+                mergedIds.has(m.id) &&
+                !m.deleted_at &&
+                m.personal_agent_task?.approval_pending &&
+                m.personal_agent_task.approval_callback_supported &&
+                !m.personal_agent_task.approval_id,
+            )
+            .map((m) => m.id);
+        }
+        return patch;
+      });
+      if (allowFollowUp && followUpIds.length > 0) {
+        refreshMessagesForTask(convId, followUpIds, isCurrent, sess, false);
+      }
+    })
+    .catch(() => {});
 }
 
 export function handlePersonalAgentTaskUpdated(
@@ -225,21 +273,7 @@ export function handlePersonalAgentTaskUpdated(
   setState((cur) => applyPersonalAgentTaskUpdate(cur, f, validUpdates));
 
   if (refreshIds.length > 0) {
-    const sess = session();
-    const beforeSeq = wsSeq;
-    void msgs
-      .refresh(f.conversation_id, refreshIds)
-      .then((p) => {
-        if (!isCurrent() || sess !== session() || !p.messages.length) return;
-        setState((cur) =>
-          applyRefreshed(
-            cur,
-            f.conversation_id,
-            preserveNewer(cur.messages[f.conversation_id], p.messages, beforeSeq),
-          ),
-        );
-      })
-      .catch(() => {});
+    refreshMessagesForTask(f.conversation_id, refreshIds, isCurrent, session(), true);
   }
 }
 

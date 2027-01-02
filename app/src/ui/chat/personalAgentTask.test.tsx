@@ -63,7 +63,10 @@ import PersonalAgentTaskBlock from "./PersonalAgentTaskBlock";
 import {
   executePersonalAgentTaskAction,
   fetchMessageTaskDetail,
+  getCachedMessageTaskDetail,
+  invalidateMessageTaskDetails,
   resetPersonalAgentTaskCache,
+  taskExecutorLabel,
   taskStatusMeta,
 } from "./personalAgentTask";
 
@@ -752,5 +755,513 @@ describe("PersonalAgentTaskBlock UI, security, actions & cache lifecycle", () =>
     clearSession(true);
     await fetchMessageTaskDetail("m-sess");
     expect(mockApi.messageDetail).toHaveBeenCalledTimes(2);
+  });
+
+  it("maps canonical claude and deepseek executor ids alongside legacy aliases (M-45)", async () => {
+    expect(taskExecutorLabel("harness", "claude")).toBe("Claude Code");
+    expect(taskExecutorLabel("harness", "claude_code")).toBe("Claude Code");
+    expect(taskExecutorLabel("harness", "deepseek")).toBe("DeepSeek Harness");
+    expect(taskExecutorLabel("harness", "dsh")).toBe("DeepSeek Harness");
+
+    const claudeTask = makeStatus({ task_kind: "harness", executor: "claude" });
+    const deepseekTask = makeStatus({ task_kind: "harness", executor: "deepseek" });
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <div>
+          <PersonalAgentTaskBlock
+            m={makeMsg("m-claude", 10, { personal_agent_task: claudeTask })}
+            convId="dm-pa"
+            task={claudeTask}
+            interactive
+            onOpenPreview={vi.fn()}
+          />
+          <PersonalAgentTaskBlock
+            m={makeMsg("m-deepseek", 11, { personal_agent_task: deepseekTask })}
+            convId="dm-pa"
+            task={deepseekTask}
+            interactive
+            onOpenPreview={vi.fn()}
+          />
+        </div>,
+      );
+    });
+    expect(container.textContent).toContain("Claude Code");
+    expect(container.textContent).toContain("DeepSeek Harness");
+    await act(async () => root.unmount());
+  });
+
+  it("avoids duplicate GET /detail on first expand with pre-existing taskEvent and ignores stale inflight completion (L-21)", async () => {
+    const task = makeStatus({
+      task_kind: "harness",
+      executor: "codex",
+      status: "running",
+      task_status: "running",
+      approval_pending: false,
+      approval_id: null,
+      can_approve: false,
+      can_reject: false,
+      has_instruction: true,
+      has_result: true,
+    });
+    const msg = makeMsg("m-l21", 12, { personal_agent_task: task });
+
+    // Pre-existing personalAgentTaskEvent in store before user clicks expand
+    setState({
+      personalAgentTaskEvent: {
+        seq: 5,
+        convId: "dm-pa",
+        messageIds: ["m-l21"],
+      },
+    });
+    mockApi.messageDetail.mockResolvedValueOnce(
+      makeDetail({ message_id: "m-l21", title: "首次展开详情" }),
+    );
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <PersonalAgentTaskBlock
+          m={msg}
+          convId="dm-pa"
+          task={task}
+          interactive
+          onOpenPreview={vi.fn()}
+        />,
+      );
+    });
+    expect(mockApi.messageDetail).not.toHaveBeenCalled();
+
+    // First expand sends exactly 1 GET /detail (NOT 2!)
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="pa-toggle-instruction"]')?.click();
+    });
+    expect(mockApi.messageDetail).toHaveBeenCalledTimes(1);
+    expect(mockApi.messageDetail).toHaveBeenCalledWith("m-l21");
+
+    // Subsequent live event while open refreshes detail
+    mockApi.messageDetail.mockResolvedValueOnce(
+      makeDetail({
+        message_id: "m-l21",
+        operation: {
+          ...makeDetail().operation!,
+          delivered_instruction: "实时更新后的指令",
+        },
+      }),
+    );
+    await act(async () => {
+      setState({
+        personalAgentTaskEvent: {
+          seq: 6,
+          convId: "dm-pa",
+          messageIds: ["m-l21"],
+        },
+      });
+    });
+    expect(mockApi.messageDetail).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[data-testid="pa-delivered-instruction"]')?.textContent).toBe(
+      "实时更新后的指令",
+    );
+
+    await act(async () => root.unmount());
+
+    // Out-of-order inflight completion: invalidated earlier request must not overwrite newer cache
+    let resolveReq1!: (v: MessageTaskDetailView) => void;
+    let resolveReq2!: (v: MessageTaskDetailView) => void;
+    mockApi.messageDetail
+      .mockImplementationOnce(() => new Promise((r) => { resolveReq1 = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveReq2 = r; }));
+
+    const p1 = fetchMessageTaskDetail("m-race");
+    invalidateMessageTaskDetails(["m-race"]);
+    const p2 = fetchMessageTaskDetail("m-race", { force: true });
+
+    resolveReq2(makeDetail({ message_id: "m-race", title: "fresh-detail" }));
+    await p2;
+    expect(getCachedMessageTaskDetail("m-race")?.title).toBe("fresh-detail");
+
+    resolveReq1(makeDetail({ message_id: "m-race", title: "stale-detail" }));
+    await p1;
+    expect(getCachedMessageTaskDetail("m-race")?.title).toBe("fresh-detail");
+
+    // Subsequent non-forced read hits fresh cache with 0 extra requests
+    const cached = await fetchMessageTaskDetail("m-race");
+    expect(cached.title).toBe("fresh-detail");
+    expect(mockApi.messageDetail).toHaveBeenCalledTimes(4);
+  });
+
+  it("shares operation mutex across bubbles, prevents same-tick double click, disables sibling buttons, and patches both bubbles (H-27)", async () => {
+    const taskOp1 = makeStatus({
+      task_id: "task-1",
+      operation_id: "op-1",
+      approval_id: "appr-1",
+      status: "waiting",
+      task_status: "waiting",
+      approval_pending: true,
+      can_approve: true,
+      can_reject: true,
+      can_cancel: true,
+    });
+    const taskOp2 = makeStatus({
+      task_id: "task-1",
+      operation_id: "op-2",
+      approval_id: "appr-2",
+      status: "waiting",
+      task_status: "waiting",
+      approval_pending: true,
+      can_approve: true,
+      can_reject: true,
+      can_cancel: true,
+    });
+    const m1 = makeMsg("m-b1", 1, { personal_agent_task: taskOp1 });
+    const m2 = makeMsg("m-b2", 2, { personal_agent_task: { ...taskOp1 } });
+    const m3 = makeMsg("m-op2", 3, { personal_agent_task: taskOp2 });
+
+    setState({
+      conversations: [makeConv("dm-pa")],
+      messages: { "dm-pa": [m1, m2, m3] },
+    });
+
+    let resolveAction!: (v: unknown) => void;
+    mockApi.taskAction.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveAction = resolve; }),
+    );
+
+    const root = createRoot(container);
+    const renderAll = () => {
+      const msgsList = getState().messages["dm-pa"] ?? [];
+      root.render(
+        <div>
+          {msgsList.map((msg) => (
+            <div key={msg.id} data-msg-id={msg.id}>
+              <PersonalAgentTaskBlock
+                m={msg}
+                convId="dm-pa"
+                task={msg.personal_agent_task!}
+                interactive
+                onOpenPreview={vi.fn()}
+              />
+            </div>
+          ))}
+        </div>,
+      );
+    };
+    await act(async () => renderAll());
+
+    const btnIn = (msgId: string, label: string) =>
+      Array.from(
+        container.querySelectorAll<HTMLButtonElement>(`[data-msg-id="${msgId}"] button`),
+      ).find((b) => b.textContent === label)!;
+
+    const b1Approve = btnIn("m-b1", "允许执行");
+    const b2Approve = btnIn("m-b2", "允许执行");
+    const b2Reject = btnIn("m-b2", "拒绝");
+    const b3Approve = btnIn("m-op2", "允许执行");
+
+    // Same-tick double click on m-b1 invokes taskAction only once
+    await act(async () => {
+      b1Approve.click();
+      b1Approve.click();
+    });
+    expect(mockApi.taskAction).toHaveBeenCalledTimes(1);
+
+    // Sibling bubble sharing (task-1, op-1) is disabled while in flight; op-2 bubble stays enabled
+    expect(b2Approve.disabled).toBe(true);
+    expect(b2Reject.disabled).toBe(true);
+    expect(b2Approve.textContent).toBe("提交中…");
+    expect(b3Approve.disabled).toBe(false);
+
+    // Direct competing action on m-b2 for same (task-1, op-1) is skipped
+    const skipped = await executePersonalAgentTaskAction({
+      convId: "dm-pa",
+      messageId: "m-b2",
+      taskId: "task-1",
+      action: "reject",
+      statusView: m2.personal_agent_task!,
+    });
+    expect(skipped).toEqual({ ok: true, skipped: true });
+    expect(mockApi.taskAction).toHaveBeenCalledTimes(1);
+
+    // Resolve action -> both m-b1 and m-b2 are patched, m-op2 stays waiting
+    await act(async () => {
+      resolveAction({
+        task: { id: "task-1", status: "queued", cancel_requested: false, updated_at: "2026-01-01T00:01:00Z" },
+        operation: { id: "op-1", status: "queued", approval_status: "approved", updated_at: "2026-01-01T00:01:00Z" },
+        replayed: false,
+      });
+    });
+
+    const updated = getState().messages["dm-pa"];
+    expect(updated[0].personal_agent_task?.status).toBe("queued");
+    expect(updated[0].personal_agent_task?.approval_pending).toBe(false);
+    expect(updated[1].personal_agent_task?.status).toBe("queued");
+    expect(updated[1].personal_agent_task?.approval_pending).toBe(false);
+    expect(updated[2].personal_agent_task?.status).toBe("waiting");
+    expect(updated[2].personal_agent_task?.approval_pending).toBe(true);
+
+    await act(async () => root.unmount());
+  });
+
+  it("disables sibling bubble resolved via detail effectiveOpId, patches cancel targets accurately, and reuses client_op_id across retries (H-27)", async () => {
+    // Sibling bubble without statusView.operation_id resolves effectiveOpId via detail
+    const statusWithOp = makeStatus({
+      task_id: "task-2",
+      operation_id: "op-20",
+      approval_id: "appr-20",
+    });
+    const statusNoOp = makeStatus({
+      task_id: "task-2",
+      operation_id: null,
+      approval_id: null,
+      has_instruction: true,
+    });
+    const mPrimary = makeMsg("m-prim", 1, { personal_agent_task: statusWithOp });
+    const mDetailSibling = makeMsg("m-det", 2, { personal_agent_task: statusNoOp });
+    const mTaskLevel = makeMsg("m-task", 3, {
+      personal_agent_task: makeStatus({
+        task_id: "task-2",
+        operation_id: null,
+        status: "running",
+        task_status: "running",
+        approval_pending: false,
+        approval_id: null,
+        can_approve: false,
+        can_reject: false,
+        can_cancel: true,
+      }),
+    });
+    const mOtherQueued = makeMsg("m-other-q", 4, {
+      personal_agent_task: makeStatus({
+        task_id: "task-2",
+        operation_id: "op-21",
+        status: "queued",
+        task_status: "queued",
+        approval_pending: false,
+        approval_id: null,
+        can_approve: false,
+        can_reject: false,
+        can_cancel: true,
+      }),
+    });
+
+    setState({
+      conversations: [makeConv("dm-pa")],
+      messages: { "dm-pa": [mPrimary, mDetailSibling, mTaskLevel, mOtherQueued] },
+    });
+
+    mockApi.messageDetail.mockResolvedValueOnce(
+      makeDetail({
+        message_id: "m-det",
+        task_id: "task-2",
+        actions: {
+          can_cancel: true,
+          can_approve: true,
+          can_reject: true,
+          approval_op_id: "op-20",
+          approval_id: "appr-20",
+          approval_callback_supported: true,
+          native_ui_required: false,
+        },
+      }),
+    );
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <div>
+          <div data-msg-id="m-prim">
+            <PersonalAgentTaskBlock
+              m={mPrimary}
+              convId="dm-pa"
+              task={statusWithOp}
+              interactive
+              onOpenPreview={vi.fn()}
+            />
+          </div>
+          <div data-msg-id="m-det">
+            <PersonalAgentTaskBlock
+              m={mDetailSibling}
+              convId="dm-pa"
+              task={statusNoOp}
+              interactive
+              onOpenPreview={vi.fn()}
+            />
+          </div>
+        </div>,
+      );
+    });
+
+    // Expand m-det so it loads detail and resolves effectiveOpId = "op-20"
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-msg-id="m-det"] [data-testid="pa-toggle-instruction"]')?.click();
+    });
+
+    let resolveApprove!: (v: unknown) => void;
+    mockApi.taskAction.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveApprove = resolve; }),
+    );
+
+    const btnIn = (msgId: string, label: string) =>
+      Array.from(
+        container.querySelectorAll<HTMLButtonElement>(`[data-msg-id="${msgId}"] button`),
+      ).find((b) => b.textContent === label)!;
+
+    await act(async () => {
+      btnIn("m-prim", "允许执行").click();
+    });
+    expect(btnIn("m-det", "提交中…").disabled).toBe(true);
+
+    await act(async () => {
+      resolveApprove({
+        task: { id: "task-2", status: "queued", cancel_requested: false, updated_at: "2026-01-01T00:01:00Z" },
+        operation: { id: "op-20", status: "queued", approval_status: "approved", updated_at: "2026-01-01T00:01:00Z" },
+        replayed: false,
+      });
+    });
+    await act(async () => root.unmount());
+
+    // Cancel retry reuses client_op_id and patches targetOpId + task-level bubble without forcing "canceled" while another op remains active
+    mockApi.taskAction
+      .mockRejectedValueOnce(new Error("timeout"))
+      .mockResolvedValueOnce({
+        task: { id: "task-2", status: "running", cancel_requested: true, updated_at: "2026-01-01T00:02:00Z" },
+        operation: { id: "op-cancel-row", status: "canceled", approval_status: null, updated_at: "2026-01-01T00:02:00Z" },
+        replayed: false,
+      });
+
+    const c1 = await executePersonalAgentTaskAction({
+      convId: "dm-pa",
+      messageId: "m-prim",
+      taskId: "task-2",
+      action: "cancel",
+      statusView: statusWithOp,
+    });
+    expect(c1.ok).toBe(false);
+    expect(c1.retryable).toBe(true);
+
+    const c2 = await executePersonalAgentTaskAction({
+      convId: "dm-pa",
+      messageId: "m-det",
+      taskId: "task-2",
+      action: "cancel",
+      statusView: { ...statusWithOp, operation_id: "op-20" },
+    });
+    expect(c2.ok).toBe(true);
+    const req1 = mockApi.taskAction.mock.calls[1][1];
+    const req2 = mockApi.taskAction.mock.calls[2][1];
+    expect(req1.operation_id).toBe("op-20");
+    expect(req2.client_op_id).toBe(req1.client_op_id);
+
+    const afterCancel = getState().messages["dm-pa"];
+    // m-prim (targetOpId=op-20) has cancel_requested=true, can_cancel=false
+    expect(afterCancel[0].personal_agent_task?.cancel_requested).toBe(true);
+    expect(afterCancel[0].personal_agent_task?.can_cancel).toBe(false);
+    // m-task (!t.operation_id) reflects resp.task.status ("running"), NOT forced "canceled"
+    expect(afterCancel[2].personal_agent_task?.status).toBe("running");
+    expect(afterCancel[2].personal_agent_task?.cancel_requested).toBe(true);
+    expect(afterCancel[2].personal_agent_task?.can_cancel).toBe(false);
+    // m-other-q (op-21) untouched
+    expect(afterCancel[3].personal_agent_task?.status).toBe("queued");
+    expect(afterCancel[3].personal_agent_task?.can_cancel).toBe(true);
+  });
+
+  it("invalidates cached detail for sibling bubbles appearing after the acted-on message in list (H-27)", async () => {
+    const sharedStatus = makeStatus({
+      task_id: "task-inv",
+      operation_id: "op-inv",
+      approval_id: "appr-inv",
+      status: "waiting",
+      task_status: "waiting",
+      approval_pending: true,
+      can_approve: true,
+      can_reject: true,
+      can_cancel: true,
+    });
+    const mFirst = makeMsg("m-inv-1", 1, { personal_agent_task: sharedStatus });
+    const mSecond = makeMsg("m-inv-2", 2, { personal_agent_task: { ...sharedStatus } });
+
+    setState({
+      conversations: [makeConv("dm-pa")],
+      messages: { "dm-pa": [mFirst, mSecond] },
+    });
+
+    mockApi.messageDetail
+      .mockResolvedValueOnce(
+        makeDetail({
+          message_id: "m-inv-2",
+          task_id: "task-inv",
+          status: "waiting",
+          approval_pending: true,
+          actions: {
+            can_cancel: true,
+            can_approve: true,
+            can_reject: true,
+            approval_op_id: "op-inv",
+            approval_id: "appr-inv",
+            approval_callback_supported: true,
+            native_ui_required: false,
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeDetail({
+          message_id: "m-inv-2",
+          task_id: "task-inv",
+          status: "queued",
+          approval_pending: false,
+          actions: {
+            can_cancel: true,
+            can_approve: false,
+            can_reject: false,
+            approval_callback_supported: true,
+            native_ui_required: false,
+          },
+        }),
+      );
+
+    const beforeDetail = await fetchMessageTaskDetail("m-inv-2");
+    expect(beforeDetail.approval_pending).toBe(true);
+
+    mockApi.taskAction.mockResolvedValueOnce({
+      task: { id: "task-inv", status: "queued", cancel_requested: false, updated_at: "2026-01-01T00:01:00Z" },
+      operation: { id: "op-inv", status: "queued", approval_status: "approved", updated_at: "2026-01-01T00:01:00Z" },
+      replayed: false,
+    });
+
+    const outcome = await executePersonalAgentTaskAction({
+      convId: "dm-pa",
+      messageId: "m-inv-1",
+      taskId: "task-inv",
+      action: "approve",
+      statusView: sharedStatus,
+    });
+    expect(outcome.ok).toBe(true);
+
+    const afterDetail = await fetchMessageTaskDetail("m-inv-2");
+    expect(mockApi.messageDetail).toHaveBeenCalledTimes(2);
+    expect(afterDetail.approval_pending).toBe(false);
+    expect(afterDetail.actions.can_approve).toBe(false);
+  });
+
+  it("does not coalesce a non-forced fetchMessageTaskDetail onto an already-invalidated in-flight request (L-21)", async () => {
+    let resolveReq1!: (v: MessageTaskDetailView) => void;
+    let resolveReq2!: (v: MessageTaskDetailView) => void;
+    mockApi.messageDetail
+      .mockImplementationOnce(() => new Promise((r) => { resolveReq1 = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveReq2 = r; }));
+
+    const p1 = fetchMessageTaskDetail("m-coal");
+    invalidateMessageTaskDetails(["m-coal"]);
+    const p2 = fetchMessageTaskDetail("m-coal");
+    expect(mockApi.messageDetail).toHaveBeenCalledTimes(2);
+
+    resolveReq2(makeDetail({ message_id: "m-coal", title: "fresh-nonforced" }));
+    const d2 = await p2;
+    expect(d2.title).toBe("fresh-nonforced");
+    expect(getCachedMessageTaskDetail("m-coal")?.title).toBe("fresh-nonforced");
+
+    resolveReq1(makeDetail({ message_id: "m-coal", title: "stale-invalidated" }));
+    await p1;
+    expect(getCachedMessageTaskDetail("m-coal")?.title).toBe("fresh-nonforced");
   });
 });
