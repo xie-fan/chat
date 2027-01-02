@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xie-fan/agent/ai"
 	"github.com/xie-fan/agent/task"
 
 	"github.com/xie-fan/chat/agentd/internal/chatapi"
@@ -676,8 +677,8 @@ func TestVerbatimPreservationAndRegisteredOpReuseOnReclaim(t *testing.T) {
 		reclaimCtx,
 		json.RawMessage(`{"host_id":"`+hostID+`","harness":"codex","project_id":"Proj-A","instruction":"  \t\r\n ","verbatim":true}`),
 	)
-	if err == nil {
-		t.Fatalf("expected error for blank verbatim instruction")
+	if err == nil || !errors.Is(err, ai.ErrInvalidToolParams) || !strings.Contains(err.Error(), "instruction is required") {
+		t.Fatalf("blank verbatim instruction err = %v, want ErrInvalidToolParams containing %q", err, "instruction is required")
 	}
 
 	// 2. Reclaiming same project "Proj-A" with identical verbatim text reuses legacyOpID -> idempotent replay.
@@ -797,11 +798,38 @@ func TestDeviceLocalToolListDirLimits(t *testing.T) {
 		HistoryVersion: 1,
 	})
 	const validHostID = "22222222-2222-2222-2222-222222222222"
-	if res, err := plugin.Tools[byName[ToolDeviceLocalTool]].Execute(ctx, json.RawMessage(`{"host_id":"`+validHostID+`","tool":"list_dir","path":"/tmp","max_depth":5}`)); err == nil && !strings.Contains(res.Content, "1..4") {
-		t.Fatalf("max_depth=5 should reject with 1..4 message, got (%+v, %v)", res, err)
-	}
-	if res, err := plugin.Tools[byName[ToolDeviceLocalTool]].Execute(ctx, json.RawMessage(`{"host_id":"`+validHostID+`","tool":"list_dir","path":"/tmp","max_entries":301}`)); err == nil && !strings.Contains(res.Content, "1..300") {
-		t.Fatalf("max_entries=301 should reject with 1..300 message, got (%+v, %v)", res, err)
+	for _, tc := range []struct {
+		name    string
+		args    string
+		wantMsg string
+	}{
+		{
+			name:    "max_depth below lower bound",
+			args:    `{"host_id":"` + validHostID + `","tool":"list_dir","path":"/tmp","max_depth":0}`,
+			wantMsg: "max_depth must be between 1 and 4",
+		},
+		{
+			name:    "max_depth above upper bound",
+			args:    `{"host_id":"` + validHostID + `","tool":"list_dir","path":"/tmp","max_depth":5}`,
+			wantMsg: "max_depth must be between 1 and 4",
+		},
+		{
+			name:    "max_entries below lower bound",
+			args:    `{"host_id":"` + validHostID + `","tool":"list_dir","path":"/tmp","max_entries":0}`,
+			wantMsg: "max_entries must be between 1 and 300",
+		},
+		{
+			name:    "max_entries above upper bound",
+			args:    `{"host_id":"` + validHostID + `","tool":"list_dir","path":"/tmp","max_entries":301}`,
+			wantMsg: "max_entries must be between 1 and 300",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := plugin.Tools[byName[ToolDeviceLocalTool]].Execute(ctx, json.RawMessage(tc.args))
+			if err == nil || !errors.Is(err, ai.ErrInvalidToolParams) || !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("Execute(%s) = (%+v, %v), want ErrInvalidToolParams containing %q", tc.name, res, err, tc.wantMsg)
+			}
+		})
 	}
 }
 

@@ -118,6 +118,8 @@ pub struct HostRuntime {
     pa_session_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     cli_probe_cache: Arc<crate::pa_executor::cli_resolve::CliProbeCache>,
     sidecar_bridge: Arc<AntigravitySidecarBridge>,
+    #[cfg(test)]
+    cli_test_seed_env: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl HostRuntime {
@@ -172,6 +174,8 @@ impl HostRuntime {
             pa_session_locks: Arc::new(Mutex::new(HashMap::new())),
             cli_probe_cache: Arc::new(crate::pa_executor::cli_resolve::CliProbeCache::default()),
             sidecar_bridge,
+            #[cfg(test)]
+            cli_test_seed_env: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -194,6 +198,16 @@ impl HostRuntime {
         self._options.cli_timeout
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_cli_test_seed_env(&self, seed: Vec<(String, String)>) {
+        *self.cli_test_seed_env.lock().unwrap() = seed;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cli_test_seed_env(&self) -> Vec<(String, String)> {
+        self.cli_test_seed_env.lock().unwrap().clone()
+    }
+
     pub(crate) fn acquire_pa_session_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self.pa_session_locks.lock().unwrap();
         guard
@@ -203,7 +217,11 @@ impl HostRuntime {
     }
 
     pub async fn refresh_cli_probe_cache(&self, settings: &PersonalAgentLocalSettings) -> bool {
-        use crate::pa_executor::cli_resolve::{is_cli_harness, probe_cli_status};
+        use crate::pa_executor::cli_resolve::is_cli_harness;
+        #[cfg(not(test))]
+        use crate::pa_executor::cli_resolve::probe_cli_status;
+        #[cfg(test)]
+        use crate::pa_executor::cli_resolve::probe_cli_status_with_seed_env;
         let mut forbidden = settings.authorized_roots();
         forbidden.push(self.data_dir.clone());
         let enabled_clis: Vec<String> = settings
@@ -222,14 +240,27 @@ impl HostRuntime {
                 let search_override = self._options.cli_search_paths_override.clone();
                 let home_override = self._options.home_dir_override.clone();
                 let forbidden_dirs = forbidden.clone();
+                #[cfg(test)]
+                let seed_env = self.cli_test_seed_env();
                 async move {
                     let before = cache.get_any(&id);
+                    #[cfg(not(test))]
                     let after = probe_cli_status(
                         &id,
                         &cache,
                         search_override.as_deref(),
                         &forbidden_dirs,
                         home_override.as_deref(),
+                    )
+                    .await;
+                    #[cfg(test)]
+                    let after = probe_cli_status_with_seed_env(
+                        &id,
+                        &cache,
+                        search_override.as_deref(),
+                        &forbidden_dirs,
+                        home_override.as_deref(),
+                        &seed_env,
                     )
                     .await;
                     before.as_ref().map(|b| {

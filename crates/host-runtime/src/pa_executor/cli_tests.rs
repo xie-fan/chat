@@ -54,6 +54,33 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn collect_env_audit() -> (Vec<&'static str>, String) {
+    let mut leaked_envs = Vec::new();
+    for k in [
+        "DATABASE_URL",
+        "JWT_SECRET",
+        "AGENT_MASTER_KEY",
+        "AGENT_SERVICE_TOKEN",
+        "AGENT_INTERNAL_BIND",
+        "CHAT_HOST_DATA_DIR",
+        "CHAT_HOST_TOKEN",
+        "CHAT_ACCESS_TOKEN",
+        "CHAT_REFRESH_TOKEN",
+        "CHAT_SUPERVISOR_API_KEY",
+        "CHAT_SUPERVISOR_API_BASE_URL",
+        "CHAT_SUPERVISOR_API_MODEL",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+    ] {
+        if std::env::var_os(k).is_some() {
+            leaked_envs.push(k);
+        }
+    }
+    let unscrubbed = std::env::var("CHAT_TEST_UNSCRUBBED_SENTINEL").unwrap_or_default();
+    (leaked_envs, unscrubbed)
+}
+
 fn main() {
     let exe_name = std::env::args()
         .next()
@@ -75,6 +102,14 @@ fn main() {
             use std::io::Write;
             let _ = writeln!(f, "1");
         }
+        let (leaked_envs, unscrubbed) = collect_env_audit();
+        let _ = fs::write(
+            home.join(format!("probe_env_{exe_name}.log")),
+            format!(
+                "leaked={}\nunscrubbed={unscrubbed}\n",
+                leaked_envs.join(",")
+            ),
+        );
         let mode = fs::read_to_string(home.join("probe_mode.txt")).unwrap_or_default();
         let mode = mode.trim();
         if mode == "fail_probe" {
@@ -121,35 +156,26 @@ fn main() {
     let _ = std::io::stdin().read_to_end(&mut stdin_bytes);
     let stdin_str = String::from_utf8_lossy(&stdin_bytes).into_owned();
 
-    // Check scrubbed secrets
-    let mut leaked_envs = Vec::new();
-    for k in [
-        "DATABASE_URL",
-        "CHAT_HOST_TOKEN",
-        "CHAT_SUPERVISOR_API_KEY",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-    ] {
-        if std::env::var_os(k).is_some() {
-            leaked_envs.push(k);
-        }
-    }
+    // Check scrubbed secrets & unscrubbed sentinel
+    let (leaked_envs, unscrubbed) = collect_env_audit();
 
     // Verify attachments passed via --image, @path, or [Chat Attachments]
     let mut att_summary = Vec::new();
+    let mut att_paths = Vec::new();
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--image" && i + 1 < args.len() {
             let p = &args[i + 1];
             let data = fs::read(p).expect("codex --image file must be readable");
             att_summary.push(format!("img:{}:{}", data.len(), fnv_hex(&data)));
+            att_paths.push(p.clone());
             i += 2;
             continue;
         }
         if let Some(p) = args[i].strip_prefix('@') {
             let data = fs::read(p).expect("pi @path file must be readable");
             att_summary.push(format!("at:{}:{}", data.len(), fnv_hex(&data)));
+            att_paths.push(p.to_string());
         }
         i += 1;
     }
@@ -158,17 +184,19 @@ fn main() {
             let p = line[idx + 3..].trim();
             if let Ok(data) = fs::read(p) {
                 att_summary.push(format!("blk:{}:{}", data.len(), fnv_hex(&data)));
+                att_paths.push(p.to_string());
             }
         }
     }
 
     // Record exact argv & stdin hex for assertions
     let record = format!(
-        "exe={exe_name}\nargs={}\nstdin_hex={}\nleaked={}\natts={}\n",
+        "exe={exe_name}\nargs={}\nstdin_hex={}\nleaked={}\nunscrubbed={unscrubbed}\natts={}\natt_paths={}\n",
         args.join("\u{001f}"),
         stdin_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
         leaked_envs.join(","),
-        att_summary.join(",")
+        att_summary.join(","),
+        att_paths.join("\u{001f}")
     );
     let _ = fs::write(home.join(format!("last_{exe_name}_{}.log", prev_count + 1)), &record);
 
@@ -1046,6 +1074,24 @@ async fn cli_exec_all_four_create_resume_attachments_special_chars_cancel_timeou
         },
     )
     .unwrap();
+    rt.set_cli_test_seed_env(vec![
+        ("DATABASE_URL".into(), "postgres://test:secret@localhost/db".into()),
+        ("JWT_SECRET".into(), "jwt-secret-value".into()),
+        ("AGENT_MASTER_KEY".into(), "agent-master-key".into()),
+        ("AGENT_SERVICE_TOKEN".into(), "agent-service-token".into()),
+        ("AGENT_INTERNAL_BIND".into(), "127.0.0.1:9000".into()),
+        ("CHAT_HOST_DATA_DIR".into(), "/tmp/host-data".into()),
+        ("CHAT_HOST_TOKEN".into(), "chost_secret_token".into()),
+        ("CHAT_ACCESS_TOKEN".into(), "chat_access_token".into()),
+        ("CHAT_REFRESH_TOKEN".into(), "chat_refresh_token".into()),
+        ("CHAT_SUPERVISOR_API_KEY".into(), "sup-secret-key".into()),
+        ("CHAT_SUPERVISOR_API_BASE_URL".into(), "https://sup.example.com".into()),
+        ("CHAT_SUPERVISOR_API_MODEL".into(), "sup-model".into()),
+        ("OPENAI_API_KEY".into(), "sk-openai-secret".into()),
+        ("ANTHROPIC_API_KEY".into(), "sk-anthropic-secret".into()),
+        ("GEMINI_API_KEY".into(), "AIza-gemini-secret".into()),
+        ("CHAT_TEST_UNSCRUBBED_SENTINEL".into(), "keep-me".into()),
+    ]);
     let auth = HostAuthStore {
         server_url: base.clone(),
         host_id: Some("host-cli-1".into()),
@@ -1150,6 +1196,16 @@ async fn cli_exec_all_four_create_resume_attachments_special_chars_cancel_timeou
                 .contains(&format!("{bin} 9.9.9-fake")),
             "{id}: {h}"
         );
+        let probe_env_log =
+            std::fs::read_to_string(home_dir.join(format!("probe_env_{bin}.log"))).unwrap();
+        assert!(
+            probe_env_log.contains("leaked=\n"),
+            "host secrets leaked to {id} --version probe: {probe_env_log}"
+        );
+        assert!(
+            probe_env_log.contains("unscrubbed=keep-me\n"),
+            "seed env sentinel missing in {id} --version probe: {probe_env_log}"
+        );
     }
 
     // 2. Create + resume + original PNG attachment + exact CRLF/whitespace stdin + scrubbed env for ALL 4 CLIs.
@@ -1210,17 +1266,48 @@ async fn cli_exec_all_four_create_resume_attachments_special_chars_cancel_timeou
             content1.contains(&format!(":{}", img_bytes.len())),
             "{content1}"
         );
+        let op1_dir_name = Uuid::parse_str(&op1).unwrap().simple().to_string();
+        let canon_work_dir = work_dir.canonicalize().unwrap_or_else(|_| work_dir.clone());
+        let expected_staged_dir = PathBuf::from(crate::dirs::clean_path_str(
+            &canon_work_dir.join(".chat-pa-tmp").join(&op1_dir_name),
+        ));
         assert!(
-            !work_dir.join(".chat-pa-tmp").join(&op1).exists(),
-            "staged dir must be cleaned up after completion"
+            !expected_staged_dir.exists(),
+            "{executor}: staged dir {expected_staged_dir:?} must be cleaned up after completion"
+        );
+        assert!(
+            !work_dir.join(".chat-pa-tmp").exists(),
+            "{executor}: .chat-pa-tmp root must be removed when empty after completion"
         );
 
-        // Verify exact stdin raw bytes (for codex/pi) and scrubbed env
+        // Verify staged attachment path was inside expected_staged_dir, exact stdin raw bytes (for codex/pi), and scrubbed env
         let log1 =
             std::fs::read_to_string(home_dir.join(format!("last_{bin_name}_1.log"))).unwrap();
+        let att_paths_line = log1
+            .lines()
+            .find_map(|l| l.strip_prefix("att_paths="))
+            .expect("log must record att_paths");
+        let observed_paths: Vec<&str> = att_paths_line
+            .split('\u{001f}')
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(
+            observed_paths.len(),
+            1,
+            "{executor}: expected 1 observed staged attachment path, got {observed_paths:?} in {log1}"
+        );
+        let observed_path = Path::new(observed_paths[0]);
+        assert!(
+            observed_path.starts_with(&expected_staged_dir),
+            "{executor}: staged attachment path {observed_path:?} must reside inside {expected_staged_dir:?}"
+        );
         assert!(
             log1.contains("leaked=\n"),
             "host secrets leaked to {executor}: {log1}"
+        );
+        assert!(
+            log1.contains("unscrubbed=keep-me\n"),
+            "seed env sentinel missing in {executor}: {log1}"
         );
         if matches!(executor, "codex" | "pi") {
             let want_hex = hex::encode(raw_instr.as_bytes());
