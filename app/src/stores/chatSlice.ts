@@ -1,6 +1,11 @@
 import type { StateCreator } from "zustand";
 import type { DraftEntry } from "../drafts";
-import type { ConversationPref, ConversationView, MessageView } from "../types";
+import type {
+  ConversationPref,
+  ConversationView,
+  MessageView,
+  PersonalAgentMessageStatusView,
+} from "../types";
 import { recordLabel } from "../ui/chat/chatRecord";
 
 /** Bounded eviction caps for cached messages. */
@@ -45,24 +50,19 @@ export function createChatSlice<S extends ChatState>(): StateCreator<S, [], [], 
 }
 
 // Recency order of conversation IDs in `messages` (most-recently touched at the end).
-const messageRecency: string[] = [];
+const messageRecency = new Set<string>();
 
 export function touchMessageRecency(convId: string): void {
-  const idx = messageRecency.indexOf(convId);
-  if (idx >= 0) messageRecency.splice(idx, 1);
-  messageRecency.push(convId);
+  messageRecency.delete(convId);
+  messageRecency.add(convId);
 }
 
 export function resetMessageRecency(): void {
-  messageRecency.length = 0;
+  messageRecency.clear();
 }
 
 function isClientMessage(m: MessageView): boolean {
   return m.id.startsWith("client:");
-}
-
-function hasClientMessage(list: MessageView[] | undefined): boolean {
-  return !!list && list.some(isClientMessage);
 }
 
 /**
@@ -93,74 +93,48 @@ export function enforceMessageCaps(
   let nextMessages = messages;
   let nextHasMore = hasMore;
   let nextHistoryLoaded = historyLoaded;
-  let changed = false;
 
-  const keys = Object.keys(messages);
   // 1. Trim per-conversation lists for non-active conversations.
-  for (const id of keys) {
+  for (const id of Object.keys(messages)) {
     if (id === activeConv) continue;
     const list = messages[id];
-    if (list && list.length > maxPerConv) {
-      const clientMsgs = list.filter(isClientMessage);
-      let trimmed: MessageView[];
-      let trimmedServerCount: number;
-      if (clientMsgs.length === 0) {
-        trimmed = list.slice(-maxPerConv);
-        trimmedServerCount = list.length - trimmed.length;
-      } else {
-        const serverMsgs = list.filter((m) => !isClientMessage(m));
-        const serverBudget = Math.max(0, maxPerConv - clientMsgs.length);
-        const keptServer = serverBudget > 0 ? serverMsgs.slice(-serverBudget) : [];
-        trimmedServerCount = serverMsgs.length - keptServer.length;
-        if (trimmedServerCount === 0) continue;
-        const keptSet = new Set<MessageView>([...keptServer, ...clientMsgs]);
-        trimmed = list.filter((m) => keptSet.has(m));
-      }
-      if (nextMessages === messages) nextMessages = { ...messages };
-      nextMessages[id] = trimmed;
-      if (trimmedServerCount > 0 && nextHasMore[id] !== true) {
-        if (nextHasMore === hasMore) nextHasMore = { ...hasMore };
-        nextHasMore[id] = true;
-      }
-      changed = true;
+    if (!list || list.length <= maxPerConv) continue;
+    let toDrop = list.length - maxPerConv;
+    const trimmed = list.filter((m) => isClientMessage(m) || toDrop <= 0 || (toDrop--, false));
+    if (trimmed.length === list.length) continue;
+    if (nextMessages === messages) nextMessages = { ...messages };
+    nextMessages[id] = trimmed;
+    if (!nextHasMore[id]) {
+      if (nextHasMore === hasMore) nextHasMore = { ...hasMore };
+      nextHasMore[id] = true;
     }
   }
 
   // 2. Evict least-recently-used non-active conversations (without client: bubbles) if over maxConvs.
   const currentKeys = Object.keys(nextMessages);
   if (currentKeys.length > maxConvs) {
-    // Sync recency list with current keys.
-    const keySet = new Set(currentKeys);
-    for (let i = messageRecency.length - 1; i >= 0; i--) {
-      if (!keySet.has(messageRecency[i])) messageRecency.splice(i, 1);
-    }
-    for (const id of currentKeys) {
-      if (!messageRecency.includes(id)) messageRecency.push(id);
-    }
-
+    for (const id of currentKeys) messageRecency.add(id);
     let overflow = currentKeys.length - maxConvs;
-    for (let i = 0; i < messageRecency.length && overflow > 0; i++) {
-      const id = messageRecency[i];
-      if (id === activeConv) continue;
-      if (hasClientMessage(nextMessages[id])) continue;
-      if (id in nextMessages) {
-        if (nextMessages === messages) nextMessages = { ...messages };
-        delete nextMessages[id];
-        if (id in nextHasMore) {
-          if (nextHasMore === hasMore) nextHasMore = { ...hasMore };
-          delete nextHasMore[id];
-        }
-        if (id in nextHistoryLoaded) {
-          if (nextHistoryLoaded === historyLoaded) nextHistoryLoaded = { ...historyLoaded };
-          delete nextHistoryLoaded[id];
-        }
-        overflow--;
-        changed = true;
+    for (const id of messageRecency) {
+      if (!overflow) break;
+      const list = nextMessages[id];
+      if (!list) {
+        messageRecency.delete(id);
+        continue;
       }
-    }
-    // Remove evicted IDs from recency tracker.
-    for (let i = messageRecency.length - 1; i >= 0; i--) {
-      if (!(messageRecency[i] in nextMessages)) messageRecency.splice(i, 1);
+      if (id === activeConv || list.some(isClientMessage)) continue;
+      if (nextMessages === messages) nextMessages = { ...messages };
+      delete nextMessages[id];
+      messageRecency.delete(id);
+      if (id in nextHasMore) {
+        if (nextHasMore === hasMore) nextHasMore = { ...hasMore };
+        delete nextHasMore[id];
+      }
+      if (id in nextHistoryLoaded) {
+        if (nextHistoryLoaded === historyLoaded) nextHistoryLoaded = { ...historyLoaded };
+        delete nextHistoryLoaded[id];
+      }
+      overflow--;
     }
   }
 
@@ -168,7 +142,7 @@ export function enforceMessageCaps(
     messages: nextMessages,
     hasMore: nextHasMore,
     historyLoaded: nextHistoryLoaded,
-    changed,
+    changed: nextMessages !== messages,
   };
 }
 
@@ -196,65 +170,80 @@ export function convAvatarText(c: ConversationView): string {
  * 统一 id+version 合并规则：incoming.edit_version（缺省按 0）低于缓存版本时丢弃，
  * 保证迟到的旧生命周期事件不覆盖较新的编辑/删除/reaction 状态。
  */
-function mergeReplyPreview(
-  local: MessageView["reply_to_preview"],
-  incoming: MessageView["reply_to_preview"],
-): MessageView["reply_to_preview"] {
-  if (incoming === undefined) return local;
-  if (incoming === null) return null;
-  if (local?.deleted && !incoming.deleted) return local;
-  return incoming;
+export function mergePersonalAgentTaskStatus(
+  inc: PersonalAgentMessageStatusView,
+  live: PersonalAgentMessageStatusView,
+): PersonalAgentMessageStatusView {
+  const term = ["completed", "failed", "canceled", "superseded"];
+  const lc = term.includes(inc.status) && !term.includes(live.status) ? inc : live;
+  const sameOp = !live.operation_id || !inc.operation_id || live.operation_id === inc.operation_id;
+  const out: PersonalAgentMessageStatusView = {
+    ...inc,
+    ...lc,
+    operation_id: lc.operation_id ?? inc.operation_id ?? null,
+    event_id: lc.event_id ?? (sameOp ? inc.event_id ?? null : null),
+    approval_id: lc.approval_pending ? (lc.approval_id ?? (sameOp ? inc.approval_id ?? null : null)) : null,
+    artifact_count: Math.max(live.artifact_count, inc.artifact_count),
+  };
+  for (const k of "task_id link_source task_kind executor has_detail has_instruction has_result approval_callback_supported".split(" ")) {
+    (out as unknown as Record<string, unknown>)[k] =
+      (inc as unknown as Record<string, unknown>)[k] || (live as unknown as Record<string, unknown>)[k];
+  }
+  return out;
 }
 
 export function selectMessage(local: MessageView, incoming: MessageView): MessageView {
   const delta = (incoming.edit_version ?? 0) - (local.edit_version ?? 0);
   if (delta < 0) return local;
-  if (delta > 0) return incoming;
-  const merged: MessageView = {
-    ...local,
-    reply_to_preview: mergeReplyPreview(local.reply_to_preview, incoming.reply_to_preview),
-    ...(incoming.subagent_refs !== undefined ? { subagent_refs: incoming.subagent_refs } : {}),
-    ...(incoming.supervisor_approval !== undefined
-      ? { supervisor_approval: incoming.supervisor_approval }
-      : {}),
-    ...(incoming.client_msg_id !== undefined ? { client_msg_id: incoming.client_msg_id } : {}),
-    ...(local.poll && incoming.poll?.expired ? { poll: { ...local.poll, expired: true } } : {}),
-  };
-  if (!incoming.id.startsWith("client:")) {
-    if (incoming.personal_agent_retry_input_id) {
-      merged.personal_agent_retry_input_id = incoming.personal_agent_retry_input_id;
-    } else if ("personal_agent_retry_input_id" in merged) {
-      delete merged.personal_agent_retry_input_id;
-    }
-    if (incoming.deleted_at || incoming.attachment?.recalled || incoming.personal_agent_task === null) {
-      delete merged.personal_agent_task;
-    } else if (incoming.personal_agent_task) {
-      merged.personal_agent_task = incoming.personal_agent_task;
-    }
+  const ip = incoming.reply_to_preview;
+  const lp = local.reply_to_preview;
+  const m: MessageView =
+    delta > 0
+      ? { ...incoming }
+      : {
+          ...local,
+          reply_to_preview: ip === undefined || (ip && lp?.deleted && !ip.deleted) ? lp : ip,
+        };
+  if (!delta) {
+    if (incoming.subagent_refs !== undefined) m.subagent_refs = incoming.subagent_refs;
+    if (incoming.supervisor_approval !== undefined) m.supervisor_approval = incoming.supervisor_approval;
+    if (incoming.client_msg_id !== undefined) m.client_msg_id = incoming.client_msg_id;
+    if (local.poll && incoming.poll?.expired) m.poll = { ...local.poll, expired: true };
   }
-  return merged;
+  if (!isClientMessage(incoming)) {
+    const del = incoming.deleted_at;
+    const ir = incoming.personal_agent_retry_input_id;
+    const lr = local.personal_agent_retry_input_id;
+    if (del || (!delta && !ir)) delete m.personal_agent_retry_input_id;
+    else if (delta ? ir === undefined && lr : ir) m.personal_agent_retry_input_id = (delta ? lr : ir)!;
+    const it = incoming.personal_agent_task;
+    const lt = local.personal_agent_task;
+    if (del || incoming.attachment?.recalled || it === null) delete m.personal_agent_task;
+    else if (it || lt) m.personal_agent_task = it && lt ? mergePersonalAgentTaskStatus(lt, it) : (it ?? lt)!;
+  }
+  return m;
 }
 
 export function replyPreview(m: MessageView) {
+  const a = m.attachment;
+  const k = m.kind;
   return {
     message_id: m.id,
     seq: m.seq,
     sender_name: m.sender_name,
-    // MF2：回复聊天记录引用「[聊天记录] {title}」首行（与服务端 preview 同口径），不带逐行摘要
     excerpt: m.deleted_at
       ? ""
-      : m.kind === "chat_record"
+      : k === "chat_record"
         ? recordLabel(m)
-        : m.attachment
-          ? m.kind === "image"
+        : a
+          ? k === "image"
             ? "[图片]"
-            : m.kind === "audio" || m.attachment.duration_ms != null
+            : k === "audio" || a.duration_ms != null
               ? "[语音]"
-              : `[文件] ${m.attachment.file_name}`
+              : `[文件] ${a.file_name}`
           : Array.from(m.content).slice(0, 120).join(""),
-    kind: m.kind,
+    kind: k,
     deleted: !!m.deleted_at,
-    // MM2：撤回者名随预览走，引用块据此区分「原消息已撤回/已删除」
     recalled_by_name: m.recalled_by_name ?? null,
   };
 }
@@ -269,46 +258,29 @@ export function selectLast(
   return incoming.seq > local.seq ? incoming : local;
 }
 
-function isOptimisticMessage(m: MessageView): boolean {
-  return m.id.startsWith("client:");
-}
-
-/**
- * Partitioned message ordering:
- * - Confirmed messages sort first by ascending `seq` (tie-broken by `id`).
- * - Optimistic (`client:*`) messages sort after confirmed messages by ascending
- *   persisted `localOrder` (falling back to `created_at` / `seq` / `id` for legacy items).
- */
 export function compareMessages(a: MessageView, b: MessageView): number {
-  const aOpt = isOptimisticMessage(a);
-  const bOpt = isOptimisticMessage(b);
+  const aOpt = isClientMessage(a);
+  const bOpt = isClientMessage(b);
   if (aOpt !== bOpt) return aOpt ? 1 : -1;
-  if (!aOpt) {
-    return a.seq - b.seq || a.id.localeCompare(b.id);
-  }
-  const aOrder = a.localOrder;
-  const bOrder = b.localOrder;
-  if (aOrder != null && bOrder != null && aOrder !== bOrder) {
-    return aOrder - bOrder;
-  }
-  if (aOrder != null && bOrder == null) return 1;
-  if (aOrder == null && bOrder != null) return -1;
-  const timeDiff = Date.parse(a.created_at) - Date.parse(b.created_at);
-  if (!Number.isNaN(timeDiff) && timeDiff !== 0) return timeDiff;
-  return a.seq - b.seq || a.id.localeCompare(b.id);
+  const ao = a.localOrder;
+  const bo = b.localOrder;
+  return (
+    (aOpt
+      ? (ao != null && bo != null ? ao - bo : ao != null ? 1 : bo != null ? -1 : 0) ||
+        Date.parse(a.created_at) - Date.parse(b.created_at)
+      : 0) ||
+    a.seq - b.seq ||
+    a.id.localeCompare(b.id)
+  );
 }
 
 export function upsertMessage(list: MessageView[], m: MessageView): MessageView[] {
   const idx = list.findIndex((x) => x.id === m.id);
-  if (idx >= 0) {
-    const selected = selectMessage(list[idx], m);
-    if (selected === list[idx]) return list;
-    const next = [...list];
-    next[idx] = selected;
-    return next;
-  }
-  const next = [...list, m];
-  next.sort(compareMessages);
+  if (idx < 0) return [...list, m].sort(compareMessages);
+  const selected = selectMessage(list[idx], m);
+  if (selected === list[idx]) return list;
+  const next = [...list];
+  next[idx] = selected;
   return next;
 }
 
@@ -349,18 +321,16 @@ export function isArchived(c: ConversationView): boolean {
 /** 静音是否生效：永久静音或未过期的定时静音（过期时间按本地时钟判断） */
 export function isMuted(c: ConversationView): boolean {
   const p = c.preference;
-  if (!p) return false;
-  if (p.mute_forever) return true;
-  return !!p.muted_until && Date.parse(p.muted_until) > Date.now();
+  return !!p && (p.mute_forever || (!!p.muted_until && Date.parse(p.muted_until) > Date.now()));
 }
 
 function selectPreference(
   local: ConversationView["preference"],
   incoming: ConversationView["preference"],
 ): ConversationView["preference"] {
-  if (!local?.updated_at) return incoming ?? local;
-  if (!incoming?.updated_at) return local;
-  return Date.parse(incoming.updated_at) < Date.parse(local.updated_at) ? local : incoming;
+  const lu = local?.updated_at;
+  const iu = incoming?.updated_at;
+  return lu ? (!iu || Date.parse(iu) < Date.parse(lu) ? local : incoming) : (incoming ?? local);
 }
 
 /** 偏好变更合并入口（preference_updated 帧 / PUT 响应共用）：更新字段并重排列表 */
@@ -385,12 +355,13 @@ export function applyPrefUpdate(
 export function sortConversations(list: ConversationView[]): ConversationView[] {
   const act = (c: ConversationView) => c.last_message?.created_at ?? c.created_at;
   return [...list].sort((a, b) => {
-    const ap = a.preference?.pinned_at ?? null;
-    const bp = b.preference?.pinned_at ?? null;
-    if (ap == null && bp != null) return 1;
-    if (ap != null && bp == null) return -1;
-    if (ap != null && bp != null && ap !== bp) return bp.localeCompare(ap);
-    return act(b).localeCompare(act(a)) || a.id.localeCompare(b.id);
+    const ap = a.preference?.pinned_at;
+    const bp = b.preference?.pinned_at;
+    return (
+      (ap || bp ? (!ap ? 1 : !bp ? -1 : bp.localeCompare(ap)) : 0) ||
+      act(b).localeCompare(act(a)) ||
+      a.id.localeCompare(b.id)
+    );
   });
 }
 
@@ -400,23 +371,26 @@ export function mergeConversationLists(
   remote: ConversationView[],
 ): ConversationView[] {
   const localById = new Map(local.map((c) => [c.id, c]));
-  const merged = remote.map((rc) => {
-    const lc = localById.get(rc.id);
-    if (!lc) return rc;
-    rc = { ...rc, preference: selectPreference(lc.preference, rc.preference) };
-    if (!lc.last_message) return rc;
-    if (lc.last_message.seq > (rc.last_message?.seq ?? 0)) {
-      return {
-        ...rc,
-        last_message: lc.last_message,
-        last_seq: Math.max(lc.last_seq, rc.last_seq),
-        unread_count: lc.unread_count,
-        has_mention: lc.has_mention || rc.has_mention,
-      };
-    }
-    return { ...rc, last_message: selectLast(lc.last_message, rc.last_message) };
-  });
-  return sortConversations(merged);
+  return sortConversations(
+    remote.map((rc) => {
+      const lc = localById.get(rc.id);
+      if (!lc) return rc;
+      const preference = selectPreference(lc.preference, rc.preference);
+      const lm = lc.last_message;
+      if (!lm) return { ...rc, preference };
+      if (lm.seq > (rc.last_message?.seq ?? 0)) {
+        return {
+          ...rc,
+          preference,
+          last_message: lm,
+          last_seq: Math.max(lc.last_seq, rc.last_seq),
+          unread_count: lc.unread_count,
+          has_mention: lc.has_mention || rc.has_mention,
+        };
+      }
+      return { ...rc, preference, last_message: selectLast(lm, rc.last_message) };
+    }),
+  );
 }
 
 export function dropOptimistic(
@@ -424,11 +398,10 @@ export function dropOptimistic(
   convId: string,
   clientMsgId: string,
 ): Partial<ChatState> {
-  const id = `client:${clientMsgId}`;
   return {
     messages: {
       ...s.messages,
-      [convId]: (s.messages[convId] ?? []).filter((m) => m.id !== id),
+      [convId]: (s.messages[convId] ?? []).filter((m) => m.id !== `client:${clientMsgId}`),
     },
   };
 }

@@ -7595,4 +7595,170 @@ async fn m2_c01_host_artifact_slow_upload_aborts_immediately_on_restore() {
     assert!(leftover_parts.is_empty(), "temp upload files leaked: {leftover_parts:?}");
 }
 
+#[tokio::test]
+async fn m1_l01_edit_message_hydrates_personal_agent_task() {
+    let fx = TaskFixture::new("m1_l01").await;
+    let (host_id, _host_token, _) = fx.pair_host_with_creds(&fx.alice, "EditBox").await;
+    fx.put_snapshot(
+        host_id,
+        &fx.alice.id,
+        json!({
+            "local_tools_enabled": true,
+            "approval_mode": "auto_read",
+            "default_harness": "codex",
+            "allowed_roots": ["/srv/work"],
+            "harnesses": [{ "id": "codex", "enabled": true }]
+        }),
+    )
+    .await;
+
+    let mut ws_a = open_ws(&fx.base, &fx.alice).await;
+    let m1 = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "写入文件并等待审批" }),
+    )
+    .await;
+    let m1_id = m1["id"].as_str().unwrap();
+
+    let job = fx.claim_for(&fx.alice).await;
+    let in_id = job["lease"]["input_id"].as_str().unwrap();
+    let tok = job["lease"]["token"].as_str().unwrap();
+
+    let task_id = Uuid::new_v4();
+    let op_id = Uuid::new_v4();
+    let (c, created) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_id,
+            "op_id": op_id,
+            "task_kind": "local_tool",
+            "host_id": host_id,
+            "executor": "write_file",
+            "tool_args": { "path": "/srv/work/out.txt", "content": "hello" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{created}");
+    assert_eq!(created["operation"]["status"], "waiting");
+
+    // 1. PA owner edits task-linked message -> PATCH response carries hydrated personal_agent_task.
+    let edit_op = Uuid::new_v4();
+    let (c, edited) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PATCH,
+        &format!("/v1/messages/{m1_id}"),
+        Some(json!({
+            "content": "写入文件并等待审批（已补充说明）",
+            "expected_version": 0,
+            "client_op_id": edit_op
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{edited}");
+    assert_eq!(edited["edit_version"], 1);
+    assert_eq!(edited["content"], "写入文件并等待审批（已补充说明）");
+    let pat = &edited["personal_agent_task"];
+    assert!(pat.is_object(), "expected hydrated personal_agent_task: {edited}");
+    assert_eq!(pat["task_id"], task_id.to_string());
+    assert_eq!(pat["operation_id"], op_id.to_string());
+    assert_eq!(pat["link_source"], "operation_source");
+    assert_eq!(pat["status"], "waiting");
+    assert_eq!(pat["approval_pending"], true);
+    assert!(pat["approval_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(pat["can_approve"], true);
+    assert_eq!(pat["can_reject"], true);
+    assert_eq!(pat["can_cancel"], true);
+
+    // WS message_updated frame also carries the same hydrated task status.
+    let ws_upd = next_of(&mut ws_a, "message_updated").await;
+    assert_eq!(ws_upd["message"]["id"], m1_id);
+    assert_eq!(ws_upd["message"]["personal_agent_task"]["task_id"], task_id.to_string());
+    assert_eq!(
+        ws_upd["message"]["personal_agent_task"]["approval_id"],
+        pat["approval_id"]
+    );
+
+    // Idempotent retry with same client_op_id still returns hydrated personal_agent_task.
+    let (c, replayed) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PATCH,
+        &format!("/v1/messages/{m1_id}"),
+        Some(json!({
+            "content": "写入文件并等待审批（已补充说明）",
+            "expected_version": 0,
+            "client_op_id": edit_op
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{replayed}");
+    assert_eq!(replayed["edit_version"], 1);
+    assert_eq!(replayed["personal_agent_task"]["task_id"], task_id.to_string());
+    assert_eq!(
+        replayed["personal_agent_task"]["approval_id"],
+        pat["approval_id"]
+    );
+
+    // 2. Non-owner cannot edit Alice's PA message (403).
+    let (c, forbidden_edit) = api_req(
+        &fx.base,
+        Some(&fx.bob.access),
+        Method::PATCH,
+        &format!("/v1/messages/{m1_id}"),
+        Some(json!({ "content": "hijack", "expected_version": 1 })),
+    )
+    .await;
+    assert_eq!(c, 403, "{forbidden_edit}");
+
+    // 3. Non-PA conversation edit (even by a PA owner) works cleanly without personal_agent_task.
+    befriend(&fx.base, &fx.alice, &fx.bob).await;
+    let (_, convs) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        "/v1/conversations",
+        None,
+    )
+    .await;
+    let friend_dm = convs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "dm" && c["id"] != fx.alice_dm)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let plain_msg = ws_send(
+        &mut ws_a,
+        &friend_dm,
+        json!({ "client_msg_id": uniq(), "content": "普通私聊消息" }),
+    )
+    .await;
+    let plain_id = plain_msg["id"].as_str().unwrap();
+    let (c, plain_edited) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PATCH,
+        &format!("/v1/messages/{plain_id}"),
+        Some(json!({ "content": "普通私聊消息（已编辑）", "expected_version": 0 })),
+    )
+    .await;
+    assert_eq!(c, 200, "{plain_edited}");
+    assert_eq!(plain_edited["edit_version"], 1);
+    assert!(
+        plain_edited.get("personal_agent_task").is_none()
+            || plain_edited["personal_agent_task"].is_null(),
+        "non-PA DM message must not have personal_agent_task: {plain_edited}"
+    );
+}
+
+
 

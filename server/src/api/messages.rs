@@ -168,7 +168,26 @@ pub(super) async fn edit_message(
     .await
     .map_err(post_err)?;
     ws::broadcast_message_updated(&st, &ed).await;
-    Ok(Json(ed.row.into_view(uid)))
+    let mut view = ed.row.into_view(uid);
+    if view.deleted_at.is_none() {
+        let is_pa_owner = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM personal_agents WHERE dm_id = $1 AND owner_id = $2)",
+        )
+        .bind(ed.conversation_id)
+        .bind(uid)
+        .fetch_one(&st.pool)
+        .await
+        .unwrap_or(false);
+        if is_pa_owner {
+            crate::personal_agent::hydrate_message_statuses(
+                &st.pool,
+                uid,
+                std::slice::from_mut(&mut view),
+            )
+            .await;
+        }
+    }
+    Ok(Json(view))
 }
 
 /// 撤回消息（原软删除通道改名，语义收紧）：
