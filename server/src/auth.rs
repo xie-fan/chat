@@ -521,6 +521,10 @@ pub async fn require_auth(st: &SharedState, headers: &HeaderMap) -> AppResult<Au
         "SELECT u.id, u.username, u.display_name, u.password_hash, u.role,
                 u.disabled_at, u.session_version, u.last_seen_at, u.created_at,
                 u.avatar_path, u.avatar_version, u.bot_owner_id,
+                COALESCE(
+                    NULLIF(to_jsonb(u)->>'account_kind', ''),
+                    CASE WHEN to_jsonb(u)->>'bot_owner_id' IS NOT NULL THEN 'bot' ELSE 'human' END
+                ) AS account_kind,
                 (s.user_id = u.id AND s.revoked_at IS NULL) AS session_ok
            FROM users u LEFT JOIN sessions s ON s.id = $2
           WHERE u.id = $1",
@@ -556,10 +560,10 @@ pub async fn require_user(st: &SharedState, headers: &HeaderMap) -> AppResult<Us
     Ok(require_auth(st, headers).await?.user)
 }
 
-/// 管理员门禁：先过 require_user，再校验账号角色
+/// 管理员门禁：先过 require_user，再校验账号角色与人类账号类型
 pub async fn require_admin(st: &SharedState, headers: &HeaderMap) -> AppResult<UserRow> {
     let user = require_user(st, headers).await?;
-    if user.role != "admin" {
+    if user.role != "admin" || user.account_kind != "human" {
         return Err(AppError::forbidden("需要管理员权限"));
     }
     Ok(user)

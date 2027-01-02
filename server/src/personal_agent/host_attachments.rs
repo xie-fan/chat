@@ -216,8 +216,21 @@ pub(super) async fn download_host_op_attachment(
     let host_id = host_ctx.host_id;
 
     let mut tx = st.pool.begin().await?;
-    let op_row = sqlx::query_as::<_, (Uuid, Uuid, String, Vec<Uuid>)>(
-        "SELECT t.owner_id, t.host_id, o.status, o.attachment_ids
+    let op_row = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Uuid,
+            String,
+            String,
+            String,
+            bool,
+            Option<String>,
+            Vec<Uuid>,
+        ),
+    >(
+        "SELECT t.owner_id, t.host_id, o.kind, o.status, o.dispatch_state,
+                o.approval_required, o.approval_status, o.attachment_ids
            FROM agent_operations o
            JOIN agent_tasks t ON t.id = o.task_id
           WHERE o.id = $1 AND o.task_id = $2",
@@ -228,7 +241,16 @@ pub(super) async fn download_host_op_attachment(
     .await?
     .ok_or_else(|| AppError::not_found("operation not found"))?;
 
-    let (owner_id, task_host_id, op_status, op_att_ids) = op_row;
+    let (
+        owner_id,
+        task_host_id,
+        op_kind,
+        op_status,
+        dispatch_state,
+        approval_required,
+        approval_status,
+        op_att_ids,
+    ) = op_row;
     if task_host_id != host_id {
         return Err(AppError::coded(
             StatusCode::FORBIDDEN,
@@ -241,6 +263,32 @@ pub(super) async fn download_host_op_attachment(
             StatusCode::CONFLICT,
             "operation_already_terminal",
             "目标操作已结束，不再开放临时附件下载",
+        ));
+    }
+    if !matches!(op_kind.as_str(), "create" | "append") {
+        return Err(AppError::coded(
+            StatusCode::FORBIDDEN,
+            "operation_kind_unsupported",
+            "该操作类型不支持下载附件",
+        ));
+    }
+    if approval_required && approval_status.as_deref() != Some("approved") {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "operation_approval_pending",
+            "操作尚待主人审批，禁止提前下载附件",
+        ));
+    }
+    if !matches!(op_status.as_str(), "queued" | "running")
+        || !matches!(
+            dispatch_state.as_str(),
+            "dispatching" | "accepted" | "uncertain"
+        )
+    {
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "operation_not_dispatched",
+            "操作尚未下发到宿主，暂不可下载附件",
         ));
     }
     if !op_att_ids.contains(&attachment_id) {

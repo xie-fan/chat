@@ -36,7 +36,7 @@ pub(super) async fn admin_overview(
     auth::require_admin(&st, &headers).await?;
     let (user_count, admin_count, disabled_count) = sqlx::query_as::<_, (i64, i64, i64)>(
         "SELECT count(*),
-                count(*) FILTER (WHERE role = 'admin'),
+                count(*) FILTER (WHERE role = 'admin' AND account_kind = 'human'),
                 count(*) FILTER (WHERE disabled_at IS NOT NULL)
            FROM users",
     )
@@ -273,22 +273,25 @@ pub(super) async fn admin_set_role(
         .bind(ADMIN_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
-    let (cur, disabled) = sqlx::query_as::<_, (String, bool)>(
-        "SELECT role, disabled_at IS NOT NULL FROM users WHERE id = $1 FOR UPDATE",
+    let (cur, disabled, account_kind) = sqlx::query_as::<_, (String, bool, String)>(
+        "SELECT role, disabled_at IS NOT NULL, account_kind FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(target)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::not_found("user not found"))?;
     if req.role == "admin" {
+        if account_kind != "human" {
+            return Err(AppError::bad_request("非人类账号不能设为管理员"));
+        }
         if disabled {
             return Err(AppError::bad_request("禁用账号不能设为管理员"));
         }
-    } else if cur == "admin" {
-        // 撤管理员：要求目标之外仍存在至少一名可用管理员，防止并发双降权把系统锁死
+    } else if cur == "admin" && account_kind == "human" {
+        // 撤管理员：要求目标之外仍存在至少一名可用人类管理员，防止并发双降权把系统锁死
         let usable = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM users
-              WHERE role = 'admin' AND disabled_at IS NULL AND id <> $1",
+              WHERE role = 'admin' AND account_kind = 'human' AND disabled_at IS NULL AND id <> $1",
         )
         .bind(target)
         .fetch_one(&mut *tx)

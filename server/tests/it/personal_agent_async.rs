@@ -2292,3 +2292,376 @@ async fn personal_agent_async_offline_write_verify_verbatim_reconcile_and_orphan
 
     host_proc.stop();
 }
+
+/// 5. 宿主操作附件下载时机门控（M-08）：
+///    - 待审批（`waiting` + `approval_status='pending'` + `dispatch_state='idle'`）返回 409 `operation_approval_pending`；
+///    - 未派发（`queued` + `dispatch_state='idle'` / `waiting` + `awaiting_reconcile` / post-dispatch `waiting`）返回 409 `operation_not_dispatched`；
+///    - 非工作操作（`kind='cancel'`）返回 403 `operation_kind_unsupported`；
+///    - 主人审批并通过派发（`dispatching` / `accepted` / `uncertain` 且 `status` 为 `queued`/`running`）返回 200 OK 与完整字节/哈希头；
+///    - 拒绝/取消/完成后（终态）返回 409 `operation_already_terminal`。
+#[tokio::test]
+async fn personal_agent_host_op_attachment_approval_and_dispatch_gating() {
+    use chat_server::personal_agent::{ingest_host_task_event, HostTaskEventIn};
+    use sha2::{Digest, Sha256};
+
+    let (_db, base, st) =
+        spawn_named_state(&format!("chat_it_pa_async_att_gate_{}", uniq())).await;
+    let internal = spawn_pa_internal(st.clone(), TEST_SERVICE_TOKEN).await;
+
+    let alice = register(&base, &format!("paag_{}", uniq())).await;
+    let (_, model_id) = create_provider_and_model(
+        &base,
+        &alice.access,
+        "OpenAI",
+        "openai_chat",
+        "http://127.0.0.1:1/v1",
+        "sk-test-att-gate",
+        "gpt-4o",
+        "llm",
+        64_000,
+    )
+    .await;
+    grant_models(&base, &alice.access, &alice.id, &[&model_id]).await;
+    let (c, pa) = put_pa(
+        &base,
+        &alice.access,
+        json!({ "enabled": true, "primary_model_id": &model_id }),
+    )
+    .await;
+    assert_eq!(c, 200, "{pa}");
+    let alice_dm = pa["dm_id"].as_str().unwrap().to_string();
+    let alice_id = Uuid::parse_str(&alice.id).unwrap();
+
+    let (c, pair) = api_req(
+        &base,
+        Some(&alice.access),
+        Method::POST,
+        "/v1/acp/hosts/pair-local",
+        Some(json!({ "install_id": Uuid::new_v4(), "host_name": "AttGateHost" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{pair}");
+    let host_id = Uuid::parse_str(pair["host_id"].as_str().unwrap()).unwrap();
+    let host_token = pair["host_token"].as_str().unwrap().to_string();
+
+    sqlx::query(
+        "INSERT INTO agent_host_snapshots
+             (host_id, user_id, local_tools_enabled, approval_mode, default_harness,
+              harnesses_json, projects_json, capabilities_json)
+         VALUES ($1, $2, true, 'auto_read', 'codex', $3, '[]'::jsonb, $4)",
+    )
+    .bind(host_id)
+    .bind(alice_id)
+    .bind(json!([{ "id": "codex", "enabled": true, "installed": true, "available": true }]))
+    .bind(json!({ "allowed_roots": ["/srv/work"] }))
+    .execute(&st.pool)
+    .await
+    .unwrap();
+
+    let att_id_str = crate::personal_agent::upload_img(&base, &alice_dm, &alice.access, "gate.png").await;
+    let att_id = Uuid::parse_str(&att_id_str).unwrap();
+
+    let mut ws = open_ws(&base, &alice).await;
+    let _ = ws_send(
+        &mut ws,
+        &alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "请查看附件", "attachment_id": &att_id_str }),
+    )
+    .await;
+    drop(ws);
+
+    let (c, claim) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({ "worker_id": "it-att-gate", "owner_id": &alice.id })),
+    )
+    .await;
+    assert_eq!(c, 200, "{claim}");
+    assert_eq!(claim["claimed"], true);
+    let in_id = claim["job"]["lease"]["input_id"].as_str().unwrap();
+    let tok = claim["job"]["lease"]["token"].as_str().unwrap();
+
+    let dl = |tid: Uuid, oid: Uuid| {
+        let url = format!("{base}/v1/personal-agent/host-ops/{tid}/{oid}/attachments/{att_id}");
+        let htok = host_token.clone();
+        async move {
+            http()
+                .get(url)
+                .header("authorization", authz(&htok))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1) 未派发（queued + dispatch_state='idle'）必须返回 409 operation_not_dispatched
+    let task_id = Uuid::new_v4();
+    let op_id = Uuid::new_v4();
+    let (c, reg) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_id,
+            "op_id": op_id,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": "inspect attachment",
+            "attachment_ids": [&att_id_str],
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{reg}");
+    assert_eq!(reg["operation"]["status"], "queued");
+    assert_eq!(reg["operation"]["dispatch_state"], "idle");
+
+    let r = dl(task_id, op_id).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "operation_not_dispatched", "{b}");
+
+    // 2) awaiting_reconcile（waiting + dispatch_state='awaiting_reconcile'）同样返回 409 operation_not_dispatched
+    sqlx::query(
+        "UPDATE agent_operations
+            SET status = 'waiting', dispatch_state = 'awaiting_reconcile', updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(op_id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let r = dl(task_id, op_id).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "operation_not_dispatched", "{b}");
+
+    // 3) 待主人审批（waiting + approval_required=true + approval_status='pending' + idle）返回 409 operation_approval_pending
+    let approval_id = Uuid::new_v4();
+    sqlx::query(
+        "UPDATE agent_operations
+            SET status = 'waiting',
+                dispatch_state = 'idle',
+                approval_required = true,
+                approval_id = $2,
+                approval_status = 'pending',
+                updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(op_id)
+    .bind(approval_id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agent_tasks SET status = 'waiting' WHERE id = $1")
+        .bind(task_id)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+
+    let r = dl(task_id, op_id).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "operation_approval_pending", "{b}");
+
+    // 4) 主人批准后（queued + approval_status='approved'），但在真正派发前（dispatch_state='idle'）仍返回 409 operation_not_dispatched
+    let (c, appr) = api_req(
+        &base,
+        Some(&alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{task_id}/actions"),
+        Some(json!({ "action": "approve", "operation_id": op_id, "approval_id": approval_id })),
+    )
+    .await;
+    assert_eq!(c, 200, "{appr}");
+    assert_eq!(appr["operation"]["status"], "queued");
+    assert_eq!(appr["operation"]["approval_status"], "approved");
+
+    let r = dl(task_id, op_id).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "operation_not_dispatched", "{b}");
+
+    // 即使处于已审批且 dispatch_state='accepted'，只要 status='waiting' 仍拒绝下载
+    sqlx::query(
+        "UPDATE agent_operations
+            SET status = 'waiting', dispatch_state = 'accepted', updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(op_id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let r = dl(task_id, op_id).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "operation_not_dispatched", "{b}");
+
+    // 5) 派发中/已受理/存疑（dispatching / uncertain + queued, accepted + running）均可下载 200 OK 且校验字节与头
+    let expected_bytes = png_bytes();
+    let expected_sha = hex::encode(Sha256::digest(&expected_bytes));
+    for (st_val, ds_val) in [
+        ("queued", "dispatching"),
+        ("queued", "uncertain"),
+        ("running", "accepted"),
+    ] {
+        sqlx::query(
+            "UPDATE agent_operations
+                SET status = $2, dispatch_state = $3, updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(op_id)
+        .bind(st_val)
+        .bind(ds_val)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+
+        let r = dl(task_id, op_id).await;
+        assert_eq!(r.status().as_u16(), 200, "failed for ({st_val}, {ds_val})");
+        assert_eq!(
+            r.headers()
+                .get("x-attachment-sha256")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_sha.as_str())
+        );
+        assert_eq!(
+            r.headers()
+                .get("x-attachment-size")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_bytes.len().to_string().as_str())
+        );
+        assert_eq!(
+            r.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(r.bytes().await.unwrap().as_ref(), expected_bytes.as_slice());
+    }
+
+    // 6) 非工作操作（kind='cancel' 且未终态）返回 403 operation_kind_unsupported
+    let cancel_op_id = Uuid::new_v4();
+    let cancel_req_hash = "0".repeat(64);
+    sqlx::query(
+        "INSERT INTO agent_operations
+             (id, task_id, owner_id, seq, kind, tool_name, status, dispatch_state,
+              instruction, params_json, attachment_ids, request_hash)
+         VALUES ($1, $2, $3, 2, 'cancel', 'cancel', 'queued', 'accepted', 'stop', '{}'::jsonb, $4, $5)",
+    )
+    .bind(cancel_op_id)
+    .bind(task_id)
+    .bind(alice_id)
+    .bind(vec![att_id])
+    .bind(&cancel_req_hash)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let r = dl(task_id, cancel_op_id).await;
+    assert_eq!(r.status().as_u16(), 403);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "operation_kind_unsupported", "{b}");
+
+    // 7) 任务完成后（terminal）返回 409 operation_already_terminal
+    ingest_host_task_event(
+        &st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op_id),
+            external_event_id: format!("pa:{op_id}:done"),
+            kind: "completed".into(),
+            native_session_id: Some("sess-att-gate".into()),
+            native_turn_id: Some("turn-1".into()),
+            summary: "done".into(),
+            content: "ok".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let r = dl(task_id, op_id).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "operation_already_terminal", "{b}");
+
+    // 8) 主人拒绝审批后（canceled + rejected）返回 409 operation_already_terminal
+    let rej_task_id = Uuid::new_v4();
+    let rej_op_id = Uuid::new_v4();
+    let (c, rej_reg) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": rej_task_id,
+            "op_id": rej_op_id,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": "inspect attachment 2",
+            "attachment_ids": [&att_id_str],
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{rej_reg}");
+    let rej_approval_id = Uuid::new_v4();
+    sqlx::query(
+        "UPDATE agent_operations
+            SET status = 'waiting',
+                dispatch_state = 'idle',
+                approval_required = true,
+                approval_id = $2,
+                approval_status = 'pending',
+                updated_at = now()
+          WHERE id = $1",
+    )
+    .bind(rej_op_id)
+    .bind(rej_approval_id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agent_tasks SET status = 'waiting' WHERE id = $1")
+        .bind(rej_task_id)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+
+    let r = dl(rej_task_id, rej_op_id).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "operation_approval_pending", "{b}");
+
+    let (c, rej_resp) = api_req(
+        &base,
+        Some(&alice.access),
+        Method::POST,
+        &format!("/v1/personal-agent/tasks/{rej_task_id}/actions"),
+        Some(json!({
+            "action": "reject",
+            "operation_id": rej_op_id,
+            "approval_id": rej_approval_id,
+            "reason": "no"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{rej_resp}");
+    assert_eq!(rej_resp["operation"]["status"], "canceled");
+
+    let r = dl(rej_task_id, rej_op_id).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!(b["code"], "operation_already_terminal", "{b}");
+}
