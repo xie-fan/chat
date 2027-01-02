@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { convs, getServer } from "../../api";
+import { convs, getServer, session } from "../../api";
 import { useShallow } from "zustand/react/shallow";
 import {
   absorbAvatarUsers,
@@ -83,6 +83,15 @@ export default function GroupInfo({
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [editingAnn, setEditingAnn] = useState(false);
   const [prefBusy, setPrefBusy] = useState(false);
+  const [mutBusy, setMutBusy] = useState(false);
+
+  const convRef = useRef(conv.id);
+  convRef.current = conv.id;
+  const reloadGenRef = useRef(0);
+  const mutGenRef = useRef(0);
+  const prefBusyRef = useRef(false);
+  const prefGenRef = useRef(0);
+  const mutBusyRef = useRef(false);
 
   const isGroup = conv.kind === "group";
   const isOwner = detail?.owner_id === me?.id;
@@ -94,7 +103,13 @@ export default function GroupInfo({
 
   const reload = async () => {
     if (!isGroup) return;
-    const [d, l] = await Promise.all([convs.detail(conv.id), convs.list()]);
+    const targetConv = conv.id;
+    const sess = session();
+    const reqGen = ++reloadGenRef.current;
+    const [d, l] = await Promise.all([convs.detail(targetConv), convs.list()]);
+    if (reqGen !== reloadGenRef.current || targetConv !== convRef.current || sess !== session()) {
+      return;
+    }
     setDetail(d);
     setState((cur) => ({
       conversations: l,
@@ -106,73 +121,174 @@ export default function GroupInfo({
   };
 
   useEffect(() => {
+    setRenaming(false);
+    setNewName("");
+    setAdding(false);
+    setPicked(new Set());
     setEditingAnn(false);
     setDetail(null);
     setTab("info");
+    mutBusyRef.current = false;
+    setMutBusy(false);
+    prefBusyRef.current = false;
+    setPrefBusy(false);
+    ++prefGenRef.current;
+    ++reloadGenRef.current;
+    ++mutGenRef.current;
     if (isGroup) reload().catch(console.warn);
+    return () => {
+      ++prefGenRef.current;
+      ++reloadGenRef.current;
+      ++mutGenRef.current;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conv.id, isGroup]);
 
   const showErr = (e: unknown) =>
     void alertDialog(e instanceof Error ? e.message : "操作失败");
-  const act = (p: Promise<unknown>) => p.then(reload).catch(showErr);
+  const act = async (fn: () => Promise<unknown>): Promise<boolean> => {
+    if (mutBusyRef.current) return false;
+    const targetConv = conv.id;
+    const sess = session();
+    const gen = ++mutGenRef.current;
+    mutBusyRef.current = true;
+    setMutBusy(true);
+    try {
+      await fn();
+      if (gen !== mutGenRef.current || targetConv !== convRef.current || sess !== session()) {
+        return false;
+      }
+      await reload();
+      return gen === mutGenRef.current && targetConv === convRef.current && sess === session();
+    } catch (e) {
+      if (gen === mutGenRef.current && targetConv === convRef.current && sess === session()) {
+        showErr(e);
+      }
+      return false;
+    } finally {
+      if (gen === mutGenRef.current) {
+        mutBusyRef.current = false;
+        setMutBusy(false);
+      }
+    }
+  };
 
   const updatePref = async (body: PrefUpdate) => {
-    if (prefBusy) return;
+    if (prefBusyRef.current || prefBusy) return;
+    const targetConv = conv.id;
+    const sess = session();
+    const gen = mutGenRef.current;
+    const prefGen = ++prefGenRef.current;
+    prefBusyRef.current = true;
     setPrefBusy(true);
     try {
-      const pref = await convs.setPref(conv.id, body);
-      setState((cur) => applyPrefUpdate(cur, conv.id, pref));
+      const pref = await convs.setPref(targetConv, body);
+      if (gen !== mutGenRef.current || targetConv !== convRef.current || sess !== session()) {
+        return;
+      }
+      setState((cur) => applyPrefUpdate(cur, targetConv, pref));
     } catch (e) {
-      showErr(e);
+      if (gen === mutGenRef.current && targetConv === convRef.current && sess === session()) {
+        showErr(e);
+      }
     } finally {
-      setPrefBusy(false);
+      if (prefGen === prefGenRef.current) {
+        prefBusyRef.current = false;
+        setPrefBusy(false);
+      }
     }
   };
 
   const leave = async () => {
-    if (
-      !(await confirmDialog(
-        isOwner ? "你是群主，退出后将自动转让；确定退出？" : "退出该群？",
-        { danger: true, okText: "退出" },
-      ))
-    )
-      return;
+    if (mutBusyRef.current) return;
+    const targetConv = conv.id;
+    const sess = session();
+    const gen = ++mutGenRef.current;
+    mutBusyRef.current = true;
+    setMutBusy(true);
     try {
-      if ((await leaveGroup(conv.id)) === "already_left") {
+      if (
+        !(await confirmDialog(
+          isOwner ? "你是群主，退出后将自动转让；确定退出？" : "退出该群？",
+          { danger: true, okText: "退出" },
+        ))
+      ) {
+        return;
+      }
+      if (gen !== mutGenRef.current || targetConv !== convRef.current || sess !== session()) {
+        return;
+      }
+      const res = await leaveGroup(targetConv);
+      if (gen !== mutGenRef.current || targetConv !== convRef.current || sess !== session()) {
+        return;
+      }
+      if (res === "already_left") {
         void alertDialog("你已不在该群");
       }
+      onClose();
     } catch (e) {
-      showErr(e);
-      return;
+      if (gen === mutGenRef.current && targetConv === convRef.current && sess === session()) {
+        showErr(e);
+      }
+    } finally {
+      if (gen === mutGenRef.current) {
+        mutBusyRef.current = false;
+        setMutBusy(false);
+      }
     }
-    onClose();
   };
 
   const kick = async (userId: string, name: string) => {
+    if (mutBusyRef.current) return;
+    const targetConv = conv.id;
+    const sess = session();
+    const gen = mutGenRef.current;
     if (
       !(await confirmDialog(`确定将「${name}」移出群聊？`, { danger: true, okText: "移出" }))
-    )
+    ) {
       return;
-    await act(convs.kick(conv.id, userId));
+    }
+    if (gen !== mutGenRef.current || targetConv !== convRef.current || sess !== session()) {
+      return;
+    }
+    await act(() => convs.kick(targetConv, userId));
   };
 
   const dissolve = async () => {
-    if (
-      !(await confirmDialog(
-        "解散后所有成员将被移出，消息记录保留但不可再发言。确定？",
-        { danger: true, okText: "解散" },
-      ))
-    )
-      return;
+    if (mutBusyRef.current) return;
+    const targetConv = conv.id;
+    const sess = session();
+    const gen = ++mutGenRef.current;
+    mutBusyRef.current = true;
+    setMutBusy(true);
     try {
-      await convs.dissolve(conv.id);
+      if (
+        !(await confirmDialog(
+          "解散后所有成员将被移出，消息记录保留但不可再发言。确定？",
+          { danger: true, okText: "解散" },
+        ))
+      ) {
+        return;
+      }
+      if (gen !== mutGenRef.current || targetConv !== convRef.current || sess !== session()) {
+        return;
+      }
+      await convs.dissolve(targetConv);
+      if (gen !== mutGenRef.current || targetConv !== convRef.current || sess !== session()) {
+        return;
+      }
+      setState((cur) => applyGroupLeft(cur, targetConv));
+      onClose();
     } catch (e) {
-      showErr(e);
-      return;
+      if (gen === mutGenRef.current && targetConv === convRef.current && sess === session()) {
+        showErr(e);
+      }
+    } finally {
+      if (gen === mutGenRef.current) {
+        mutBusyRef.current = false;
+        setMutBusy(false);
+      }
     }
-    setState((cur) => applyGroupLeft(cur, conv.id));
-    onClose();
   };
 
   return (
@@ -307,11 +423,22 @@ export default function GroupInfo({
                 <button
                   type="button"
                   className={cx("primary")}
-                  onClick={() =>
-                    act(convs.rename(conv.id, newName.trim())).then(() =>
-                      setRenaming(false),
-                    )
-                  }
+                  disabled={mutBusy || !newName.trim()}
+                  onClick={async () => {
+                    const trimmed = newName.trim();
+                    if (!trimmed || mutBusyRef.current) return;
+                    const targetConv = conv.id;
+                    const sess = session();
+                    const expectedGen = mutGenRef.current + 1;
+                    if (
+                      (await act(() => convs.rename(targetConv, trimmed))) &&
+                      expectedGen === mutGenRef.current &&
+                      targetConv === convRef.current &&
+                      sess === session()
+                    ) {
+                      setRenaming(false);
+                    }
+                  }}
                 >
                   保存
                 </button>
@@ -366,11 +493,16 @@ export default function GroupInfo({
                 <h4>群公告</h4>
                 {editingAnn && conv.owner_id === me?.id ? (
                   <AnnouncementEditor
+                    key={conv.id}
                     initial={conv.announcement?.text ?? ""}
                     onCancel={() => setEditingAnn(false)}
                     onSave={async (text) => {
-                      await convs.setAnnouncement(conv.id, text);
+                      const targetConv = conv.id;
+                      const sess = session();
+                      await convs.setAnnouncement(targetConv, text);
+                      if (targetConv !== convRef.current || sess !== session()) return;
                       await refreshCatalogs();
+                      if (targetConv !== convRef.current || sess !== session()) return;
                       setEditingAnn(false);
                     }}
                   />
@@ -397,7 +529,7 @@ export default function GroupInfo({
               <div className={cx("gi-members")}>
                 <div className={cx("row between")}>
                   <h4>成员（{detail.members.length}）</h4>
-                  <button onClick={() => setAdding(!adding)}>拉好友</button>
+                  <button type="button" onClick={() => setAdding(!adding)}>拉好友</button>
                 </div>
                 {adding && (
                   <div className={cx("gi-add")}>
@@ -419,13 +551,25 @@ export default function GroupInfo({
                     ))}
                     {invitable.length > 0 && (
                       <button
+                        type="button"
                         className={cx("primary")}
-                        onClick={() =>
-                          act(convs.addMembers(conv.id, [...picked])).then(() => {
+                        disabled={picked.size === 0 || mutBusy}
+                        onClick={async () => {
+                          if (picked.size === 0 || mutBusyRef.current) return;
+                          const ids = [...picked];
+                          const targetConv = conv.id;
+                          const sess = session();
+                          const expectedGen = mutGenRef.current + 1;
+                          if (
+                            (await act(() => convs.addMembers(targetConv, ids))) &&
+                            expectedGen === mutGenRef.current &&
+                            targetConv === convRef.current &&
+                            sess === session()
+                          ) {
                             setAdding(false);
                             setPicked(new Set());
-                          })
-                        }
+                          }
+                        }}
                       >
                         邀请（{picked.size}）
                       </button>
@@ -456,12 +600,18 @@ export default function GroupInfo({
                       <div className={cx("gi-member-ops")}>
                         {!m.user.is_bot &&
                           (!m.user.account_kind || m.user.account_kind === "human") && (
-                            <button onClick={() => act(convs.transfer(conv.id, m.user.id))}>
+                            <button
+                              type="button"
+                              disabled={mutBusy}
+                              onClick={() => void act(() => convs.transfer(conv.id, m.user.id))}
+                            >
                               转让群主
                             </button>
                           )}
                         <button
+                          type="button"
                           className={cx("danger")}
+                          disabled={mutBusy}
                           onClick={() => void kick(m.user.id, m.user.display_name)}
                         >
                           移出
@@ -473,11 +623,21 @@ export default function GroupInfo({
               </div>
 
               <div className={cx("gi-actions")}>
-                <button className={cx("danger")} onClick={leave}>
+                <button
+                  type="button"
+                  className={cx("danger")}
+                  disabled={mutBusy}
+                  onClick={() => void leave()}
+                >
                   退出群聊
                 </button>
                 {isOwner && (
-                  <button className={cx("danger")} onClick={dissolve}>
+                  <button
+                    type="button"
+                    className={cx("danger")}
+                    disabled={mutBusy}
+                    onClick={() => void dissolve()}
+                  >
                     解散群聊
                   </button>
                 )}

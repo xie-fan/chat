@@ -32,6 +32,28 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+#[derive(Debug, Deserialize)]
+struct UpsertSchedulePayload {
+    #[serde(default)]
+    id: Option<String>,
+    conversation_id: String,
+    name: String,
+    schedule_kind: String,
+    #[serde(default)]
+    interval_secs: Option<i64>,
+    #[serde(default)]
+    cron_expr: Option<String>,
+    prompt: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    max_runs: Option<i64>,
+    #[serde(default)]
+    next_run_at: Option<String>,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnOutcome {
     Stop,
@@ -3023,11 +3045,49 @@ impl HostRuntime {
                     return Err("宿主机已关闭云端控制".into());
                 }
                 let raw = params.get("schedule").cloned().unwrap_or(params);
-                let mut sched: Schedule =
+                let payload: UpsertSchedulePayload =
                     serde_json::from_value(raw).map_err(|e| format!("定时任务参数无效：{e}"))?;
+                let now = Utc::now();
+                let now_iso = now.to_rfc3339();
+                let kind = payload.schedule_kind.trim().to_string();
+                let (interval_secs, cron_expr, next_run_at) =
+                    crate::cron::normalize_schedule_input(
+                        &kind,
+                        payload.interval_secs,
+                        payload.cron_expr.as_deref(),
+                        payload.next_run_at.as_deref(),
+                        now,
+                    )?;
+                let mut sched = Schedule {
+                    id: payload
+                        .id
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                    conversation_id: payload.conversation_id.trim().to_string(),
+                    name: payload.name.trim().to_string(),
+                    schedule_kind: kind,
+                    interval_secs,
+                    cron_expr,
+                    prompt: payload.prompt.trim().to_string(),
+                    enabled: payload.enabled.unwrap_or(true),
+                    max_runs: payload.max_runs,
+                    run_count: 0,
+                    next_run_at,
+                    last_run_at: None,
+                    expires_at: payload.expires_at,
+                    created_at: now_iso.clone(),
+                    updated_at: now_iso,
+                };
+                if sched.conversation_id.is_empty()
+                    || sched.name.is_empty()
+                    || sched.prompt.is_empty()
+                {
+                    return Err("定时任务缺少 conversation_id、name 或 prompt".into());
+                }
                 crate::guardrails::validate_schedule_bounds(&self.store, &mut sched)
                     .map_err(|(_, v)| v["error"].as_str().unwrap_or("参数校验失败").to_string())?;
-                let saved = self.store.upsert_schedule(sched)?;
+                let saved = self.store.save_schedule_definition(sched)?;
                 Ok(json!({ "schedule": saved }))
             }
             "host_delete_schedule" => {
@@ -6045,5 +6105,136 @@ mod tests {
         assert!(rt.bg_started.lock().unwrap().is_some());
         rt.shutdown_all().await;
         assert!(rt.bg_started.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn m33_remote_host_upsert_schedule_partial_payload_preserves_stats_and_tick_advances() {
+        let dir = tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+
+        // 1. Remote RPC create with partial payload (omitting id, run_count, last_run_at, next_run_at, created_at, updated_at, enabled)
+        let created_res = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "conversation_id": "conv-m33",
+                    "name": "Morning Check",
+                    "schedule_kind": "interval",
+                    "interval_secs": 120,
+                    "prompt": "check system health"
+                }),
+            )
+            .await
+            .unwrap();
+        let created: Schedule = serde_json::from_value(created_res["schedule"].clone()).unwrap();
+        assert_eq!(created.conversation_id, "conv-m33");
+        assert_eq!(created.name, "Morning Check");
+        assert_eq!(created.schedule_kind, "interval");
+        assert_eq!(created.interval_secs, Some(120));
+        assert!(created.enabled);
+        assert_eq!(created.run_count, 0);
+        assert_eq!(created.last_run_at, None);
+        assert!(!created.next_run_at.is_empty());
+        let original_created_at = created.created_at.clone();
+
+        // 2. Make schedule due and run tick_due_schedules -> advances run_count to 1 and sets last_run_at
+        let mut due_sched = created.clone();
+        due_sched.next_run_at = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        rt.store.upsert_schedule(due_sched).unwrap();
+        let fired = rt.engine.tick_due_schedules();
+        assert_eq!(fired, 1);
+
+        let after_tick = rt.store.list_schedules(Some("conv-m33")).unwrap();
+        assert_eq!(after_tick.len(), 1);
+        assert_eq!(after_tick[0].run_count, 1);
+        let ticked_last_run = after_tick[0].last_run_at.clone().expect("last_run_at set");
+
+        // 3. Partial remote edit payload (omitting run_count/last_run_at/next_run_at/created_at/updated_at/enabled)
+        //    must preserve run_count=1, last_run_at, and created_at.
+        let edited_res = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "id": created.id,
+                    "conversation_id": "conv-m33",
+                    "name": "Morning Check v2",
+                    "schedule_kind": "cron",
+                    "cron_expr": "*/15 * * * *",
+                    "prompt": "check system health and disk",
+                    "max_runs": 50
+                }),
+            )
+            .await
+            .unwrap();
+        let edited: Schedule = serde_json::from_value(edited_res["schedule"].clone()).unwrap();
+        assert_eq!(edited.id, created.id);
+        assert_eq!(edited.name, "Morning Check v2");
+        assert_eq!(edited.schedule_kind, "cron");
+        assert_eq!(edited.interval_secs, None);
+        assert_eq!(edited.cron_expr.as_deref(), Some("*/15 * * * *"));
+        assert_eq!(edited.prompt, "check system health and disk");
+        assert_eq!(edited.max_runs, Some(50));
+        assert!(edited.enabled);
+        assert_eq!(edited.run_count, 1);
+        assert_eq!(edited.last_run_at.as_deref(), Some(ticked_last_run.as_str()));
+        assert_eq!(edited.created_at, original_created_at);
+
+        // 4. Even if a client sends stale run_count=0 / last_run_at=null, stats stay preserved
+        let stale_res = rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "schedule": {
+                        "id": created.id,
+                        "conversation_id": "conv-m33",
+                        "name": "Morning Check v3",
+                        "schedule_kind": "interval",
+                        "interval_secs": 300,
+                        "prompt": "check v3",
+                        "enabled": false,
+                        "run_count": 0,
+                        "last_run_at": null,
+                        "created_at": "1999-01-01T00:00:00Z"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let stale: Schedule = serde_json::from_value(stale_res["schedule"].clone()).unwrap();
+        assert_eq!(stale.name, "Morning Check v3");
+        assert!(!stale.enabled);
+        assert_eq!(stale.run_count, 1);
+        assert_eq!(stale.last_run_at.as_deref(), Some(ticked_last_run.as_str()));
+        assert_eq!(stale.created_at, original_created_at);
+
+        // 5. Validation errors are surfaced cleanly
+        assert!(rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "conversation_id": "conv-m33",
+                    "name": "Bad Interval",
+                    "schedule_kind": "interval",
+                    "interval_secs": 5,
+                    "prompt": "too frequent"
+                }),
+            )
+            .await
+            .is_err());
+        assert!(rt
+            .handle_rpc(
+                "host_upsert_schedule",
+                json!({
+                    "conversation_id": "conv-m33",
+                    "name": "Bad Cron",
+                    "schedule_kind": "cron",
+                    "cron_expr": "not a cron",
+                    "prompt": "bad cron"
+                }),
+            )
+            .await
+            .is_err());
+
+        rt.shutdown_all().await;
     }
 }

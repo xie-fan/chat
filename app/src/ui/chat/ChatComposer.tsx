@@ -2151,21 +2151,22 @@ const ChatComposer = memo(
                   convId={conv.id}
                   disabled={sending || mutBusy}
                   replyTo={editingMessage ? null : replyingTo}
-                  onSent={(sentConvId, sentReplyMsg) => {
+                  captureReplyRef={(targetConvId, replyMsg) => {
+                    const sr = getDraft(targetConvId)?.ai?.reply_to;
+                    return sr && sr.id === replyMsg.id
+                      ? { id: sr.id, selection_id: sr.selection_id }
+                      : undefined;
+                  }}
+                  onSent={(sentConvId, sentReplyMsg, sentReplyRef) => {
                     if (sentReplyMsg) {
-                      const savedReply = getDraft(sentConvId)?.ai?.reply_to;
-                      const sentRef =
-                        savedReply && savedReply.id === sentReplyMsg.id
-                          ? { id: savedReply.id, selection_id: savedReply.selection_id }
-                          : undefined;
                       const clearReply = shouldClearReplyAfterSend({
                         convId: sentConvId,
                         sentReplyingTo: sentReplyMsg,
-                        sentReply: sentRef,
+                        sentReply: sentReplyRef,
                         curReplyingTo: getState().replyingTo,
-                        curSavedReply: savedReply,
+                        curSavedReply: getDraft(sentConvId)?.ai?.reply_to,
                       });
-                      if (sentRef) clearDraftAiSentRefs(sentConvId, [], sentRef);
+                      if (sentReplyRef) clearDraftAiSentRefs(sentConvId, [], sentReplyRef);
                       if (clearReply) setState({ replyingTo: null });
                     }
                     if (sentConvId === conv.id) onScrollToBottom();

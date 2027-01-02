@@ -986,6 +986,49 @@ pub struct UpsertSchedulePayload {
     pub expires_at: Option<String>,
 }
 
+fn save_schedule_from_payload(
+    rt: &HostRuntime,
+    schedule: UpsertSchedulePayload,
+) -> Result<Schedule, String> {
+    let now = Utc::now();
+    let now_iso = now.to_rfc3339();
+    let kind = schedule.schedule_kind.trim().to_string();
+    let (interval_secs, cron_expr, next_run_at) = host_runtime::cron::normalize_schedule_input(
+        &kind,
+        schedule.interval_secs,
+        schedule.cron_expr.as_deref(),
+        schedule.next_run_at.as_deref(),
+        now,
+    )?;
+    let mut sched = Schedule {
+        id: schedule
+            .id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        conversation_id: schedule.conversation_id.trim().to_string(),
+        name: schedule.name.trim().to_string(),
+        schedule_kind: kind,
+        interval_secs,
+        cron_expr,
+        prompt: schedule.prompt.trim().to_string(),
+        enabled: schedule.enabled.unwrap_or(true),
+        max_runs: schedule.max_runs,
+        run_count: 0,
+        next_run_at,
+        last_run_at: None,
+        expires_at: schedule.expires_at,
+        created_at: now_iso.clone(),
+        updated_at: now_iso,
+    };
+    if sched.conversation_id.is_empty() || sched.name.is_empty() || sched.prompt.is_empty() {
+        return Err("定时任务缺少 conversation_id、name 或 prompt".into());
+    }
+    host_runtime::guardrails::validate_schedule_bounds(&rt.store, &mut sched)
+        .map_err(|(_, v)| v["error"].as_str().unwrap_or("定时任务参数无效").to_string())?;
+    rt.store.save_schedule_definition(sched)
+}
+
 #[tauri::command]
 pub async fn host_upsert_schedule(
     app: AppHandle,
@@ -994,49 +1037,7 @@ pub async fn host_upsert_schedule(
 ) -> Result<Schedule, String> {
     let rt = state.bind_app(&app);
     rt.verify_desktop_session_access()?;
-    let now = Utc::now();
-    let next_run = schedule
-        .next_run_at
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            if schedule.schedule_kind == "cron" {
-                schedule
-                    .cron_expr
-                    .as_deref()
-                    .and_then(|e| host_runtime::cron::CronExpr::parse(e).ok())
-                    .and_then(|c| c.next_after(now))
-                    .map(|dt| dt.to_rfc3339())
-                    .unwrap_or_else(|| {
-                        (now + host_runtime::chrono::Duration::minutes(5)).to_rfc3339()
-                    })
-            } else {
-                let secs = schedule.interval_secs.unwrap_or(3600).max(60);
-                (now + host_runtime::chrono::Duration::seconds(secs)).to_rfc3339()
-            }
-        });
-    let mut sched = Schedule {
-        id: schedule
-            .id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().to_string()),
-        conversation_id: schedule.conversation_id,
-        name: schedule.name.trim().to_string(),
-        schedule_kind: schedule.schedule_kind,
-        interval_secs: schedule.interval_secs,
-        cron_expr: schedule.cron_expr,
-        prompt: schedule.prompt.trim().to_string(),
-        enabled: schedule.enabled.unwrap_or(true),
-        max_runs: schedule.max_runs,
-        run_count: 0,
-        next_run_at: next_run,
-        last_run_at: None,
-        expires_at: schedule.expires_at,
-        created_at: now.to_rfc3339(),
-        updated_at: now.to_rfc3339(),
-    };
-    host_runtime::guardrails::validate_schedule_bounds(&rt.store, &mut sched)
-        .map_err(|(_, v)| v["error"].as_str().unwrap_or("定时任务参数无效").to_string())?;
-    rt.store.upsert_schedule(sched)
+    save_schedule_from_payload(rt, schedule)
 }
 
 #[tauri::command]
@@ -2116,6 +2117,87 @@ mod tests {
                 .len(),
             1
         );
+
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn host_upsert_schedule_payload_preserves_run_stats_on_same_id_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.path().join("host"),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt.set_cloud_control(false).unwrap();
+
+        let created = save_schedule_from_payload(
+            &rt,
+            UpsertSchedulePayload {
+                id: None,
+                conversation_id: "conv-tauri-m33".into(),
+                name: "Disk Check".into(),
+                schedule_kind: "interval".into(),
+                interval_secs: Some(180),
+                cron_expr: None,
+                prompt: "check disk".into(),
+                enabled: None,
+                max_runs: Some(10),
+                next_run_at: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+        assert!(created.enabled);
+        assert_eq!(created.run_count, 0);
+        assert_eq!(created.last_run_at, None);
+        let original_created_at = created.created_at.clone();
+
+        // Advance execution stats via tick_due_schedules
+        let mut due = created.clone();
+        due.next_run_at = (Utc::now() - host_runtime::chrono::Duration::minutes(1)).to_rfc3339();
+        rt.store.upsert_schedule(due).unwrap();
+        assert_eq!(rt.engine.tick_due_schedules(), 1);
+        let ticked = rt
+            .store
+            .list_schedules(Some("conv-tauri-m33"))
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(ticked.run_count, 1);
+        let last_run = ticked.last_run_at.clone().expect("last_run_at set");
+
+        // Edit same schedule ID via UpsertSchedulePayload -> preserves run_count, last_run_at, created_at
+        let updated = save_schedule_from_payload(
+            &rt,
+            UpsertSchedulePayload {
+                id: Some(created.id.clone()),
+                conversation_id: "conv-tauri-m33".into(),
+                name: "Disk Check Edited".into(),
+                schedule_kind: "cron".into(),
+                interval_secs: None,
+                cron_expr: Some("0 * * * *".into()),
+                prompt: "check disk edited".into(),
+                enabled: Some(false),
+                max_runs: Some(20),
+                next_run_at: None,
+                expires_at: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.name, "Disk Check Edited");
+        assert_eq!(updated.schedule_kind, "cron");
+        assert_eq!(updated.cron_expr.as_deref(), Some("0 * * * *"));
+        assert!(!updated.enabled);
+        assert_eq!(updated.max_runs, Some(20));
+        assert_eq!(updated.run_count, 1);
+        assert_eq!(updated.last_run_at.as_deref(), Some(last_run.as_str()));
+        assert_eq!(updated.created_at, original_created_at);
 
         rt.shutdown_all().await;
     }

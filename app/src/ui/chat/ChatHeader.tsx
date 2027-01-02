@@ -1,5 +1,5 @@
-import { memo, useEffect, useState } from "react";
-import { convs, getServer } from "../../api";
+import { memo, useEffect, useRef, useState } from "react";
+import { convs, getServer, session } from "../../api";
 import {
   convAvatarText,
   convTitle,
@@ -92,16 +92,27 @@ const ChatHeader = memo(function ChatHeader({
   const [showSearch, setShowSearch] = useState(false);
   const [searchQ, setSearchQ] = useState("");
   const [searchRes, setSearchRes] = useState<MessageView[] | null>(null);
+  const convIdRef = useRef(conv.id);
+  convIdRef.current = conv.id;
+  const searchReqGenRef = useRef(0);
 
   useEffect(() => {
+    ++searchReqGenRef.current;
     setShowSearch(false);
     setSearchQ("");
     setSearchRes(null);
+    return () => {
+      ++searchReqGenRef.current;
+    };
   }, [conv.id]);
 
   useEffect(() => {
-    if (!showSearch) return;
+    if (!showSearch) {
+      ++searchReqGenRef.current;
+      return;
+    }
     return pushBackLayer(() => {
+      ++searchReqGenRef.current;
       setShowSearch(false);
       setSearchQ("");
       setSearchRes(null);
@@ -110,14 +121,35 @@ const ChatHeader = memo(function ChatHeader({
 
   const doSearch = (q: string) => {
     setSearchQ(q);
-    if (!q.trim()) {
+    const trimmed = q.trim();
+    if (!trimmed) {
+      ++searchReqGenRef.current;
       setSearchRes(null);
       return;
     }
+    const reqGen = ++searchReqGenRef.current;
+    const targetConv = conv.id;
+    const sess = session();
     convs
-      .search(conv.id, q.trim())
-      .then(setSearchRes)
-      .catch(() => setSearchRes([]));
+      .search(targetConv, trimmed)
+      .then((res) => {
+        if (
+          reqGen === searchReqGenRef.current &&
+          targetConv === convIdRef.current &&
+          sess === session()
+        ) {
+          setSearchRes(res);
+        }
+      })
+      .catch(() => {
+        if (
+          reqGen === searchReqGenRef.current &&
+          targetConv === convIdRef.current &&
+          sess === session()
+        ) {
+          setSearchRes([]);
+        }
+      });
   };
 
   const title =
@@ -291,6 +323,7 @@ const ChatHeader = memo(function ChatHeader({
             title="搜索聊天记录"
             aria-label="搜索聊天记录"
             onClick={() => {
+              ++searchReqGenRef.current;
               setShowSearch((v) => !v);
               setSearchQ("");
               setSearchRes(null);
@@ -341,7 +374,10 @@ const ChatHeader = memo(function ChatHeader({
                 key={m.id}
                 className="sr-item"
                 onClick={() => {
+                  ++searchReqGenRef.current;
                   setShowSearch(false);
+                  setSearchQ("");
+                  setSearchRes(null);
                   onJump(m.id, m.seq);
                 }}
               >
