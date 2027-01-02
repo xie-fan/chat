@@ -11,8 +11,9 @@ use super::task_events::{
     ingest_host_task_event, record_host_operation_receipt, HostOperationReceiptIn, HostTaskEventIn,
 };
 use super::tasks::{
-    derive_task_status_from_work_ops, harness_enabled_in_snapshot, is_terminal_status,
-    is_verbatim_params, is_work_op_kind, load_owner_snapshot_in_tx, normalize_host_path_key,
+    derive_task_status_from_work_ops, harness_enabled_in_snapshot,
+    has_pending_cancel_on_active_ops, is_terminal_status, is_verbatim_params, is_work_op_kind,
+    load_owner_snapshot_in_tx, normalize_host_path_key, op_has_pending_cancel,
     path_within_any_root, sha256_hex_json, validate_local_tool_request, OpRow, SnapshotRow,
     OP_ROW_COLUMNS,
 };
@@ -22,16 +23,130 @@ use crate::error::AppError;
 use crate::state::{ConnMsg, SharedState};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
+use dashmap::DashMap;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const ACCEPT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const DISPATCH_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_OFFLINE_RECONCILE_REPROMPTS: i64 = 3;
+const AUTH_BACKOFF_TTL: Duration = Duration::from_secs(300);
+const AUTH_BACKOFF_BASE_SECS: u64 = 2;
+const AUTH_BACKOFF_CAP_SECS: u64 = 30;
+const AUTH_BACKOFF_MAX_ENTRIES: usize = 4096;
+const RECONCILE_RETRY_DELAYS_MS: &[u64] = &[200, 500, 1000, 2000];
+const MAX_RECONCILE_RETRY_ATTEMPTS: usize = 20;
+
+#[derive(Clone, Copy, Debug)]
+struct AuthRetryState {
+    attempts: u32,
+    next_retry_at: Instant,
+    updated_at: Instant,
+}
+
+fn auth_retry_backoff_map() -> &'static DashMap<(Uuid, Uuid), AuthRetryState> {
+    static MAP: OnceLock<DashMap<(Uuid, Uuid), AuthRetryState>> = OnceLock::new();
+    MAP.get_or_init(DashMap::new)
+}
+
+fn prune_expired_auth_backoffs(now: Instant) {
+    let map = auth_retry_backoff_map();
+    map.retain(|_, v| now.saturating_duration_since(v.updated_at) <= AUTH_BACKOFF_TTL);
+    if map.len() >= AUTH_BACKOFF_MAX_ENTRIES {
+        map.retain(|_, v| v.next_retry_at > now);
+    }
+    if map.len() >= AUTH_BACKOFF_MAX_ENTRIES {
+        let excess = map.len() - AUTH_BACKOFF_MAX_ENTRIES + 1;
+        let oldest: Vec<(Uuid, Uuid)> = map
+            .iter()
+            .take(excess)
+            .map(|r| *r.key())
+            .collect();
+        for k in oldest {
+            map.remove(&k);
+        }
+    }
+}
+
+fn record_auth_retry_backoff(conn_id: Uuid, op_id: Uuid) -> Duration {
+    let now = Instant::now();
+    prune_expired_auth_backoffs(now);
+    let map = auth_retry_backoff_map();
+    let mut entry = map.entry((conn_id, op_id)).or_insert(AuthRetryState {
+        attempts: 0,
+        next_retry_at: now,
+        updated_at: now,
+    });
+    let shift = entry.attempts.min(10);
+    let secs = AUTH_BACKOFF_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(AUTH_BACKOFF_CAP_SECS);
+    let delay = Duration::from_secs(secs);
+    entry.attempts = entry.attempts.saturating_add(1);
+    entry.next_retry_at = now + delay;
+    entry.updated_at = now;
+    delay
+}
+
+fn is_op_backed_off(conn_id: Uuid, op_id: Uuid) -> bool {
+    let now = Instant::now();
+    let map = auth_retry_backoff_map();
+    if let Some(entry) = map.get(&(conn_id, op_id)) {
+        if now.saturating_duration_since(entry.updated_at) > AUTH_BACKOFF_TTL {
+            drop(entry);
+            map.remove(&(conn_id, op_id));
+            return false;
+        }
+        return entry.next_retry_at > now;
+    }
+    false
+}
+
+fn active_backed_off_op_ids<'a>(ready_hosts: impl IntoIterator<Item = &'a ReadyHostInfo>) -> Vec<Uuid> {
+    let now = Instant::now();
+    prune_expired_auth_backoffs(now);
+    let conn_ids: HashSet<Uuid> = ready_hosts.into_iter().map(|h| h.conn_id).collect();
+    let mut out = Vec::new();
+    for r in auth_retry_backoff_map().iter() {
+        let ((cid, oid), state) = (r.key(), r.value());
+        if conn_ids.contains(cid) && state.next_retry_at > now {
+            out.push(*oid);
+        }
+    }
+    out
+}
+
+fn clear_auth_retry_backoff(conn_id: Uuid, op_id: Uuid) {
+    auth_retry_backoff_map().remove(&(conn_id, op_id));
+}
+
+fn clear_auth_backoffs_for_conn(conn_id: Uuid) {
+    auth_retry_backoff_map().retain(|(cid, _), _| *cid != conn_id);
+}
+
+fn clear_auth_backoffs_for_op(op_id: Uuid) {
+    auth_retry_backoff_map().retain(|(_, oid), _| *oid != op_id);
+}
+
+fn has_later_started_work_op(ops: &[OpRow], idx: usize) -> bool {
+    ops.iter().skip(idx + 1).any(|o| {
+        is_work_op_kind(&o.kind)
+            && (o.has_event
+                || o.receipt_at.is_some()
+                || matches!(o.status.as_str(), "running" | "completed" | "failed"))
+    })
+}
+
+fn has_earlier_non_terminal_work_op(ops: &[OpRow], idx: usize) -> bool {
+    ops.iter()
+        .take(idx)
+        .any(|o| is_work_op_kind(&o.kind) && !is_terminal_status(&o.status))
+}
 
 /// 提取紧凑的回执元字段，禁止把巨型 `latest_event` 或工具输出正文塞进 `receipt_json`。
 fn extract_compact_receipt_payload(data: &Value) -> Value {
@@ -365,6 +480,7 @@ pub(crate) async fn mark_other_conn_dispatching_uncertain(
 /// 1) 将在途 `dispatching` 标记为 `uncertain`（重连先查 `pa_op_status`）
 /// 2) 将尚未发出的空闲工作项标记为 `queued_while_offline = true`（重连进入离线核对）
 pub(crate) async fn on_host_disconnected(st: &SharedState, host_id: Uuid, conn_id: Uuid) {
+    clear_auth_backoffs_for_conn(conn_id);
     let _ = sqlx::query(
         "UPDATE agent_operations o
             SET dispatch_state = 'uncertain', updated_at = now()
@@ -709,6 +825,7 @@ async fn record_server_side_op_failure(
     error_code: &str,
     summary: &str,
 ) {
+    clear_auth_backoffs_for_op(op_id);
     let ev = HostTaskEventIn {
         task_id,
         operation_id: Some(op_id),
@@ -1430,6 +1547,113 @@ fn build_event_from_host_status(
     })
 }
 
+/// 在标准锁序事务内条件推进已接单/运行中操作及其所属任务状态：
+/// 仅当操作仍非终态且处于 `dispatching`/`accepted`/`uncertain` 时更新（`rows_affected() == 1`），
+/// 并仅在不存在更早未终态或更晚已启动工作操作时更新 `agent_tasks.status`，防止迟到回执回退后续操作状态。
+async fn mark_op_running_accepted_tx(
+    st: &SharedState,
+    owner_id: Uuid,
+    task_id: Uuid,
+    op_id: Uuid,
+) {
+    let dm_id = match sqlx::query_scalar::<_, Uuid>(
+        "SELECT dm_id FROM agent_tasks WHERE id = $1 AND owner_id = $2",
+    )
+    .bind(task_id)
+    .bind(owner_id)
+    .fetch_optional(&st.pool)
+    .await
+    {
+        Ok(Some(d)) => d,
+        _ => return,
+    };
+    let Ok(mut tx) = st.pool.begin().await else {
+        return;
+    };
+    if sqlx::query("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE")
+        .bind(dm_id)
+        .execute(&mut *tx)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if sqlx::query("SELECT 1 FROM personal_agents WHERE owner_id = $1 FOR UPDATE")
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if sqlx::query("SELECT 1 FROM agent_tasks WHERE id = $1 AND owner_id = $2 FOR UPDATE")
+        .bind(task_id)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let op_sql = format!(
+        "SELECT {OP_ROW_COLUMNS}
+           FROM agent_operations
+          WHERE task_id = $1 AND owner_id = $2
+          ORDER BY seq ASC
+          FOR UPDATE"
+    );
+    let Ok(mut ops) = sqlx::query_as::<_, OpRow>(&op_sql)
+        .bind(task_id)
+        .bind(owner_id)
+        .fetch_all(&mut *tx)
+        .await
+    else {
+        return;
+    };
+    let Some(idx) = ops.iter().position(|o| o.id == op_id) else {
+        return;
+    };
+    let res = sqlx::query(
+        "UPDATE agent_operations
+            SET status = CASE WHEN status = 'queued' THEN 'running' ELSE status END,
+                dispatch_state = 'accepted',
+                queued_while_offline = false,
+                updated_at = now()
+          WHERE id = $1
+            AND status NOT IN ('completed', 'failed', 'canceled')
+            AND dispatch_state IN ('dispatching', 'accepted', 'uncertain')",
+    )
+    .bind(op_id)
+    .execute(&mut *tx)
+    .await;
+    if !matches!(res, Ok(r) if r.rows_affected() == 1) {
+        let _ = tx.rollback().await;
+        return;
+    }
+    if ops[idx].status == "queued" {
+        ops[idx].status = "running".to_string();
+    }
+    ops[idx].dispatch_state = "accepted".to_string();
+    ops[idx].queued_while_offline = false;
+
+    if !has_later_started_work_op(&ops, idx) && !has_earlier_non_terminal_work_op(&ops, idx) {
+        let (next_task_status, all_terminal) = derive_task_status_from_work_ops(&ops);
+        if !all_terminal {
+            let _ = sqlx::query(
+                "UPDATE agent_tasks
+                    SET status = $2,
+                        updated_at = now()
+                  WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
+            )
+            .bind(task_id)
+            .bind(next_task_status)
+            .execute(&mut *tx)
+            .await;
+        }
+    }
+    let _ = tx.commit().await;
+}
+
 /// 根据宿主 `pa_op_status` 响应收敛单条已派发/已接单/状态不明的工作操作。
 async fn apply_host_op_status_probe(
     st: &SharedState,
@@ -1451,7 +1675,7 @@ async fn apply_host_op_status_probe(
 
     let found = data.get("found").and_then(Value::as_bool).unwrap_or(false);
     if !found {
-        // 宿主未曾接单：若已申请取消则直接取消，否则复位为 idle + queued_while_offline 交由离线核对。
+        // 宿主未曾接单：按操作级取消关系判定是否取消，绝不盲目继承陈旧的 agent_tasks.cancel_requested。
         let dm_id = match sqlx::query_scalar::<_, Uuid>(
             "SELECT dm_id FROM agent_tasks WHERE id = $1 AND owner_id = $2",
         )
@@ -1478,16 +1702,11 @@ async fn apply_host_op_status_probe(
             .bind(owner_id)
             .execute(&mut *tx)
             .await;
-        let cancel_requested = sqlx::query_scalar::<_, bool>(
-            "SELECT cancel_requested FROM agent_tasks WHERE id = $1 AND owner_id = $2 FOR UPDATE",
-        )
-        .bind(task_id)
-        .bind(owner_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(false);
+        let _ = sqlx::query("SELECT 1 FROM agent_tasks WHERE id = $1 AND owner_id = $2 FOR UPDATE")
+            .bind(task_id)
+            .bind(owner_id)
+            .execute(&mut *tx)
+            .await;
 
         let op_sql = format!(
             "SELECT {OP_ROW_COLUMNS}
@@ -1511,14 +1730,9 @@ async fn apply_host_op_status_probe(
             return;
         }
 
-        let has_pending_cancel = cancel_requested
-            || ops.iter().any(|o| {
-                o.kind == "cancel"
-                    && !is_terminal_status(&o.status)
-                    && (o.target_op_id == Some(op_id) || o.target_op_id.is_none())
-            });
+        let has_pending_cancel = op_has_pending_cancel(&ops, op_id);
         if has_pending_cancel {
-            let _ = sqlx::query(
+            let res_op = sqlx::query(
                 "UPDATE agent_operations
                     SET status = 'canceled',
                         dispatch_state = 'idle',
@@ -1531,29 +1745,44 @@ async fn apply_host_op_status_probe(
             .bind(op_id)
             .execute(&mut *tx)
             .await;
-            let _ = sqlx::query(
-                "UPDATE agent_operations
-                    SET status = 'canceled', dispatch_state = 'accepted', updated_at = now()
-                  WHERE task_id = $1 AND kind = 'cancel'
-                    AND status NOT IN ('completed', 'failed', 'canceled')
-                    AND (target_op_id = $2 OR target_op_id IS NULL)",
-            )
-            .bind(task_id)
-            .bind(op_id)
-            .execute(&mut *tx)
-            .await;
+            if !matches!(res_op, Ok(r) if r.rows_affected() == 1) {
+                let _ = tx.rollback().await;
+                return;
+            }
+            let mut matched_cancel_ids = Vec::new();
+            for (ci, o) in ops.iter_mut().enumerate() {
+                if o.kind == "cancel"
+                    && !is_terminal_status(&o.status)
+                    && (o.target_op_id == Some(op_id) || (o.target_op_id.is_none() && ci > idx))
+                {
+                    o.status = "canceled".to_string();
+                    matched_cancel_ids.push(o.id);
+                }
+            }
+            if !matched_cancel_ids.is_empty() {
+                let _ = sqlx::query(
+                    "UPDATE agent_operations
+                        SET status = 'canceled', dispatch_state = 'accepted', updated_at = now()
+                      WHERE id = ANY($1) AND status NOT IN ('completed', 'failed', 'canceled')",
+                )
+                .bind(&matched_cancel_ids)
+                .execute(&mut *tx)
+                .await;
+            }
             ops[idx].status = "canceled".to_string();
-            let (next_status, all_terminal) = derive_task_status_from_work_ops(&ops);
+            ops[idx].dispatch_state = "idle".to_string();
+            let (next_status, _all_terminal) = derive_task_status_from_work_ops(&ops);
+            let next_cancel_requested = has_pending_cancel_on_active_ops(&ops);
             let _ = sqlx::query(
                 "UPDATE agent_tasks
                     SET status = $2,
-                        cancel_requested = CASE WHEN $3 THEN false ELSE cancel_requested END,
+                        cancel_requested = $3,
                         updated_at = now()
                   WHERE id = $1",
             )
             .bind(task_id)
             .bind(next_status)
-            .bind(all_terminal)
+            .bind(next_cancel_requested)
             .execute(&mut *tx)
             .await;
         } else {
@@ -1568,7 +1797,19 @@ async fn apply_host_op_status_probe(
             .bind(op_id)
             .execute(&mut *tx)
             .await;
+            let next_cancel_requested = has_pending_cancel_on_active_ops(&ops);
+            let _ = sqlx::query(
+                "UPDATE agent_tasks
+                    SET cancel_requested = $2,
+                        updated_at = now()
+                  WHERE id = $1",
+            )
+            .bind(task_id)
+            .bind(next_cancel_requested)
+            .execute(&mut *tx)
+            .await;
         }
+        clear_auth_retry_backoff(conn_id, op_id);
         let _ = tx.commit().await;
         api::notify(st, &[owner_id], "personal_agent");
         return;
@@ -1606,6 +1847,7 @@ async fn apply_host_op_status_probe(
 
     match host_status {
         "completed" | "failed" | "canceled" | "uncertain" => {
+            clear_auth_retry_backoff(conn_id, op_id);
             if let Some(ev) = build_event_from_host_status(task_id, op_id, data) {
                 let ext_id = ev.external_event_id.clone();
                 let ev_kind = ev.kind.clone();
@@ -1624,26 +1866,8 @@ async fn apply_host_op_status_probe(
             }
         }
         "running" => {
-            let _ = sqlx::query(
-                "UPDATE agent_operations
-                    SET status = CASE WHEN status = 'queued' THEN 'running' ELSE status END,
-                        dispatch_state = 'accepted',
-                        queued_while_offline = false,
-                        updated_at = now()
-                  WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
-            )
-            .bind(op_id)
-            .execute(&st.pool)
-            .await;
-            let _ = sqlx::query(
-                "UPDATE agent_tasks
-                    SET status = CASE WHEN status = 'queued' THEN 'running' ELSE status END,
-                        updated_at = now()
-                  WHERE id = $1",
-            )
-            .bind(task_id)
-            .execute(&st.pool)
-            .await;
+            clear_auth_retry_backoff(conn_id, op_id);
+            mark_op_running_accepted_tx(st, owner_id, task_id, op_id).await;
         }
         _ => {
             let _ = sqlx::query(
@@ -1651,7 +1875,9 @@ async fn apply_host_op_status_probe(
                     SET dispatch_state = 'accepted',
                         queued_while_offline = false,
                         updated_at = now()
-                  WHERE id = $1 AND dispatch_state IN ('dispatching', 'uncertain')",
+                  WHERE id = $1
+                    AND status NOT IN ('completed', 'failed', 'canceled')
+                    AND dispatch_state IN ('dispatching', 'uncertain')",
             )
             .bind(op_id)
             .execute(&st.pool)
@@ -1664,7 +1890,7 @@ async fn apply_host_op_status_probe(
 /// 1) 刷新有活跃任务主人的实时本机能力与授权快照
 /// 2) 对所有已接单/运行中/在途/状态不明的操作先用原 `operation_id` 查回执 `pa_op_status`
 /// 3) 核对离线排队项：校验实时授权/开关/目录，只读查询直续，写操作/Harness 转可验证待核对事件
-/// 4) 标记 `pa_reconciled = true` 并唤醒派发循环
+/// 4) 若有任务因锁冲突或瞬态授权缓存被跳过，按有界退避重试 Phase 2+3，全部收敛后再发送 Phase 3.5 并置位 `pa_reconciled = true`
 async fn reconcile_host_on_connect(st: &SharedState, host_id: Uuid, conn_id: Uuid) {
     let epoch = st.restore_epoch.load(Ordering::Acquire);
     // 给宿主 WS 首包处理 host_ready / host_grants_sync 一点时间窗口，减少首查 stale_grants_cache 重试。
@@ -1715,164 +1941,215 @@ async fn reconcile_host_on_connect(st: &SharedState, host_id: Uuid, conn_id: Uui
         }
     }
 
-    // Phase 2: 先对所有已派发/已接单/状态不明的操作用原 operation_id 核对回执。
-    let inflight_ops: Vec<(Uuid, Uuid, Uuid, bool)> = {
-        let Some(_storage) = backup::storage_operation(st) else {
-            return;
-        };
-        if !conn_and_epoch_valid(st, host_id, conn_id, epoch) {
-            return;
-        }
-        sqlx::query_as::<_, (Uuid, Uuid, Uuid, bool)>(
-            "SELECT o.id, o.task_id, o.owner_id, (o.receipt_at IS NOT NULL) AS had_receipt
-               FROM agent_operations o
-               JOIN agent_tasks t ON t.id = o.task_id
-              WHERE t.host_id = $1
-                AND o.kind IN ('create', 'append')
-                AND o.status IN ('queued', 'running', 'waiting')
-                AND (
-                    o.dispatch_state IN ('dispatching', 'accepted', 'uncertain')
-                    OR (o.receipt_at IS NOT NULL AND o.dispatch_state <> 'awaiting_reconcile')
-                )
-              ORDER BY o.task_id ASC, o.seq ASC",
-        )
-        .bind(host_id)
-        .fetch_all(&st.pool)
-        .await
-        .unwrap_or_default()
-    };
+    // Phase 2 + Phase 3 有界重试循环：存在因 TaskDispatchGuard 冲突或 stale_grants_* 跳过的任务时绝不提前置位 pa_reconciled。
+    let mut completed_phase2_ops: HashSet<Uuid> = HashSet::new();
+    let mut completed_phase3_tasks: HashSet<Uuid> = HashSet::new();
+    let mut reconciled_cleanly = false;
 
-    for (op_id, task_id, owner_id, had_receipt) in inflight_ops {
+    for attempt in 0..MAX_RECONCILE_RETRY_ATTEMPTS {
         if !conn_and_epoch_valid(st, host_id, conn_id, epoch) {
             return;
         }
-        if desktop_scoped && active_account != Some(owner_id) {
-            continue;
-        }
-        let Some(_task_guard) = TaskDispatchGuard::try_acquire(st, task_id) else {
-            continue;
+        let mut skipped_due_to_retryable = false;
+
+        // Phase 2: 先对所有已派发/已接单/状态不明的操作用原 operation_id 核对回执。
+        let inflight_ops: Vec<(Uuid, Uuid, Uuid, bool)> = {
+            let Some(_storage) = backup::storage_operation(st) else {
+                return;
+            };
+            if !conn_and_epoch_valid(st, host_id, conn_id, epoch) {
+                return;
+            }
+            sqlx::query_as::<_, (Uuid, Uuid, Uuid, bool)>(
+                "SELECT o.id, o.task_id, o.owner_id, (o.receipt_at IS NOT NULL) AS had_receipt
+                   FROM agent_operations o
+                   JOIN agent_tasks t ON t.id = o.task_id
+                  WHERE t.host_id = $1
+                    AND o.kind IN ('create', 'append')
+                    AND o.status IN ('queued', 'running', 'waiting')
+                    AND (
+                        o.dispatch_state IN ('dispatching', 'accepted', 'uncertain')
+                        OR (o.receipt_at IS NOT NULL AND o.dispatch_state <> 'awaiting_reconcile')
+                    )
+                  ORDER BY o.task_id ASC, o.seq ASC",
+            )
+            .bind(host_id)
+            .fetch_all(&st.pool)
+            .await
+            .unwrap_or_default()
         };
-        let res = call_pa_rpc_on_conn(
-            st,
-            owner_id,
-            host_id,
-            conn_id,
-            epoch,
-            "pa_op_status",
-            |grants_version| {
-                json!({
-                    "protocol": PERSONAL_AGENT_PROTOCOL,
-                    "host_id": host_id,
-                    "requester_user_id": owner_id,
-                    "grants_version": grants_version,
-                    "task_id": task_id,
-                    "operation_id": op_id,
-                })
-            },
-        )
-        .await;
-        match res {
-            Ok(Ok(data)) => {
-                apply_host_op_status_probe(
-                    st,
-                    host_id,
-                    conn_id,
-                    epoch,
-                    owner_id,
-                    task_id,
-                    op_id,
-                    had_receipt,
-                    &data,
-                )
-                .await;
+
+        for (op_id, task_id, owner_id, had_receipt) in inflight_ops {
+            if completed_phase2_ops.contains(&op_id) {
+                continue;
             }
-            Ok(Err(host_err)) => {
-                let (code, msg) = parse_host_rpc_error_code(&host_err);
-                if matches!(code, "unauthorized_host_role" | "cloud_control_disabled") {
-                    if let Some(_storage) = backup::storage_operation(st) {
-                        if conn_and_epoch_valid(st, host_id, conn_id, epoch) {
-                            record_server_side_op_failure(st, host_id, task_id, op_id, code, msg)
+            if !conn_and_epoch_valid(st, host_id, conn_id, epoch) {
+                return;
+            }
+            if desktop_scoped && active_account != Some(owner_id) {
+                continue;
+            }
+            let Some(_task_guard) = TaskDispatchGuard::try_acquire(st, task_id) else {
+                skipped_due_to_retryable = true;
+                continue;
+            };
+            let res = call_pa_rpc_on_conn(
+                st,
+                owner_id,
+                host_id,
+                conn_id,
+                epoch,
+                "pa_op_status",
+                |grants_version| {
+                    json!({
+                        "protocol": PERSONAL_AGENT_PROTOCOL,
+                        "host_id": host_id,
+                        "requester_user_id": owner_id,
+                        "grants_version": grants_version,
+                        "task_id": task_id,
+                        "operation_id": op_id,
+                    })
+                },
+            )
+            .await;
+            match res {
+                Ok(Ok(data)) => {
+                    apply_host_op_status_probe(
+                        st,
+                        host_id,
+                        conn_id,
+                        epoch,
+                        owner_id,
+                        task_id,
+                        op_id,
+                        had_receipt,
+                        &data,
+                    )
+                    .await;
+                    completed_phase2_ops.insert(op_id);
+                }
+                Ok(Err(host_err)) => {
+                    let (code, msg) = parse_host_rpc_error_code(&host_err);
+                    if matches!(code, "stale_grants_cache" | "stale_request_grants_version") {
+                        skipped_due_to_retryable = true;
+                    } else if matches!(code, "unauthorized_host_role" | "cloud_control_disabled") {
+                        if let Some(_storage) = backup::storage_operation(st) {
+                            if conn_and_epoch_valid(st, host_id, conn_id, epoch) {
+                                record_server_side_op_failure(
+                                    st, host_id, task_id, op_id, code, msg,
+                                )
                                 .await;
+                                completed_phase2_ops.insert(op_id);
+                            }
                         }
+                    } else {
+                        completed_phase2_ops.insert(op_id);
                     }
                 }
-            }
-            Err(err) => {
-                let (status, code, msg) = app_err_parts(&err);
-                if status == StatusCode::SERVICE_UNAVAILABLE {
-                    return;
-                }
-                if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
-                    if let Some(_storage) = backup::storage_operation(st) {
-                        if conn_and_epoch_valid(st, host_id, conn_id, epoch) {
-                            record_server_side_op_failure(
-                                st,
-                                host_id,
-                                task_id,
-                                op_id,
-                                code.unwrap_or("unauthorized_host_role"),
-                                msg,
-                            )
-                            .await;
+                Err(err) => {
+                    let (status, code, msg) = app_err_parts(&err);
+                    if status == StatusCode::SERVICE_UNAVAILABLE {
+                        return;
+                    }
+                    if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+                        if let Some(_storage) = backup::storage_operation(st) {
+                            if conn_and_epoch_valid(st, host_id, conn_id, epoch) {
+                                record_server_side_op_failure(
+                                    st,
+                                    host_id,
+                                    task_id,
+                                    op_id,
+                                    code.unwrap_or("unauthorized_host_role"),
+                                    msg,
+                                )
+                                .await;
+                                completed_phase2_ops.insert(op_id);
+                            }
                         }
                     }
                 }
             }
         }
+
+        // Phase 3: 核对离线排队期间的新建/追加项，以及因上一轮模型失败或遗漏工具而孤立的 offline_reconnect 待核对项。
+        let offline_tasks: Vec<(Uuid, Uuid)> = {
+            let Some(_storage) = backup::storage_operation(st) else {
+                return;
+            };
+            if !conn_and_epoch_valid(st, host_id, conn_id, epoch) {
+                return;
+            }
+            sqlx::query_as::<_, (Uuid, Uuid)>(
+                "SELECT DISTINCT t.id, t.owner_id
+                   FROM agent_tasks t
+                   JOIN agent_operations o ON o.task_id = t.id
+                  WHERE t.host_id = $1
+                    AND o.kind IN ('create', 'append')
+                    AND o.receipt_at IS NULL
+                    AND (
+                        (
+                            o.status IN ('queued', 'waiting')
+                            AND o.dispatch_state = 'idle'
+                            AND o.queued_while_offline = true
+                        )
+                        OR (
+                            o.status = 'waiting'
+                            AND o.dispatch_state = 'awaiting_reconcile'
+                            AND o.reconcile_reason = 'offline_reconnect'
+                            AND o.reconcile_status = 'pending'
+                            AND NOT EXISTS (
+                                SELECT 1 FROM agent_events e
+                                JOIN agent_inputs i ON i.id = e.input_id
+                               WHERE e.id = o.reconcile_event_id
+                                 AND i.status IN ('pending', 'claimed')
+                            )
+                        )
+                    )",
+            )
+            .bind(host_id)
+            .fetch_all(&st.pool)
+            .await
+            .unwrap_or_default()
+        };
+
+        for (task_id, owner_id) in offline_tasks {
+            if completed_phase3_tasks.contains(&task_id) {
+                continue;
+            }
+            if !conn_and_epoch_valid(st, host_id, conn_id, epoch) {
+                return;
+            }
+            if desktop_scoped && active_account != Some(owner_id) {
+                continue;
+            }
+            let Some(_task_guard) = TaskDispatchGuard::try_acquire(st, task_id) else {
+                skipped_due_to_retryable = true;
+                continue;
+            };
+            reconcile_offline_task_head(st, host_id, conn_id, epoch, owner_id, task_id).await;
+            completed_phase3_tasks.insert(task_id);
+        }
+
+        if !skipped_due_to_retryable {
+            reconciled_cleanly = true;
+            break;
+        }
+        if attempt + 1 >= MAX_RECONCILE_RETRY_ATTEMPTS {
+            break;
+        }
+        let delay_ms = RECONCILE_RETRY_DELAYS_MS[attempt.min(RECONCILE_RETRY_DELAYS_MS.len() - 1)];
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 
-    // Phase 3: 核对离线排队期间的新建/追加项，以及因上一轮模型失败或遗漏工具而孤立的 offline_reconnect 待核对项。
-    let offline_tasks: Vec<(Uuid, Uuid)> = {
-        let Some(_storage) = backup::storage_operation(st) else {
-            return;
-        };
-        if !conn_and_epoch_valid(st, host_id, conn_id, epoch) {
-            return;
+    if !reconciled_cleanly || !conn_and_epoch_valid(st, host_id, conn_id, epoch) {
+        if !reconciled_cleanly && conn_and_epoch_valid(st, host_id, conn_id, epoch) {
+            tracing::warn!(
+                %host_id,
+                %conn_id,
+                "reconcile_host_on_connect exhausted bounded retries; keeping pa_reconciled=false"
+            );
         }
-        sqlx::query_as::<_, (Uuid, Uuid)>(
-            "SELECT DISTINCT t.id, t.owner_id
-               FROM agent_tasks t
-               JOIN agent_operations o ON o.task_id = t.id
-              WHERE t.host_id = $1
-                AND o.kind IN ('create', 'append')
-                AND o.receipt_at IS NULL
-                AND (
-                    (
-                        o.status IN ('queued', 'waiting')
-                        AND o.dispatch_state = 'idle'
-                        AND o.queued_while_offline = true
-                    )
-                    OR (
-                        o.status = 'waiting'
-                        AND o.dispatch_state = 'awaiting_reconcile'
-                        AND o.reconcile_reason = 'offline_reconnect'
-                        AND o.reconcile_status = 'pending'
-                        AND NOT EXISTS (
-                            SELECT 1 FROM agent_events e
-                            JOIN agent_inputs i ON i.id = e.input_id
-                           WHERE e.id = o.reconcile_event_id
-                             AND i.status IN ('pending', 'claimed')
-                        )
-                    )
-                )",
-        )
-        .bind(host_id)
-        .fetch_all(&st.pool)
-        .await
-        .unwrap_or_default()
-    };
-
-    for (task_id, owner_id) in offline_tasks {
-        if !conn_and_epoch_valid(st, host_id, conn_id, epoch) {
-            return;
-        }
-        if desktop_scoped && active_account != Some(owner_id) {
-            continue;
-        }
-        let Some(_task_guard) = TaskDispatchGuard::try_acquire(st, task_id) else {
-            continue;
-        };
-        reconcile_offline_task_head(st, host_id, conn_id, epoch, owner_id, task_id).await;
+        return;
     }
 
     // Phase 3.5: 同步近期在宿主离线期间已由 Hook 收口的含附件操作，确保宿主及时清理临时附件。
@@ -2009,13 +2286,17 @@ async fn reconcile_offline_task_head(
         if !is_fresh_offline && !is_orphaned_reconcile {
             return;
         }
-        // Harness 的 append 若仍无 native_session_id 则不能提前放行或核对。
-        if task_kind == "harness" && head.kind == "append" && native_session_id.is_none() {
-            return;
-        }
-
-        // 1. 核对实时 owner/operator 与配对凭据。
-        if let Err(err) =
+        // Harness 的 append 若仍无 native_session_id 则无法建立会话，直接收敛失败避免无限自旋。
+        if task_kind == "harness"
+            && head.kind == "append"
+            && native_session_id.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            OfflineHeadAction::FailOp(
+                head.id,
+                "missing_native_session_id".to_string(),
+                "任务缺少原生会话 ID，无法继续追加执行，请新建任务".to_string(),
+            )
+        } else if let Err(err) =
             devices::require_paired_host_operator_in_tx(&mut tx, owner_id, host_id).await
         {
             let (_status, code, msg) = app_err_parts(&err);
@@ -2351,7 +2632,8 @@ async fn dispatch_ready_work(st: &SharedState) {
         });
     }
 
-    // 3. 派发有可执行队首工作项的任务。
+    // 3. 派发有可执行队首工作项的任务（先过滤退避中的 op_id 再 LIMIT 64，防止饥饿）。
+    let excluded_op_ids = active_backed_off_op_ids(host_map.values());
     let candidate_tasks: Vec<(Uuid, Uuid, Uuid)> = {
         let Some(_storage) = backup::storage_operation(st) else {
             return;
@@ -2367,9 +2649,11 @@ async fn dispatch_ready_work(st: &SharedState) {
                 AND o.dispatch_state = 'idle'
                 AND o.receipt_at IS NULL
                 AND o.queued_while_offline = false
+                AND o.id <> ALL($2)
               LIMIT 64",
         )
         .bind(&host_ids)
+        .bind(&excluded_op_ids)
         .fetch_all(&st.pool)
         .await
         .unwrap_or_default()
@@ -2397,6 +2681,15 @@ async fn dispatch_ready_work(st: &SharedState) {
     }
 }
 
+enum CancelDispatchPrep {
+    Done,
+    SendRpc {
+        dm_id: Uuid,
+        target_op_id: Uuid,
+        reason: String,
+    },
+}
+
 async fn dispatch_cancel_op(
     st: &SharedState,
     cancel_op_id: Uuid,
@@ -2405,116 +2698,225 @@ async fn dispatch_cancel_op(
     hi: ReadyHostInfo,
 ) {
     let epoch = st.restore_epoch.load(Ordering::Acquire);
-    let target_info: Option<(Uuid, String, String, bool, String)> = {
+    let prep = {
         let Some(_storage) = backup::storage_operation(st) else {
             return;
         };
         if !conn_and_epoch_valid(st, hi.host_id, hi.conn_id, epoch) {
+            return;
+        }
+        let dm_id = match sqlx::query_scalar::<_, Uuid>(
+            "SELECT dm_id FROM agent_tasks WHERE id = $1 AND owner_id = $2",
+        )
+        .bind(task_id)
+        .bind(owner_id)
+        .fetch_optional(&st.pool)
+        .await
+        {
+            Ok(Some(d)) => d,
+            _ => return,
+        };
+        let Ok(mut tx) = st.pool.begin().await else {
+            return;
+        };
+        if sqlx::query("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE")
+            .bind(dm_id)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if sqlx::query("SELECT 1 FROM personal_agents WHERE owner_id = $1 FOR UPDATE")
+            .bind(owner_id)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if sqlx::query("SELECT 1 FROM agent_tasks WHERE id = $1 AND owner_id = $2 FOR UPDATE")
+            .bind(task_id)
+            .bind(owner_id)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        {
             return;
         }
         let op_sql = format!(
             "SELECT {OP_ROW_COLUMNS}
                FROM agent_operations
               WHERE task_id = $1 AND owner_id = $2
-              ORDER BY seq ASC"
+              ORDER BY seq ASC
+              FOR UPDATE"
         );
-        let Ok(ops) = sqlx::query_as::<_, OpRow>(&op_sql)
+        let Ok(mut ops) = sqlx::query_as::<_, OpRow>(&op_sql)
             .bind(task_id)
             .bind(owner_id)
-            .fetch_all(&st.pool)
+            .fetch_all(&mut *tx)
             .await
         else {
             return;
         };
-        let Some(cancel_op) = ops
+        let Some(cancel_idx) = ops
             .iter()
-            .find(|o| o.id == cancel_op_id && o.status == "queued")
+            .position(|o| o.id == cancel_op_id && o.status == "queued")
         else {
             return;
         };
-        let target = if let Some(tid) = cancel_op.target_op_id {
-            ops.iter().find(|o| o.id == tid && is_work_op_kind(&o.kind))
+        let target_idx = if let Some(tid) = ops[cancel_idx].target_op_id {
+            ops.iter()
+                .position(|o| o.id == tid && is_work_op_kind(&o.kind))
         } else {
             ops.iter()
+                .enumerate()
                 .rev()
-                .find(|o| o.seq < cancel_op.seq && is_work_op_kind(&o.kind))
+                .find(|(_, o)| o.seq < ops[cancel_idx].seq && is_work_op_kind(&o.kind))
+                .map(|(i, _)| i)
         };
-        let Some(t) = target else {
-            let _ = sqlx::query(
-                "UPDATE agent_operations SET status = 'canceled', dispatch_state = 'accepted', updated_at = now() WHERE id = $1",
+        let Some(t_idx) = target_idx else {
+            let res_c = sqlx::query(
+                "UPDATE agent_operations
+                    SET status = 'canceled', dispatch_state = 'accepted', updated_at = now()
+                  WHERE id = $1 AND status = 'queued'",
             )
             .bind(cancel_op_id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await;
+            if !matches!(res_c, Ok(r) if r.rows_affected() == 1) {
+                let _ = tx.rollback().await;
+                return;
+            }
+            ops[cancel_idx].status = "canceled".to_string();
+            let next_cancel = has_pending_cancel_on_active_ops(&ops);
+            let _ = sqlx::query(
+                "UPDATE agent_tasks SET cancel_requested = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(task_id)
+            .bind(next_cancel)
+            .execute(&mut *tx)
+            .await;
+            if tx.commit().await.is_ok() {
+                api::notify(st, &[owner_id], "personal_agent");
+            }
             return;
         };
-        if is_terminal_status(&t.status) {
-            let _ = sqlx::query(
-                "UPDATE agent_operations SET status = $2, dispatch_state = 'accepted', updated_at = now() WHERE id = $1",
+        if is_terminal_status(&ops[t_idx].status) {
+            let target_status = ops[t_idx].status.clone();
+            let res_c = sqlx::query(
+                "UPDATE agent_operations
+                    SET status = $2, dispatch_state = 'accepted', updated_at = now()
+                  WHERE id = $1 AND status = 'queued'",
             )
             .bind(cancel_op_id)
-            .bind(&t.status)
-            .execute(&st.pool)
+            .bind(&target_status)
+            .execute(&mut *tx)
             .await;
+            if !matches!(res_c, Ok(r) if r.rows_affected() == 1) {
+                let _ = tx.rollback().await;
+                return;
+            }
+            ops[cancel_idx].status = target_status;
+            let next_cancel = has_pending_cancel_on_active_ops(&ops);
+            let _ = sqlx::query(
+                "UPDATE agent_tasks SET cancel_requested = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(task_id)
+            .bind(next_cancel)
+            .execute(&mut *tx)
+            .await;
+            if tx.commit().await.is_ok() {
+                api::notify(st, &[owner_id], "personal_agent");
+            }
             return;
         }
-        if t.dispatch_state == "dispatching" {
+        if ops[t_idx].dispatch_state == "dispatching" {
             // 目标操作正在派发接单中，等接单结果落库后再决定原子取消还是向宿主发 pa_op_cancel。
+            let _ = tx.rollback().await;
             return;
         }
-        Some((
-            t.id,
-            t.status.clone(),
-            t.dispatch_state.clone(),
-            t.receipt_at.is_some(),
-            cancel_op.instruction.clone(),
-        ))
-    };
-
-    let Some((target_op_id, _target_status, target_dispatch_state, had_receipt, reason)) =
-        target_info
-    else {
-        return;
-    };
-
-    if target_dispatch_state == "idle" && !had_receipt {
-        // 目标操作尚未发送给宿主，直接原子取消。
-        let Some(_storage) = backup::storage_operation(st) else {
-            return;
-        };
-        if !conn_and_epoch_valid(st, hi.host_id, hi.conn_id, epoch) {
-            return;
+        if ops[t_idx].dispatch_state == "idle"
+            && matches!(ops[t_idx].status.as_str(), "queued" | "waiting")
+            && ops[t_idx].receipt_at.is_none()
+            && !ops[t_idx].has_event
+        {
+            // 目标操作尚未发送给宿主，事务内原子取消并更新任务状态与 cancel_requested。
+            let target_op_id = ops[t_idx].id;
+            let res_t = sqlx::query(
+                "UPDATE agent_operations
+                    SET status = 'canceled',
+                        dispatch_state = 'idle',
+                        queued_while_offline = false,
+                        approval_status = CASE WHEN approval_status = 'pending' THEN 'rejected' ELSE approval_status END,
+                        updated_at = now()
+                  WHERE id = $1 AND status IN ('queued', 'waiting') AND dispatch_state = 'idle' AND receipt_at IS NULL",
+            )
+            .bind(target_op_id)
+            .execute(&mut *tx)
+            .await;
+            if !matches!(res_t, Ok(r) if r.rows_affected() == 1) {
+                let _ = tx.rollback().await;
+                return;
+            }
+            let res_c = sqlx::query(
+                "UPDATE agent_operations
+                    SET status = 'canceled', dispatch_state = 'accepted', updated_at = now()
+                  WHERE id = $1 AND status = 'queued'",
+            )
+            .bind(cancel_op_id)
+            .execute(&mut *tx)
+            .await;
+            if !matches!(res_c, Ok(r) if r.rows_affected() == 1) {
+                let _ = tx.rollback().await;
+                return;
+            }
+            ops[t_idx].status = "canceled".to_string();
+            ops[t_idx].dispatch_state = "idle".to_string();
+            ops[cancel_idx].status = "canceled".to_string();
+            clear_auth_backoffs_for_op(target_op_id);
+            let (next_status, all_terminal) = derive_task_status_from_work_ops(&ops);
+            let next_cancel = has_pending_cancel_on_active_ops(&ops);
+            let task_next_status = if all_terminal { "canceled" } else { next_status };
+            let _ = sqlx::query(
+                "UPDATE agent_tasks
+                    SET status = $2,
+                        cancel_requested = $3,
+                        updated_at = now()
+                  WHERE id = $1",
+            )
+            .bind(task_id)
+            .bind(task_next_status)
+            .bind(next_cancel)
+            .execute(&mut *tx)
+            .await;
+            if tx.commit().await.is_ok() {
+                api::notify(st, &[owner_id], "personal_agent");
+                if !all_terminal {
+                    st.pa_dispatch_wake.notify_one();
+                }
+            }
+            CancelDispatchPrep::Done
+        } else {
+            let target_op_id = ops[t_idx].id;
+            let reason = ops[cancel_idx].instruction.clone();
+            let _ = tx.rollback().await;
+            CancelDispatchPrep::SendRpc {
+                dm_id,
+                target_op_id,
+                reason,
+            }
         }
-        let _ = sqlx::query(
-            "UPDATE agent_operations
-                SET status = 'canceled', dispatch_state = 'idle', queued_while_offline = false, updated_at = now()
-              WHERE id = $1 AND status IN ('queued', 'waiting') AND dispatch_state = 'idle' AND receipt_at IS NULL",
-        )
-        .bind(target_op_id)
-        .execute(&st.pool)
-        .await;
-        let _ = sqlx::query(
-            "UPDATE agent_operations
-                SET status = 'canceled', dispatch_state = 'accepted', updated_at = now()
-              WHERE id = $1",
-        )
-        .bind(cancel_op_id)
-        .execute(&st.pool)
-        .await;
-        let _ = sqlx::query(
-            "UPDATE agent_tasks SET status = 'canceled', cancel_requested = false, updated_at = now()
-              WHERE id = $1 AND NOT EXISTS (
-                  SELECT 1 FROM agent_operations
-                   WHERE task_id = $1 AND kind IN ('create', 'append')
-                     AND status NOT IN ('completed', 'failed', 'canceled')
-              )",
-        )
-        .bind(task_id)
-        .execute(&st.pool)
-        .await;
-        api::notify(st, &[owner_id], "personal_agent");
-        return;
-    }
+    };
+
+    let (dm_id, target_op_id, reason) = match prep {
+        CancelDispatchPrep::SendRpc {
+            dm_id,
+            target_op_id,
+            reason,
+        } => (dm_id, target_op_id, reason),
+        CancelDispatchPrep::Done => return,
+    };
 
     let res = call_pa_rpc_on_conn(
         st,
@@ -2550,35 +2952,164 @@ async fn dispatch_cancel_op(
         Ok(Ok(data)) => {
             let found = data.get("found").and_then(Value::as_bool).unwrap_or(false);
             if !found {
-                // 宿主未曾接单：原子取消目标操作和取消请求。
-                let _ = sqlx::query(
-                    "UPDATE agent_operations
-                        SET status = 'canceled', dispatch_state = 'idle', queued_while_offline = false, updated_at = now()
-                      WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
-                )
-                .bind(target_op_id)
-                .execute(&st.pool)
-                .await;
-                let _ = sqlx::query(
-                    "UPDATE agent_operations
-                        SET status = 'canceled', dispatch_state = 'accepted', updated_at = now()
-                      WHERE id = $1",
-                )
-                .bind(cancel_op_id)
-                .execute(&st.pool)
-                .await;
-                let _ = sqlx::query(
-                    "UPDATE agent_tasks SET status = 'canceled', cancel_requested = false, updated_at = now()
-                      WHERE id = $1 AND NOT EXISTS (
-                          SELECT 1 FROM agent_operations
-                           WHERE task_id = $1 AND kind IN ('create', 'append')
-                             AND status NOT IN ('completed', 'failed', 'canceled')
-                      )",
+                // 宿主未曾接单：在标准锁序事务内重读校验目标与取消操作，避免覆盖已终态任务。
+                let Ok(mut tx) = st.pool.begin().await else {
+                    return;
+                };
+                if sqlx::query("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE")
+                    .bind(dm_id)
+                    .execute(&mut *tx)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if sqlx::query("SELECT 1 FROM personal_agents WHERE owner_id = $1 FOR UPDATE")
+                    .bind(owner_id)
+                    .execute(&mut *tx)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if sqlx::query(
+                    "SELECT 1 FROM agent_tasks WHERE id = $1 AND owner_id = $2 FOR UPDATE",
                 )
                 .bind(task_id)
-                .execute(&st.pool)
-                .await;
-                api::notify(st, &[owner_id], "personal_agent");
+                .bind(owner_id)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                let op_sql = format!(
+                    "SELECT {OP_ROW_COLUMNS}
+                       FROM agent_operations
+                      WHERE task_id = $1 AND owner_id = $2
+                      ORDER BY seq ASC
+                      FOR UPDATE"
+                );
+                let Ok(mut ops) = sqlx::query_as::<_, OpRow>(&op_sql)
+                    .bind(task_id)
+                    .bind(owner_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                else {
+                    return;
+                };
+                let (Some(cancel_idx), Some(t_idx)) = (
+                    ops.iter().position(|o| o.id == cancel_op_id),
+                    ops.iter().position(|o| o.id == target_op_id),
+                ) else {
+                    let _ = tx.rollback().await;
+                    return;
+                };
+                if is_terminal_status(&ops[cancel_idx].status) {
+                    let _ = tx.rollback().await;
+                    return;
+                }
+
+                if is_terminal_status(&ops[t_idx].status) {
+                    let target_status = ops[t_idx].status.clone();
+                    let res_c = sqlx::query(
+                        "UPDATE agent_operations
+                            SET status = $2, dispatch_state = 'accepted', updated_at = now()
+                          WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
+                    )
+                    .bind(cancel_op_id)
+                    .bind(&target_status)
+                    .execute(&mut *tx)
+                    .await;
+                    if !matches!(res_c, Ok(r) if r.rows_affected() == 1) {
+                        let _ = tx.rollback().await;
+                        return;
+                    }
+                    ops[cancel_idx].status = target_status;
+                    let (next_status, all_terminal) = derive_task_status_from_work_ops(&ops);
+                    let next_cancel = has_pending_cancel_on_active_ops(&ops);
+                    if !all_terminal {
+                        let _ = sqlx::query(
+                            "UPDATE agent_tasks
+                                SET status = $2,
+                                    cancel_requested = $3,
+                                    updated_at = now()
+                              WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
+                        )
+                        .bind(task_id)
+                        .bind(next_status)
+                        .bind(next_cancel)
+                        .execute(&mut *tx)
+                        .await;
+                    } else {
+                        let _ = sqlx::query(
+                            "UPDATE agent_tasks
+                                SET cancel_requested = $2,
+                                    updated_at = now()
+                              WHERE id = $1",
+                        )
+                        .bind(task_id)
+                        .bind(next_cancel)
+                        .execute(&mut *tx)
+                        .await;
+                    }
+                    if tx.commit().await.is_ok() {
+                        api::notify(st, &[owner_id], "personal_agent");
+                    }
+                } else {
+                    let res_t = sqlx::query(
+                        "UPDATE agent_operations
+                            SET status = 'canceled',
+                                dispatch_state = 'idle',
+                                queued_while_offline = false,
+                                approval_status = CASE WHEN approval_status = 'pending' THEN 'rejected' ELSE approval_status END,
+                                updated_at = now()
+                          WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
+                    )
+                    .bind(target_op_id)
+                    .execute(&mut *tx)
+                    .await;
+                    if !matches!(res_t, Ok(r) if r.rows_affected() == 1) {
+                        let _ = tx.rollback().await;
+                        return;
+                    }
+                    let res_c = sqlx::query(
+                        "UPDATE agent_operations
+                            SET status = 'canceled', dispatch_state = 'accepted', updated_at = now()
+                          WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
+                    )
+                    .bind(cancel_op_id)
+                    .execute(&mut *tx)
+                    .await;
+                    if !matches!(res_c, Ok(r) if r.rows_affected() == 1) {
+                        let _ = tx.rollback().await;
+                        return;
+                    }
+                    ops[t_idx].status = "canceled".to_string();
+                    ops[t_idx].dispatch_state = "idle".to_string();
+                    ops[cancel_idx].status = "canceled".to_string();
+                    clear_auth_backoffs_for_op(target_op_id);
+                    let (next_status, all_terminal) = derive_task_status_from_work_ops(&ops);
+                    let next_cancel = has_pending_cancel_on_active_ops(&ops);
+                    let _ = sqlx::query(
+                        "UPDATE agent_tasks
+                            SET status = $2,
+                                cancel_requested = $3,
+                                updated_at = now()
+                          WHERE id = $1",
+                    )
+                    .bind(task_id)
+                    .bind(next_status)
+                    .bind(next_cancel)
+                    .execute(&mut *tx)
+                    .await;
+                    if tx.commit().await.is_ok() {
+                        api::notify(st, &[owner_id], "personal_agent");
+                        if !all_terminal {
+                            st.pa_dispatch_wake.notify_one();
+                        }
+                    }
+                }
             } else {
                 // 宿主已受理取消（无论 stopped=false 正在终止进程，还是 stopped=true 已入 outbox）：
                 // 绝不伪造工作操作已停止，只将 cancel_op 推进为 running/accepted 等待宿主真实的终态 pa_task_event。
@@ -2606,15 +3137,87 @@ async fn dispatch_cancel_op(
         Ok(Err(host_err)) => {
             let (code, msg) = parse_host_rpc_error_code(&host_err);
             if matches!(code, "unauthorized_host_role" | "cloud_control_disabled") {
-                let _ = sqlx::query(
+                let Ok(mut tx) = st.pool.begin().await else {
+                    return;
+                };
+                if sqlx::query("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE")
+                    .bind(dm_id)
+                    .execute(&mut *tx)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if sqlx::query("SELECT 1 FROM personal_agents WHERE owner_id = $1 FOR UPDATE")
+                    .bind(owner_id)
+                    .execute(&mut *tx)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if sqlx::query(
+                    "SELECT 1 FROM agent_tasks WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                )
+                .bind(task_id)
+                .bind(owner_id)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                let op_sql = format!(
+                    "SELECT {OP_ROW_COLUMNS}
+                       FROM agent_operations
+                      WHERE task_id = $1 AND owner_id = $2
+                      ORDER BY seq ASC
+                      FOR UPDATE"
+                );
+                let Ok(mut ops) = sqlx::query_as::<_, OpRow>(&op_sql)
+                    .bind(task_id)
+                    .bind(owner_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                else {
+                    return;
+                };
+                let Some(cancel_idx) = ops.iter().position(|o| o.id == cancel_op_id) else {
+                    let _ = tx.rollback().await;
+                    return;
+                };
+                if is_terminal_status(&ops[cancel_idx].status) {
+                    let _ = tx.rollback().await;
+                    return;
+                }
+                let res_c = sqlx::query(
                     "UPDATE agent_operations
                         SET status = 'failed', dispatch_state = 'accepted', result_summary = $2, updated_at = now()
-                      WHERE id = $1",
+                      WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
                 )
                 .bind(cancel_op_id)
                 .bind(msg)
-                .execute(&st.pool)
+                .execute(&mut *tx)
                 .await;
+                if !matches!(res_c, Ok(r) if r.rows_affected() == 1) {
+                    let _ = tx.rollback().await;
+                    return;
+                }
+                ops[cancel_idx].status = "failed".to_string();
+                let next_cancel = has_pending_cancel_on_active_ops(&ops);
+                let _ = sqlx::query(
+                    "UPDATE agent_tasks
+                        SET cancel_requested = $2,
+                            updated_at = now()
+                      WHERE id = $1",
+                )
+                .bind(task_id)
+                .bind(next_cancel)
+                .execute(&mut *tx)
+                .await;
+                if tx.commit().await.is_ok() {
+                    api::notify(st, &[owner_id], "personal_agent");
+                }
             }
         }
         Err(_) => {}
@@ -2767,8 +3370,27 @@ async fn dispatch_single_task_head(
         {
             return;
         }
-        // 刚创建还没有主会话 ID 的 Harness 任务绝不并发错投 append。
-        if task_kind == "harness" && head.kind == "append" && native_session_id.is_none() {
+        // 刚创建还没有主会话 ID 的 Harness 任务绝不并发错投 append；
+        // 若队首已是 append 且任务仍无 native_session_id，说明前序操作未建立会话，直接收敛失败避免 2s 轮询死循环。
+        if task_kind == "harness"
+            && head.kind == "append"
+            && native_session_id.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            let head_id = head.id;
+            let _ = tx.rollback().await;
+            return record_server_side_op_failure(
+                st,
+                hi.host_id,
+                task_id,
+                head_id,
+                "missing_native_session_id",
+                "任务缺少原生会话 ID，无法继续追加执行，请新建任务",
+            )
+            .await;
+        }
+        // 退避中的操作绝不在退避窗口内重复下发。
+        if is_op_backed_off(hi.conn_id, head.id) {
+            let _ = tx.rollback().await;
             return;
         }
         // 未经主人明确审批的操作绝不下发。
@@ -2959,6 +3581,7 @@ async fn dispatch_single_task_head(
                 // 旧连接滞后回复拒收：新连接重连核对会以 pa_op_status 为准。
                 return;
             }
+            clear_auth_retry_backoff(hi.conn_id, op_id);
             let receipt_id = data
                 .get("receipt_id")
                 .and_then(Value::as_str)
@@ -3008,25 +3631,7 @@ async fn dispatch_single_task_head(
                     }
                 }
                 "accepted" | "running" => {
-                    let _ = sqlx::query(
-                        "UPDATE agent_operations
-                            SET status = CASE WHEN status = 'queued' THEN 'running' ELSE status END,
-                                dispatch_state = 'accepted',
-                                updated_at = now()
-                          WHERE id = $1 AND status NOT IN ('completed', 'failed', 'canceled')",
-                    )
-                    .bind(op_id)
-                    .execute(&st.pool)
-                    .await;
-                    let _ = sqlx::query(
-                        "UPDATE agent_tasks
-                            SET status = CASE WHEN status = 'queued' THEN 'running' ELSE status END,
-                                updated_at = now()
-                          WHERE id = $1",
-                    )
-                    .bind(task_id)
-                    .execute(&st.pool)
-                    .await;
+                    mark_op_running_accepted_tx(st, owner_id, task_id, op_id).await;
                 }
                 _ => {}
             }
@@ -3064,15 +3669,24 @@ async fn dispatch_single_task_head(
                     .execute(&st.pool)
                     .await;
                     crate::supervisor::relay::push_host_grants_sync(st, hi.host_id, false).await;
-                    st.pa_dispatch_wake.notify_one();
+                    let delay = record_auth_retry_backoff(hi.conn_id, op_id);
+                    tracing::debug!(
+                        host_id = %hi.host_id,
+                        conn_id = %hi.conn_id,
+                        %op_id,
+                        backoff_secs = delay.as_secs(),
+                        "deferred pa_op_submit after stale grants error"
+                    );
                 }
                 "approval_required" => {
+                    clear_auth_retry_backoff(hi.conn_id, op_id);
                     transition_op_to_pending_approval(
                         st, owner_id, hi.host_id, task_id, op_id, msg,
                     )
                     .await;
                 }
                 "host_id_mismatch" => {
+                    clear_auth_retry_backoff(hi.conn_id, op_id);
                     let _ = sqlx::query(
                         "UPDATE agent_operations
                             SET dispatch_state = 'idle',
@@ -3087,11 +3701,13 @@ async fn dispatch_single_task_head(
                     .await;
                 }
                 _ => {
+                    clear_auth_retry_backoff(hi.conn_id, op_id);
                     record_server_side_op_failure(st, hi.host_id, task_id, op_id, code, msg).await;
                 }
             }
         }
         Err(_) => {
+            clear_auth_retry_backoff(hi.conn_id, op_id);
             // 帧已入队但等待接单回执超时或连接断开：标记 uncertain，绝不盲目重发，等 pa_op_status 核对。
             let _ = sqlx::query(
                 "UPDATE agent_operations

@@ -439,12 +439,19 @@ pub async fn record_host_operation_receipt(
         }
     }
 
-    // 若操作已被本地原子取消且从未发往宿主，不允许滞后回执把 canceled 倒退为 running/accepted。
-    if op.2 == "canceled" {
+    // 若操作已进入终态（canceled / completed / failed），不允许滞后回执改写 dispatch_state 或状态。
+    if is_terminal_status(&op.2) {
+        if op.2 == "canceled" {
+            return Err(AppError::coded(
+                StatusCode::CONFLICT,
+                "operation_already_canceled",
+                "操作已在下发前被主人取消",
+            ));
+        }
         return Err(AppError::coded(
             StatusCode::CONFLICT,
-            "operation_already_canceled",
-            "操作已在下发前被主人取消",
+            "operation_already_terminal",
+            "操作已进入终态，拒绝写入滞后接单回执",
         ));
     }
 
@@ -1006,7 +1013,7 @@ pub(crate) async fn ingest_host_task_event_in_tx(
                 if !has_later_started_work_op(&ops, anchor) {
                     if let Some(next_idx) = next_pending_work_op(&ops, anchor) {
                         task_status = ops[next_idx].status.clone();
-                        cancel_requested = false;
+                        cancel_requested = super::tasks::has_pending_cancel_on_active_ops(&ops);
                         next_task_result_summary = Some(None);
                         next_task_result_json = Some(None);
                     } else {
@@ -1070,8 +1077,14 @@ pub(crate) async fn ingest_host_task_event_in_tx(
                     ops[idx].result_summary = result_summary_opt.clone();
                     ops[idx].result_json = result_json_opt.clone();
                 }
+                let is_server_enforced = payload
+                    .get("server_enforced")
+                    .and_then(Value::as_bool)
+                    == Some(true);
                 let next_dispatch_state = if is_host_restarted_uncertain {
                     Some("awaiting_reconcile")
+                } else if is_server_enforced && ops[idx].dispatch_state == "idle" {
+                    None
                 } else if matches!(
                     ops[idx].dispatch_state.as_str(),
                     "dispatching" | "uncertain" | "idle"
@@ -1134,6 +1147,8 @@ pub(crate) async fn ingest_host_task_event_in_tx(
                     if is_terminal_status(&op_status_owned) {
                         if let Some(next_idx) = next_pending_work_op(&ops, idx) {
                             task_status = ops[next_idx].status.clone();
+                            cancel_requested =
+                                super::tasks::has_pending_cancel_on_active_ops(&ops);
                             next_task_result_summary = Some(None);
                             next_task_result_json = Some(None);
                         } else {
