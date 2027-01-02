@@ -270,10 +270,20 @@ impl OpenAiCompatibleProvider {
         if base.is_empty() {
             return Err("未配置模型 API Base URL（可在主管设置或环境变量 OPENAI_BASE_URL 中配置）".into());
         }
+        let lower = base.to_ascii_lowercase();
+        if lower.starts_with("http:///") || lower.starts_with("https:///") {
+            return Err(format!("模型 API Base URL 缺少有效主机名：{base}"));
+        }
         let parsed = reqwest::Url::parse(base)
             .map_err(|e| format!("无效的模型 API Base URL `{base}`：{e}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(format!("模型 API Base URL 必须使用 http 或 https 协议：{base}"));
+        }
+        if parsed.host_str().is_none_or(|h| h.is_empty()) {
+            return Err(format!("模型 API Base URL 缺少有效主机名：{base}"));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("模型 API Base URL 不允许包含内嵌用户名或密码".into());
         }
         let timeout = Duration::from_secs(config.timeout_secs.clamp(10, 600));
         let client = crate::http_client_with_timeout(timeout);
@@ -1584,5 +1594,34 @@ mod tests {
         assert!(err.contains("HTTP 400"), "got: {err}");
         assert!(err.contains("reasoning_effort"), "got: {err}");
         assert_eq!(err_body_rx.await.unwrap()["reasoning_effort"], json!("high"));
+    }
+
+    #[tokio::test]
+    async fn list_direct_api_models_omits_auth_when_key_empty_and_rejects_embedded_credentials() {
+        let (base_url, req_rx) = spawn_mock_models_server(
+            "200 OK",
+            r#"{"object":"list","data":[{"id":"qwen2.5:7b"}]}"#,
+        )
+        .await;
+        let cfg = crate::store::SupervisorLocalConfig {
+            api_base_url: base_url,
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let res = list_direct_api_models(&cfg).await.unwrap();
+        assert_eq!(res.models, vec!["qwen2.5:7b"]);
+        let raw_req = req_rx.await.unwrap();
+        assert!(
+            !raw_req.to_ascii_lowercase().contains("authorization:"),
+            "unauthenticated local endpoint must not receive Authorization header: {raw_req}"
+        );
+
+        let err_creds = OpenAiCompatibleProvider::new(OpenAiProviderConfig {
+            base_url: "https://user:secret@example.com/v1".into(),
+            api_key: String::new(),
+            timeout_secs: 15,
+        })
+        .unwrap_err();
+        assert!(err_creds.contains("用户名或密码"), "got: {err_creds}");
     }
 }

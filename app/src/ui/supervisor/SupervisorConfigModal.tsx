@@ -99,6 +99,18 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
+function normalizeApiBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
 export default function SupervisorConfigModal({
   host,
   initialTab = "general",
@@ -165,6 +177,8 @@ export default function SupervisorConfigModal({
   // ---- Local SQLite Direct API config ----
   const [localCfg, setLocalCfg] = useState<SupervisorLocalConfig>(DEFAULT_LOCAL_CFG);
   const [localCfgLoaded, setLocalCfgLoaded] = useState(false);
+  const [loadedApiBaseUrl, setLoadedApiBaseUrl] = useState("");
+  const [apiKeyDirty, setApiKeyDirty] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [apiModels, setApiModels] = useState<string[]>([]);
   const [apiModelsLoading, setApiModelsLoading] = useState(false);
@@ -197,6 +211,8 @@ export default function SupervisorConfigModal({
       ]);
       const norm = normalizeLocalConfig(cfg);
       setLocalCfg(norm);
+      setLoadedApiBaseUrl(normalizeApiBaseUrl(norm.api_base_url ?? ""));
+      setApiKeyDirty(false);
       setLocalCfgLoaded(true);
       setSchedules(scheds);
     } catch (e) {
@@ -319,7 +335,10 @@ export default function SupervisorConfigModal({
         };
         if (isLocal) {
           const updated = await hostBridge.setSupervisorConfig(nextLocal);
-          setLocalCfg(normalizeLocalConfig(updated));
+          const normUpdated = normalizeLocalConfig(updated);
+          setLocalCfg(normUpdated);
+          setLoadedApiBaseUrl(normalizeApiBaseUrl(normUpdated.api_base_url ?? ""));
+          setApiKeyDirty(false);
         } else {
           const patch: SupervisorLocalConfigPatch = {
             driver_kind: "builtin_api",
@@ -336,7 +355,10 @@ export default function SupervisorConfigModal({
             patch.api_key = nextLocal.api_key.trim();
           }
           const updated = await hostControl.setSupervisorConfig(patch);
-          setLocalCfg(normalizeLocalConfig(updated));
+          const normUpdated = normalizeLocalConfig(updated);
+          setLocalCfg(normUpdated);
+          setLoadedApiBaseUrl(normalizeApiBaseUrl(normUpdated.api_base_url ?? ""));
+          setApiKeyDirty(false);
         }
       }
 
@@ -593,6 +615,7 @@ export default function SupervisorConfigModal({
                   {canManageHost && (
                     <button
                       type="button"
+                      data-testid="supervisor-fetch-models-btn"
                       style={{ display: "inline-flex", alignItems: "center", gap: 5, whiteSpace: "nowrap", flexShrink: 0 }}
                       disabled={apiModelsLoading}
                       onClick={() => void fetchApiModels()}
@@ -611,10 +634,20 @@ export default function SupervisorConfigModal({
                     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
                       <span>API Base URL</span>
                       <input
+                        data-testid="supervisor-api-base-url"
                         value={localCfg.api_base_url ?? ""}
-                        onChange={(e) =>
-                          setLocalCfg((prev) => ({ ...prev, api_base_url: e.target.value }))
-                        }
+                        onChange={(e) => {
+                          const nextUrl = e.target.value;
+                          const urlChangedFromLoaded =
+                            normalizeApiBaseUrl(nextUrl) !== loadedApiBaseUrl;
+                          setLocalCfg((prev) => ({
+                            ...prev,
+                            api_base_url: nextUrl,
+                            ...(urlChangedFromLoaded && !apiKeyDirty
+                              ? { api_key: "", has_api_key: false }
+                              : {}),
+                          }));
+                        }}
                         placeholder="https://api.openai.com/v1 或兼容端点"
                       />
                     </label>
@@ -625,11 +658,14 @@ export default function SupervisorConfigModal({
                       </span>
                       <div className="row" style={{ gap: 6, margin: 0 }}>
                         <input
+                          data-testid="supervisor-api-key"
                           type={showApiKey ? "text" : "password"}
                           value={localCfg.api_key ?? ""}
-                          onChange={(e) =>
-                            setLocalCfg((prev) => ({ ...prev, api_key: e.target.value }))
-                          }
+                          onChange={(e) => {
+                            const nextKey = e.target.value;
+                            setApiKeyDirty(true);
+                            setLocalCfg((prev) => ({ ...prev, api_key: nextKey }));
+                          }}
                           placeholder={localCfg.has_api_key ? "已保存（输入新值覆盖）" : "sk-..."}
                           style={{ flex: 1 }}
                         />

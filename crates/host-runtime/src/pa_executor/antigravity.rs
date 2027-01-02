@@ -49,49 +49,32 @@ fn collect_project_context(
         return Ok((false, Vec::new()));
     };
 
-    let resolved = pa_attachments::resolve_harness_work_dir(raw_wd);
     let auth_roots = settings.authorized_roots();
-    let canonical_wd = resolved.canonicalize().ok();
-    if let Some(ref canon) = canonical_wd {
-        if crate::dirs::is_sensitive_path(canon) || !is_within_roots(canon, &auth_roots) {
-            return Err((
-                "path_outside_authorized_dirs".into(),
-                "目标工作目录不在本机已授权目录范围内，任务尚未启动".into(),
-            ));
-        }
-    } else if !auth_roots.is_empty() {
-        // Fallback lexical key check against configured directories if work_dir is non-local format.
-        let wd_key = normalized_dir_key(raw_wd);
-        let in_roots = settings.allowed_roots.iter().chain(
-            settings
-                .projects
-                .iter()
-                .filter(|p| p.source == "manual")
-                .flat_map(|p| p.directories.iter()),
-        );
-        let allowed = in_roots.into_iter().any(|r| {
-            let rk = normalized_dir_key(r);
-            wd_key == rk
-                || if rk.ends_with('/') {
-                    wd_key.starts_with(&rk)
-                } else {
-                    wd_key
-                        .strip_prefix(&rk)
-                        .is_some_and(|rest| rest.starts_with('/'))
-                }
-        });
-        if !allowed {
-            return Err((
-                "path_outside_authorized_dirs".into(),
-                "目标工作目录不在本机已授权目录范围内，任务尚未启动".into(),
-            ));
-        }
+    if auth_roots.is_empty() {
+        return Err((
+            "no_authorized_directories".into(),
+            "尚未配置已授权目录，任务尚未启动".into(),
+        ));
     }
 
-    let wd_key = canonical_wd
-        .as_deref()
-        .map(|p| normalized_dir_key(&crate::dirs::clean_path_str(p)))
-        .unwrap_or_else(|| normalized_dir_key(raw_wd));
+    let resolved = pa_attachments::resolve_harness_work_dir(raw_wd);
+    let canon = resolved.canonicalize().map_err(|_| {
+        (
+            "path_outside_authorized_dirs".into(),
+            "目标工作目录不存在或无法访问，任务尚未启动".into(),
+        )
+    })?;
+    if !canon.is_dir()
+        || crate::dirs::is_sensitive_path(&canon)
+        || !is_within_roots(&canon, &auth_roots)
+    {
+        return Err((
+            "path_outside_authorized_dirs".into(),
+            "目标工作目录不在本机已授权目录范围内，任务尚未启动".into(),
+        ));
+    }
+
+    let wd_key = normalized_dir_key(&crate::dirs::clean_path_str(&canon));
     let matching_projects: Vec<_> = settings
         .projects
         .iter()
@@ -629,5 +612,122 @@ impl HostRuntime {
             }
             Err(SidecarDispatchError::AlreadyDispatched) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::personal_agent::PersonalAgentProject;
+    use tempfile::tempdir;
+
+    #[test]
+    fn collect_project_context_fails_closed_on_empty_roots_nonexistent_and_non_dir() {
+        let dir = tempdir().unwrap();
+        let valid_dir = dir.path().join("workspace");
+        let file_path = dir.path().join("not-a-dir.txt");
+        let missing_dir = valid_dir.join("does-not-exist");
+        let outside_dir = dir.path().join("outside");
+        let sensitive_dir = valid_dir.join(".ssh");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&sensitive_dir).unwrap();
+        std::fs::write(&file_path, "hello").unwrap();
+
+        // 1. Empty authorized_roots must fail closed even when work_dir exists.
+        let empty_settings = PersonalAgentLocalSettings::default();
+        let err_empty = collect_project_context(
+            &empty_settings,
+            Some(&valid_dir.to_string_lossy()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_empty.0, "no_authorized_directories");
+
+        // Configure valid_dir as authorized root + manual project.
+        let mut settings = PersonalAgentLocalSettings::default();
+        settings.allowed_roots = vec![valid_dir.to_string_lossy().into_owned()];
+        settings.projects = vec![PersonalAgentProject {
+            id: "p1".into(),
+            name: "Proj 1".into(),
+            aliases: vec![],
+            directories: vec![valid_dir.to_string_lossy().into_owned()],
+            native_harness: Some("antigravity".into()),
+            native_project_id: Some("ag-proj-1".into()),
+            preferred_harness: None,
+            source: "manual".into(),
+        }];
+
+        // 2. Non-existent work_dir inside authorized root must fail closed (no lexical bypass).
+        let err_missing = collect_project_context(
+            &settings,
+            Some(&missing_dir.to_string_lossy()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_missing.0, "path_outside_authorized_dirs");
+
+        // 3. Regular file work_dir inside authorized root must fail closed.
+        let inside_file = valid_dir.join("file.txt");
+        std::fs::write(&inside_file, "x").unwrap();
+        let err_file = collect_project_context(
+            &settings,
+            Some(&inside_file.to_string_lossy()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_file.0, "path_outside_authorized_dirs");
+        let err_outer_file = collect_project_context(
+            &settings,
+            Some(&file_path.to_string_lossy()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_outer_file.0, "path_outside_authorized_dirs");
+
+        // 4. Sensitive directory (.ssh) and outside directory must fail closed.
+        let err_sens = collect_project_context(
+            &settings,
+            Some(&sensitive_dir.to_string_lossy()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_sens.0, "path_outside_authorized_dirs");
+        let err_outside = collect_project_context(
+            &settings,
+            Some(&outside_dir.to_string_lossy()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_outside.0, "path_outside_authorized_dirs");
+
+        // 5. Valid canonical directory succeeds and returns bound native project ID.
+        let (ambiguous, proj_ids) = collect_project_context(
+            &settings,
+            Some(&valid_dir.to_string_lossy()),
+            Some("ag-proj-1"),
+        )
+        .unwrap();
+        assert!(!ambiguous);
+        assert_eq!(proj_ids, vec!["ag-proj-1".to_string()]);
+
+        // 6. Conflicting expected_native_project_id fails closed.
+        settings.projects.push(PersonalAgentProject {
+            id: "p2".into(),
+            name: "Proj 2".into(),
+            aliases: vec![],
+            directories: vec![outside_dir.to_string_lossy().into_owned()],
+            native_harness: Some("antigravity".into()),
+            native_project_id: Some("ag-proj-2".into()),
+            preferred_harness: None,
+            source: "manual".into(),
+        });
+        let err_conflict = collect_project_context(
+            &settings,
+            Some(&valid_dir.to_string_lossy()),
+            Some("ag-proj-2"),
+        )
+        .unwrap_err();
+        assert_eq!(err_conflict.0, "antigravity_project_conflict");
     }
 }

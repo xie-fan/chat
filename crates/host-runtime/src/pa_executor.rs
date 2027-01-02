@@ -533,7 +533,7 @@ impl HostRuntime {
             );
         }
 
-        // Enforce bound task directory scope whenever the server provides expected task roots.
+        // Enforce bound task directory scope unconditionally (fail closed when missing or invalid).
         let mut expected_dirs: Vec<std::path::PathBuf> = Vec::new();
         if let Some(wd) = params
             .get("expected_work_dir")
@@ -541,15 +541,19 @@ impl HostRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Ok(c) = crate::pa_attachments::resolve_harness_work_dir(wd).canonicalize() {
-                if c.is_dir() {
-                    expected_dirs.push(c);
-                }
-            } else {
+            let c = crate::pa_attachments::resolve_harness_work_dir(wd)
+                .canonicalize()
+                .map_err(|_| {
+                    "path_outside_task_scope: 已绑定任务的工作目录不存在，无法核对产物归属"
+                        .to_string()
+                })?;
+            if !c.is_dir() {
                 return Err(
-                    "path_outside_task_scope: 已绑定任务的工作目录不存在，无法核对产物归属".into(),
+                    "path_outside_task_scope: 已绑定任务的工作目录不是有效目录，无法核对产物归属"
+                        .into(),
                 );
             }
+            expected_dirs.push(c);
         }
         if let Some(arr) = params
             .get("expected_project_dirs")
@@ -566,9 +570,12 @@ impl HostRuntime {
                 }
             }
         }
-        if !expected_dirs.is_empty()
-            && !crate::personal_agent::is_within_roots(&canon, &expected_dirs)
-        {
+        if expected_dirs.is_empty() {
+            return Err(
+                "path_outside_task_scope: 该任务缺少有效的已绑定工作目录，无法核对产物归属".into(),
+            );
+        }
+        if !crate::personal_agent::is_within_roots(&canon, &expected_dirs) {
             return Err(
                 "path_outside_task_scope: 目标文件不在该已绑定任务的工作目录范围内，拒绝上传"
                     .into(),
@@ -2483,6 +2490,127 @@ mod tests {
                 .iter()
                 .any(|e| e.operation_id == crash_op && e.kind == "waiting"),
             "expected waiting uncertain outbox event; got {pending:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pa_upload_artifact_fails_closed_when_task_scope_missing_or_invalid() {
+        let (_dir, rt, _auth, sandbox, _rx) = setup_runtime().await;
+        let scope =
+            PersonalAgentScope::new("http://127.0.0.1:3000", "host-pa-exec", "owner-1").unwrap();
+        let other_dir = _dir.path().join("other-root");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        rt.update_personal_agent_settings(
+            &scope,
+            PersonalAgentLocalSettingsPatch {
+                local_tools_enabled: Some(true),
+                approval_mode: Some("auto_read".into()),
+                allowed_roots: Some(vec![
+                    sandbox.to_string_lossy().into_owned(),
+                    other_dir.to_string_lossy().into_owned(),
+                ]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let artifact = sandbox.join("hello.txt");
+        let regular_file = other_dir.join("not-a-dir.txt");
+        std::fs::write(&regular_file, "abc").unwrap();
+        let missing_dir = sandbox.join("missing-subdir");
+
+        let call = |extra: Value| {
+            let mut m = serde_json::Map::new();
+            m.insert("protocol".into(), json!("personal_agent_v1"));
+            m.insert("host_id".into(), json!("host-pa-exec"));
+            m.insert("requester_user_id".into(), json!("owner-1"));
+            m.insert("grants_version".into(), json!(1));
+            m.insert("task_id".into(), json!(Uuid::new_v4().to_string()));
+            m.insert("path".into(), json!(artifact.to_string_lossy()));
+            if let Value::Object(em) = extra {
+                for (k, v) in em {
+                    m.insert(k, v);
+                }
+            }
+            Value::Object(m)
+        };
+
+        // 1. Omitting both expected_work_dir and expected_project_dirs -> fails closed.
+        let err_omitted = rt
+            .handle_rpc("pa_upload_artifact", call(json!({})))
+            .await
+            .unwrap_err();
+        assert!(
+            err_omitted.starts_with("path_outside_task_scope:"),
+            "{err_omitted}"
+        );
+
+        // 2. expected_work_dir pointing to a regular file -> fails closed.
+        let err_file_wd = rt
+            .handle_rpc(
+                "pa_upload_artifact",
+                call(json!({ "expected_work_dir": regular_file.to_string_lossy() })),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_file_wd.starts_with("path_outside_task_scope:"),
+            "{err_file_wd}"
+        );
+
+        // 3. expected_work_dir pointing to a non-existent dir -> fails closed.
+        let err_missing_wd = rt
+            .handle_rpc(
+                "pa_upload_artifact",
+                call(json!({ "expected_work_dir": missing_dir.to_string_lossy() })),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_missing_wd.starts_with("path_outside_task_scope:"),
+            "{err_missing_wd}"
+        );
+
+        // 4. expected_work_dir omitted + expected_project_dirs empty or invalid -> fails closed.
+        let err_empty_proj = rt
+            .handle_rpc(
+                "pa_upload_artifact",
+                call(json!({ "expected_project_dirs": [] })),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_empty_proj.starts_with("path_outside_task_scope:"),
+            "{err_empty_proj}"
+        );
+        let err_bad_proj = rt
+            .handle_rpc(
+                "pa_upload_artifact",
+                call(json!({
+                    "expected_project_dirs": [
+                        missing_dir.to_string_lossy(),
+                        regular_file.to_string_lossy()
+                    ]
+                })),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_bad_proj.starts_with("path_outside_task_scope:"),
+            "{err_bad_proj}"
+        );
+
+        // 5. expected_work_dir omitted + expected_project_dirs has valid dir not containing artifact -> fails closed.
+        let err_wrong_proj = rt
+            .handle_rpc(
+                "pa_upload_artifact",
+                call(json!({ "expected_project_dirs": [other_dir.to_string_lossy()] })),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_wrong_proj.starts_with("path_outside_task_scope:"),
+            "{err_wrong_proj}"
         );
     }
 }

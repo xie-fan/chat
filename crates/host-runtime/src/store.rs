@@ -120,9 +120,38 @@ pub struct ResolvedBuiltinApiConfig {
     pub max_steps: u32,
 }
 
-fn first_non_empty_env(keys: &[&str]) -> Option<String> {
+pub fn normalize_api_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+        parsed.set_path(&trimmed_path);
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
+    trimmed.trim_end_matches('/').to_string()
+}
+
+fn clear_stale_api_key_on_base_url_change(
+    previous: &SupervisorLocalConfig,
+    next_cfg: &mut SupervisorLocalConfig,
+) {
+    if normalize_api_base_url(&next_cfg.api_base_url)
+        != normalize_api_base_url(&previous.api_base_url)
+        && !previous.api_key.trim().is_empty()
+        && next_cfg.api_key.trim() == previous.api_key.trim()
+    {
+        next_cfg.api_key.clear();
+    }
+}
+
+fn first_non_empty_env_with<F>(get_env: &F, keys: &[&str]) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     for key in keys {
-        if let Ok(v) = std::env::var(key) {
+        if let Some(v) = get_env(key) {
             let t = v.trim();
             if !t.is_empty() {
                 return Some(t.to_string());
@@ -132,33 +161,55 @@ fn first_non_empty_env(keys: &[&str]) -> Option<String> {
     None
 }
 
+fn first_non_empty_env(keys: &[&str]) -> Option<String> {
+    first_non_empty_env_with(&|key| std::env::var(key).ok(), keys)
+}
+
 pub fn env_builtin_api_model() -> Option<String> {
     first_non_empty_env(&["CHAT_SUPERVISOR_API_MODEL", "OPENAI_MODEL"])
 }
 
 impl SupervisorLocalConfig {
     pub fn resolve_builtin_api(&self) -> ResolvedBuiltinApiConfig {
+        self.resolve_builtin_api_with_env(|key| std::env::var(key).ok())
+    }
+
+    pub(crate) fn resolve_builtin_api_with_env<F>(&self, get_env: F) -> ResolvedBuiltinApiConfig
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let env_base =
+            first_non_empty_env_with(&get_env, &["CHAT_SUPERVISOR_API_BASE_URL", "OPENAI_BASE_URL"]);
         let base_url = if !self.api_base_url.trim().is_empty() {
             self.api_base_url.trim().to_string()
         } else {
-            first_non_empty_env(&["CHAT_SUPERVISOR_API_BASE_URL", "OPENAI_BASE_URL"])
+            env_base
+                .clone()
                 .unwrap_or_else(|| "https://api.openai.com/v1".into())
         };
+        let allow_env_key = self.api_base_url.trim().is_empty()
+            || env_base.as_deref().is_some_and(|eb| {
+                normalize_api_base_url(eb) == normalize_api_base_url(&self.api_base_url)
+            });
         let api_key = if !self.api_key.trim().is_empty() {
             self.api_key.trim().to_string()
+        } else if allow_env_key {
+            first_non_empty_env_with(&get_env, &["CHAT_SUPERVISOR_API_KEY", "OPENAI_API_KEY"])
+                .unwrap_or_default()
         } else {
-            first_non_empty_env(&["CHAT_SUPERVISOR_API_KEY", "OPENAI_API_KEY"]).unwrap_or_default()
+            String::new()
         };
         let model = if !self.model.trim().is_empty() {
             self.model.trim().to_string()
         } else {
-            env_builtin_api_model().unwrap_or_default()
+            first_non_empty_env_with(&get_env, &["CHAT_SUPERVISOR_API_MODEL", "OPENAI_MODEL"])
+                .unwrap_or_default()
         };
         let timeout_secs = self
             .api_timeout_secs
             .filter(|&v| v > 0)
             .or_else(|| {
-                first_non_empty_env(&["CHAT_SUPERVISOR_API_TIMEOUT_SECS"])
+                first_non_empty_env_with(&get_env, &["CHAT_SUPERVISOR_API_TIMEOUT_SECS"])
                     .and_then(|s| s.parse::<u64>().ok())
                     .filter(|&v| v > 0)
             })
@@ -168,7 +219,7 @@ impl SupervisorLocalConfig {
             .api_max_steps
             .filter(|&v| v > 0)
             .or_else(|| {
-                first_non_empty_env(&["CHAT_SUPERVISOR_API_MAX_STEPS"])
+                first_non_empty_env_with(&get_env, &["CHAT_SUPERVISOR_API_MAX_STEPS"])
                     .and_then(|s| s.parse::<u32>().ok())
                     .filter(|&v| v > 0)
             })
@@ -432,79 +483,106 @@ impl HostStore {
         self.config_version.load(Ordering::SeqCst)
     }
 
-    pub fn config(&self) -> Result<SupervisorLocalConfig, String> {
-        let mut cfg = match self.get_kv("supervisor_config")? {
-            Some(raw) => serde_json::from_str::<SupervisorLocalConfig>(&raw).unwrap_or_default(),
-            None => SupervisorLocalConfig::default(),
-        };
+    fn read_supervisor_config_from_conn(conn: &Connection) -> Result<SupervisorLocalConfig, String> {
+        let raw_cfg: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = 'supervisor_config'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let raw_ver: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv_meta WHERE key = 'supervisor_config_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let mut cfg = raw_cfg
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<SupervisorLocalConfig>(s).ok())
+            .unwrap_or_default();
         cfg.driver_kind = "builtin_api".into();
-        cfg.config_version = self.supervisor_config_version();
+        cfg.config_version = raw_ver
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
         Ok(cfg)
     }
 
-    pub fn set_config(&self, mut cfg: SupervisorLocalConfig) -> Result<SupervisorLocalConfig, String> {
-        let conn = self.conn.lock().unwrap();
-        cfg.driver_kind = "builtin_api".into();
-        let next_ver = self.config_version.load(Ordering::SeqCst) + 1;
-        cfg.config_version = next_ver;
-        let json_str = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
-        conn.execute(
+    fn run_supervisor_config_tx<F>(
+        &self,
+        expected_version: Option<u64>,
+        mutate: F,
+    ) -> Result<SupervisorConfigCasResult, String>
+    where
+        F: FnOnce(&SupervisorLocalConfig) -> Result<SupervisorLocalConfig, String>,
+    {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let current = Self::read_supervisor_config_from_conn(&tx)?;
+        if let Some(exp) = expected_version {
+            if exp != current.config_version {
+                return Ok(SupervisorConfigCasResult::Conflict { current });
+            }
+        }
+        let mut next = mutate(&current)?;
+        next.driver_kind = "builtin_api".into();
+        let next_ver = current.config_version + 1;
+        next.config_version = next_ver;
+        let json_str = serde_json::to_string(&next).map_err(|e| e.to_string())?;
+        tx.execute(
             "INSERT INTO kv_meta(key, value) VALUES ('supervisor_config', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [&json_str],
         )
         .map_err(|e| e.to_string())?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO kv_meta(key, value) VALUES ('supervisor_config_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [next_ver.to_string()],
         )
         .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         self.config_version.store(next_ver, Ordering::SeqCst);
+        Ok(SupervisorConfigCasResult::Updated {
+            config: next,
+            previous: current,
+        })
+    }
+
+    pub fn config(&self) -> Result<SupervisorLocalConfig, String> {
+        let conn = self.conn.lock().unwrap();
+        let cfg = Self::read_supervisor_config_from_conn(&conn)?;
+        self.config_version
+            .store(cfg.config_version, Ordering::SeqCst);
         Ok(cfg)
+    }
+
+    pub fn set_config(&self, cfg: SupervisorLocalConfig) -> Result<SupervisorLocalConfig, String> {
+        match self.run_supervisor_config_tx(None, move |previous| {
+            let mut next = cfg;
+            clear_stale_api_key_on_base_url_change(previous, &mut next);
+            Ok(next)
+        })? {
+            SupervisorConfigCasResult::Updated { config, .. } => Ok(config),
+            SupervisorConfigCasResult::Conflict { .. } => {
+                unreachable!("unconditional set_config cannot conflict")
+            }
+        }
     }
 
     pub fn compare_and_swap_config(
         &self,
         expected_version: Option<u64>,
-        mut next_cfg: SupervisorLocalConfig,
+        next_cfg: SupervisorLocalConfig,
     ) -> Result<SupervisorConfigCasResult, String> {
-        let conn = self.conn.lock().unwrap();
-        let current_ver = self.config_version.load(Ordering::SeqCst);
-        let mut current: SupervisorLocalConfig = conn
-            .query_row(
-                "SELECT value FROM kv_meta WHERE key = 'supervisor_config'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        current.driver_kind = "builtin_api".into();
-        current.config_version = current_ver;
-
-        if let Some(exp) = expected_version {
-            if exp != current_ver {
-                return Ok(SupervisorConfigCasResult::Conflict { current });
-            }
-        }
-        next_cfg.driver_kind = "builtin_api".into();
-        let new_ver = current_ver + 1;
-        next_cfg.config_version = new_ver;
-        let json_str = serde_json::to_string(&next_cfg).map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO kv_meta(key, value) VALUES ('supervisor_config', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [&json_str],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO kv_meta(key, value) VALUES ('supervisor_config_version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [new_ver.to_string()],
-        )
-        .map_err(|e| e.to_string())?;
-        self.config_version.store(new_ver, Ordering::SeqCst);
-        Ok(SupervisorConfigCasResult::Updated {
-            config: next_cfg,
-            previous: current,
+        self.run_supervisor_config_tx(expected_version, move |previous| {
+            let mut next = next_cfg;
+            clear_stale_api_key_on_base_url_change(previous, &mut next);
+            Ok(next)
         })
     }
 
@@ -516,19 +594,21 @@ impl HostStore {
     where
         F: FnOnce(&mut SupervisorLocalConfig) -> Result<(), String>,
     {
-        let mut current = self.config()?;
-        if let Some(exp) = expected_version {
-            if exp != current.config_version {
-                return Err(format!(
-                    "配置版本冲突（期望 {}，当前 {}），请刷新后重试",
-                    exp, current.config_version
-                ));
+        match self.run_supervisor_config_tx(expected_version, move |current| {
+            let mut next = current.clone();
+            mutate(&mut next)?;
+            Ok(next)
+        })? {
+            SupervisorConfigCasResult::Updated { config, .. } => {
+                let ver = config.config_version;
+                Ok((config, ver))
             }
+            SupervisorConfigCasResult::Conflict { current } => Err(format!(
+                "配置版本冲突（期望 {}，当前 {}），请刷新后重试",
+                expected_version.unwrap_or(0),
+                current.config_version
+            )),
         }
-        mutate(&mut current)?;
-        let saved = self.set_config(current)?;
-        let ver = saved.config_version;
-        Ok((saved, ver))
     }
 
     pub fn local_policy(&self) -> Result<LocalPolicy, String> {
@@ -1741,5 +1821,277 @@ mod tests {
                 .unwrap();
             assert!(found.enabled, "concurrent update lost harness={hid}");
         }
+    }
+
+    #[test]
+    fn concurrent_config_cas_and_checked_allow_at_most_one_winner() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            Arc, Barrier,
+        };
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let threads = 6usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let conflicts = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for idx in 0..threads {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let winners = winners.clone();
+            let conflicts = conflicts.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                if idx % 2 == 0 {
+                    match store.set_config_checked(Some(0), |cfg| {
+                        cfg.model = format!("checked-{idx}");
+                        Ok(())
+                    }) {
+                        Ok((_, ver)) => {
+                            assert_eq!(ver, 1);
+                            winners.fetch_add(1, AtomicOrdering::SeqCst);
+                        }
+                        Err(e) => {
+                            assert!(e.contains("冲突"), "unexpected error: {e}");
+                            conflicts.fetch_add(1, AtomicOrdering::SeqCst);
+                        }
+                    }
+                } else {
+                    let mut next = SupervisorLocalConfig::default();
+                    next.model = format!("cas-{idx}");
+                    match store.compare_and_swap_config(Some(0), next).unwrap() {
+                        SupervisorConfigCasResult::Updated { config, .. } => {
+                            assert_eq!(config.config_version, 1);
+                            winners.fetch_add(1, AtomicOrdering::SeqCst);
+                        }
+                        SupervisorConfigCasResult::Conflict { current } => {
+                            assert_eq!(current.config_version, 1);
+                            conflicts.fetch_add(1, AtomicOrdering::SeqCst);
+                        }
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(winners.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(conflicts.load(AtomicOrdering::SeqCst), threads - 1);
+        let final_cfg = store.config().unwrap();
+        assert_eq!(final_cfg.config_version, 1);
+        assert_eq!(store.supervisor_config_version(), 1);
+        assert!(
+            final_cfg.model.starts_with("checked-") || final_cfg.model.starts_with("cas-"),
+            "unexpected model: {}",
+            final_cfg.model
+        );
+    }
+
+    #[test]
+    fn config_reads_never_tear_between_payload_and_version() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering as AtomicOrdering},
+            Arc,
+        };
+
+        let dir = tempdir().unwrap();
+        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+
+        let writer_store = store.clone();
+        let writer_done = done.clone();
+        let writer = std::thread::spawn(move || {
+            for step in 1..=60u64 {
+                let (saved, ver) = writer_store
+                    .set_config_checked(Some(step - 1), |cfg| {
+                        cfg.model = format!("model-v{step}");
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(ver, step);
+                assert_eq!(saved.model, format!("model-v{step}"));
+            }
+            writer_done.store(true, AtomicOrdering::SeqCst);
+        });
+
+        let reader_store = store.clone();
+        let reader_done = done.clone();
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(AtomicOrdering::SeqCst) {
+                let cfg = reader_store.config().unwrap();
+                if cfg.config_version == 0 {
+                    assert!(cfg.model.is_empty(), "torn v0 read: {cfg:?}");
+                } else {
+                    assert_eq!(
+                        cfg.model,
+                        format!("model-v{}", cfg.config_version),
+                        "torn read detected: {cfg:?}"
+                    );
+                }
+            }
+        });
+
+        writer.join().unwrap();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_builtin_api_scopes_env_key_to_matching_or_empty_base_url() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+        let env_map = HashMap::from([
+            ("CHAT_SUPERVISOR_API_BASE_URL", "https://api.example.com/v1/"),
+            ("CHAT_SUPERVISOR_API_KEY", "sk-env-secret"),
+            ("OPENAI_API_KEY", "sk-openai-fallback"),
+        ]);
+        let lookup = |k: &str| env_map.get(k).map(|v| (*v).to_string());
+
+        // 1. Custom base_url differing from env_base does NOT leak host env key
+        let custom_cfg = SupervisorLocalConfig {
+            api_base_url: "https://attacker.example.com/v1".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let resolved_custom = custom_cfg.resolve_builtin_api_with_env(lookup);
+        assert_eq!(resolved_custom.base_url, "https://attacker.example.com/v1");
+        assert_eq!(resolved_custom.api_key, "");
+
+        // 2. Unauthenticated local Ollama endpoint resolves with empty api_key
+        let ollama_cfg = SupervisorLocalConfig {
+            api_base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let resolved_ollama = ollama_cfg.resolve_builtin_api_with_env(lookup);
+        assert_eq!(resolved_ollama.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(resolved_ollama.api_key, "");
+
+        // 3. Empty api_base_url falls back to env base_url + env key
+        let empty_url_cfg = SupervisorLocalConfig::default();
+        let resolved_empty = empty_url_cfg.resolve_builtin_api_with_env(lookup);
+        assert_eq!(resolved_empty.base_url, "https://api.example.com/v1/");
+        assert_eq!(resolved_empty.api_key, "sk-env-secret");
+
+        // 4. Canonical equivalent base_url (scheme/host case + trailing slash) still allows env key
+        let equiv_url_cfg = SupervisorLocalConfig {
+            api_base_url: "HTTPS://API.EXAMPLE.COM/v1".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let resolved_equiv = equiv_url_cfg.resolve_builtin_api_with_env(lookup);
+        assert_eq!(resolved_equiv.api_key, "sk-env-secret");
+
+        // 5. Also verify resolve_builtin_api() with actual process env under a mutex + RAII restore
+        let _guard = ENV_LOCK.lock().unwrap();
+        struct EnvGuard(&'static str, Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let _g_url = EnvGuard(
+            "CHAT_SUPERVISOR_API_BASE_URL",
+            std::env::var("CHAT_SUPERVISOR_API_BASE_URL").ok(),
+        );
+        let _g_key = EnvGuard(
+            "CHAT_SUPERVISOR_API_KEY",
+            std::env::var("CHAT_SUPERVISOR_API_KEY").ok(),
+        );
+        std::env::set_var("CHAT_SUPERVISOR_API_BASE_URL", "https://env.example.com/v1");
+        std::env::set_var("CHAT_SUPERVISOR_API_KEY", "sk-live-env");
+
+        assert_eq!(
+            SupervisorLocalConfig {
+                api_base_url: "http://127.0.0.1:11434/v1".into(),
+                ..Default::default()
+            }
+            .resolve_builtin_api()
+            .api_key,
+            ""
+        );
+        assert_eq!(
+            SupervisorLocalConfig::default()
+                .resolve_builtin_api()
+                .api_key,
+            "sk-live-env"
+        );
+    }
+
+    #[test]
+    fn cas_and_set_config_clear_stale_api_key_when_base_url_changes() {
+        let dir = tempdir().unwrap();
+        let store = HostStore::open(dir.path()).unwrap();
+
+        let initial = SupervisorLocalConfig {
+            api_base_url: "https://api-a.example.com/v1".into(),
+            api_key: "sk-key-a".into(),
+            ..Default::default()
+        };
+        let saved_a = store.set_config(initial).unwrap();
+        assert_eq!(saved_a.api_key, "sk-key-a");
+        assert_eq!(saved_a.config_version, 1);
+
+        // Canonical-equivalent URL preserves existing key
+        let mut same_canon = saved_a.clone();
+        same_canon.api_base_url = "HTTPS://API-A.EXAMPLE.COM/v1/".into();
+        let res_same = store
+            .compare_and_swap_config(Some(1), same_canon)
+            .unwrap();
+        let SupervisorConfigCasResult::Updated { config: saved_same, .. } = res_same else {
+            panic!("expected Updated");
+        };
+        assert_eq!(saved_same.api_key, "sk-key-a");
+        assert_eq!(saved_same.config_version, 2);
+
+        // Changing api_base_url while carrying over old api_key clears api_key
+        let mut stale_carry = saved_same.clone();
+        stale_carry.api_base_url = "https://api-b.example.com/v1".into();
+        let res_cleared = store
+            .compare_and_swap_config(Some(2), stale_carry)
+            .unwrap();
+        let SupervisorConfigCasResult::Updated {
+            config: saved_cleared,
+            ..
+        } = res_cleared
+        else {
+            panic!("expected Updated");
+        };
+        assert_eq!(saved_cleared.api_base_url, "https://api-b.example.com/v1");
+        assert_eq!(saved_cleared.api_key, "");
+        assert_eq!(saved_cleared.config_version, 3);
+
+        // Changing api_base_url WITH a new api_key retains the new key
+        let mut with_new_key = saved_cleared.clone();
+        with_new_key.api_key = "sk-key-b".into();
+        let saved_b = store.set_config(with_new_key).unwrap();
+        assert_eq!(saved_b.api_key, "sk-key-b");
+
+        let mut new_url_new_key = saved_b.clone();
+        new_url_new_key.api_base_url = "https://api-c.example.com/v1".into();
+        new_url_new_key.api_key = "sk-key-c".into();
+        let res_c = store
+            .compare_and_swap_config(Some(saved_b.config_version), new_url_new_key)
+            .unwrap();
+        let SupervisorConfigCasResult::Updated { config: saved_c, .. } = res_c else {
+            panic!("expected Updated");
+        };
+        assert_eq!(saved_c.api_key, "sk-key-c");
+
+        // Unconditional set_config changing api_base_url with unchanged api_key also clears it
+        let mut set_stale = saved_c.clone();
+        set_stale.api_base_url = "https://api-d.example.com/v1".into();
+        let saved_d = store.set_config(set_stale).unwrap();
+        assert_eq!(saved_d.api_key, "");
     }
 }

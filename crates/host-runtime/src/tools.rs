@@ -39,6 +39,9 @@ const SCRUBBED_HOST_ENV_KEYS: &[&str] = &[
     "AGENT_SERVICE_TOKEN",
     "AGENT_INTERNAL_BIND",
     "CHAT_HOST_DATA_DIR",
+    "CHAT_HOST_TOKEN",
+    "CHAT_ACCESS_TOKEN",
+    "CHAT_REFRESH_TOKEN",
     "CHAT_SUPERVISOR_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
@@ -51,6 +54,8 @@ const BLOCKED_CREDENTIAL_FILENAMES: &[&str] = &[
     "host-runtime.db-wal",
     "host-runtime.db-shm",
     "host-runtime.lock",
+    "antigravity-sidecar-bridge.json",
+    "install-id",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -60,14 +65,19 @@ pub(crate) struct LocalToolPolicy {
     pub blocked_dirs: Vec<PathBuf>,
 }
 
+pub(crate) fn is_blocked_credential_filename(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| {
+            BLOCKED_CREDENTIAL_FILENAMES.contains(&name.to_ascii_lowercase().as_str())
+        })
+}
+
 pub(crate) fn is_blocked_path(p: &Path, policy: &LocalToolPolicy) -> bool {
     if crate::dirs::is_sensitive_path(p) {
         return true;
     }
-    if p.file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| BLOCKED_CREDENTIAL_FILENAMES.contains(&name.to_ascii_lowercase().as_str()))
-    {
+    if is_blocked_credential_filename(p) {
         return true;
     }
     policy.blocked_dirs.iter().any(|dir| p.starts_with(dir))
@@ -356,6 +366,19 @@ impl LocalToolExecutor {
         self.wakeup_msgs.lock().unwrap().remove(brain_run_id);
     }
 
+    fn supervisor_policy(&self) -> LocalToolPolicy {
+        let blocked_dir = self
+            .store
+            .data_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.store.data_dir.clone());
+        LocalToolPolicy {
+            authorized_roots: None,
+            scrub_host_env: true,
+            blocked_dirs: vec![blocked_dir],
+        }
+    }
+
     fn require_local_tools_enabled(&self, ctx: &ToolCallContext) -> Result<(), (u16, Value)> {
         guardrails::require_operator(ctx)?;
         let cfg = self.store.config().unwrap_or_default();
@@ -428,6 +451,9 @@ impl LocalToolExecutor {
             self.require_local_tools_enabled(ctx)?;
             let canon = crate::media::validate_outbound_file_path(fp)
                 .map_err(|e| (400, json!({ "error": e })))?;
+            if is_blocked_path(&canon, &self.supervisor_policy()) {
+                return Err(coded_err(403, "sensitive_path", "拒绝上传敏感路径文件"));
+            }
             let bytes =
                 std::fs::read(&canon).map_err(|e| (400, json!({ "error": format!("读取附件失败：{e}") })))?;
             let fname = canon
@@ -634,17 +660,17 @@ impl LocalToolExecutor {
 
     fn tool_list_dir(&self, ctx: &ToolCallContext, args: Value) -> Result<Value, (u16, Value)> {
         self.require_local_tools_enabled(ctx)?;
-        exec_list_dir(&args, &LocalToolPolicy::default())
+        exec_list_dir(&args, &self.supervisor_policy())
     }
 
     fn tool_read_file(&self, ctx: &ToolCallContext, args: Value) -> Result<Value, (u16, Value)> {
         self.require_local_tools_enabled(ctx)?;
-        exec_read_file(&args, &LocalToolPolicy::default())
+        exec_read_file(&args, &self.supervisor_policy())
     }
 
     fn tool_write_file(&self, ctx: &ToolCallContext, args: Value) -> Result<Value, (u16, Value)> {
         self.require_local_tools_enabled(ctx)?;
-        exec_write_file(&args, &LocalToolPolicy::default())
+        exec_write_file(&args, &self.supervisor_policy())
     }
 
     async fn tool_run_command(
@@ -653,7 +679,7 @@ impl LocalToolExecutor {
         args: Value,
     ) -> Result<Value, (u16, Value)> {
         self.require_local_tools_enabled(ctx)?;
-        exec_run_command(&args, &LocalToolPolicy::default()).await
+        exec_run_command(&args, &self.supervisor_policy()).await
     }
 }
 
@@ -855,33 +881,50 @@ pub(crate) fn exec_write_file_with_options(
         if is_blocked_path(&resolved, policy) {
             return Err(coded_err(403, "sensitive_path", "拒绝写入敏感路径"));
         }
+    } else {
+        let resolved = crate::personal_agent::resolve_nonexistent_path(&target)
+            .map_err(|e| coded_err(403, "sensitive_path", e))?;
+        if is_blocked_path(&resolved, policy) {
+            return Err(coded_err(403, "sensitive_path", "拒绝写入敏感路径"));
+        }
+    }
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(coded_err(403, "sensitive_path", "拒绝通过符号链接写入文件"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((400, json!({ "error": format!("目标路径无法访问：{e}") })));
+        }
     }
     if target.exists() {
-        if let Ok(canon_existing) = target.canonicalize() {
-            if is_blocked_path(&canon_existing, policy) {
-                return Err(coded_err(403, "sensitive_path", "拒绝写入敏感路径"));
+        let canon_existing = target
+            .canonicalize()
+            .map_err(|e| (400, json!({ "error": format!("目标路径无法访问：{e}") })))?;
+        if is_blocked_path(&canon_existing, policy) {
+            return Err(coded_err(403, "sensitive_path", "拒绝写入敏感路径"));
+        }
+        if let Some(ref roots) = policy.authorized_roots {
+            if !crate::personal_agent::is_within_roots(&canon_existing, roots) {
+                return Err(coded_err(
+                    403,
+                    "path_outside_authorized_dirs",
+                    "目标文件脱离已授权目录范围",
+                ));
             }
-            if let Some(ref roots) = policy.authorized_roots {
-                if !crate::personal_agent::is_within_roots(&canon_existing, roots) {
-                    return Err(coded_err(
-                        403,
-                        "path_outside_authorized_dirs",
-                        "目标文件脱离已授权目录范围",
-                    ));
-                }
-            }
-            if skip_if_unchanged {
-                if let Ok(meta) = std::fs::metadata(&canon_existing) {
-                    if meta.is_file() && meta.len() == content.len() as u64 {
-                        if let Ok(existing_bytes) = std::fs::read(&canon_existing) {
-                            if existing_bytes.as_slice() == content.as_bytes() {
-                                return Ok(json!({
-                                    "ok": true,
-                                    "path": crate::dirs::clean_path_str(&canon_existing),
-                                    "bytes_written": 0,
-                                    "skipped_unchanged": true,
-                                }));
-                            }
+        }
+        if skip_if_unchanged {
+            if let Ok(meta) = std::fs::metadata(&canon_existing) {
+                if meta.is_file() && meta.len() == content.len() as u64 {
+                    if let Ok(existing_bytes) = std::fs::read(&canon_existing) {
+                        if existing_bytes.as_slice() == content.as_bytes() {
+                            return Ok(json!({
+                                "ok": true,
+                                "path": crate::dirs::clean_path_str(&canon_existing),
+                                "bytes_written": 0,
+                                "skipped_unchanged": true,
+                            }));
                         }
                     }
                 }
@@ -893,27 +936,43 @@ pub(crate) fn exec_write_file_with_options(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            if create_dirs {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| (500, json!({ "error": format!("创建目录失败：{e}") })))?;
-            } else {
-                return Err((400, json!({ "error": "父目录不存在" })));
-            }
-        }
-        if let Ok(canon_parent) = parent.canonicalize() {
-            if is_blocked_path(&canon_parent, policy) {
-                return Err(coded_err(403, "sensitive_path", "拒绝写入敏感目录"));
-            }
-            if let Some(ref roots) = policy.authorized_roots {
-                if !crate::personal_agent::is_within_roots(&canon_parent, roots) {
-                    return Err(coded_err(
-                        403,
-                        "path_outside_authorized_dirs",
-                        "父目录脱离已授权目录范围",
-                    ));
+        let check_parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            if !parent.exists() {
+                if create_dirs {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| (500, json!({ "error": format!("创建目录失败：{e}") })))?;
+                } else {
+                    return Err((400, json!({ "error": "父目录不存在" })));
                 }
             }
+            parent
+        };
+        let canon_parent = check_parent
+            .canonicalize()
+            .map_err(|e| (400, json!({ "error": format!("父目录无法访问：{e}") })))?;
+        if is_blocked_path(&canon_parent, policy) {
+            return Err(coded_err(403, "sensitive_path", "拒绝写入敏感目录"));
+        }
+        if let Some(ref roots) = policy.authorized_roots {
+            if !crate::personal_agent::is_within_roots(&canon_parent, roots) {
+                return Err(coded_err(
+                    403,
+                    "path_outside_authorized_dirs",
+                    "父目录脱离已授权目录范围",
+                ));
+            }
+        }
+    }
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(coded_err(403, "sensitive_path", "拒绝通过符号链接写入文件"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((500, json!({ "error": format!("检查目标文件失败：{e}") })));
         }
     }
     std::fs::write(&target, content.as_bytes())
@@ -960,6 +1019,12 @@ pub(crate) fn verify_write_file_unchanged(
         }
         let resolved = crate::personal_agent::resolve_nonexistent_path_within_roots(&target, roots)
             .map_err(|e| coded_err(403, "path_outside_authorized_dirs", e))?;
+        if is_blocked_path(&resolved, policy) {
+            return Err(coded_err(403, "sensitive_path", "拒绝访问敏感路径"));
+        }
+    } else {
+        let resolved = crate::personal_agent::resolve_nonexistent_path(&target)
+            .map_err(|e| coded_err(403, "sensitive_path", e))?;
         if is_blocked_path(&resolved, policy) {
             return Err(coded_err(403, "sensitive_path", "拒绝访问敏感路径"));
         }
@@ -1112,6 +1177,12 @@ pub(crate) fn validate_local_tool_policy(
                 let resolved =
                     crate::personal_agent::resolve_nonexistent_path_within_roots(&target, roots)
                         .map_err(|e| coded_err(403, "path_outside_authorized_dirs", e))?;
+                if is_blocked_path(&resolved, policy) {
+                    return Err(coded_err(403, "sensitive_path", "拒绝写入敏感路径"));
+                }
+            } else {
+                let resolved = crate::personal_agent::resolve_nonexistent_path(&target)
+                    .map_err(|e| coded_err(403, "sensitive_path", e))?;
                 if is_blocked_path(&resolved, policy) {
                     return Err(coded_err(403, "sensitive_path", "拒绝写入敏感路径"));
                 }
@@ -1488,7 +1559,9 @@ mod tests {
     #[tokio::test]
     async fn native_file_dir_and_command_tools_work_and_enforce_permissions() {
         let dir = tempdir().unwrap();
-        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let data_dir = dir.path().join("host-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(HostStore::open(&data_dir).unwrap());
         let exec = LocalToolExecutor::new(store.clone(), Arc::new(NoopHooks));
         let owner_ctx = make_ctx(Some("owner"));
         let viewer_ctx = make_ctx(Some("viewer"));
@@ -1565,10 +1638,12 @@ mod tests {
     #[tokio::test]
     async fn sensitive_paths_are_rejected() {
         let dir = tempdir().unwrap();
-        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let data_dir = dir.path().join("host-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(HostStore::open(&data_dir).unwrap());
         let exec = LocalToolExecutor::new(store, Arc::new(NoopHooks));
         let owner_ctx = make_ctx(Some("owner"));
-        let env_file = dir.path().join(".env");
+        let env_file = dir.path().join("sandbox").join(".env");
         let (st, _) = exec
             .execute(
                 &owner_ctx,
@@ -1577,5 +1652,279 @@ mod tests {
             )
             .await;
         assert_eq!(st, 403);
+    }
+
+    #[tokio::test]
+    async fn supervisor_tools_block_data_dir_credentials_and_scrub_host_env() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("host-data");
+        let work = dir.path().join("sandbox");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let store = Arc::new(HostStore::open(&data_dir).unwrap());
+        let exec = LocalToolExecutor::new(store, Arc::new(NoopHooks));
+        let owner_ctx = make_ctx(Some("owner"));
+
+        // Credential files and arbitrary files inside data_dir are blocked across all tools.
+        let data_note = data_dir.join("note.txt");
+        std::fs::write(&data_note, "secret-data").unwrap();
+        let bridge_file = data_dir.join("antigravity-sidecar-bridge.json");
+        std::fs::write(&bridge_file, "{\"token\":\"abc\"}").unwrap();
+        let install_id = data_dir.join("install-id");
+        std::fs::write(&install_id, "uuid-123").unwrap();
+        let outside_bridge = work.join("antigravity-sidecar-bridge.json");
+        std::fs::write(&outside_bridge, "{\"token\":\"abc\"}").unwrap();
+        let outside_install = work.join("install-id");
+        std::fs::write(&outside_install, "uuid-123").unwrap();
+
+        for blocked in [&data_note, &bridge_file, &install_id, &outside_bridge, &outside_install] {
+            let (st_read, _) = exec
+                .execute(&owner_ctx, "read_file", json!({ "path": blocked.to_string_lossy() }))
+                .await;
+            assert_eq!(st_read, 403, "read_file must block {}", blocked.display());
+
+            let (st_write, _) = exec
+                .execute(
+                    &owner_ctx,
+                    "write_file",
+                    json!({ "path": blocked.to_string_lossy(), "content": "x" }),
+                )
+                .await;
+            assert_eq!(st_write, 403, "write_file must block {}", blocked.display());
+
+            let (st_post, _) = exec
+                .execute(
+                    &owner_ctx,
+                    "post_message",
+                    json!({ "content": "hi", "file_path": blocked.to_string_lossy() }),
+                )
+                .await;
+            assert!(
+                st_post == 400 || st_post == 403,
+                "post_message file_path must block {}, got {st_post}",
+                blocked.display()
+            );
+        }
+
+        let (st_list, _) = exec
+            .execute(&owner_ctx, "list_dir", json!({ "path": data_dir.to_string_lossy() }))
+            .await;
+        assert_eq!(st_list, 403);
+
+        let (st_cmd, _) = exec
+            .execute(
+                &owner_ctx,
+                "run_command",
+                json!({ "command": "echo nope", "cwd": data_dir.to_string_lossy() }),
+            )
+            .await;
+        assert_eq!(st_cmd, 403);
+
+        // Scrubbed env keys must not leak to LocalToolExecutor::run_command.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvGuard(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, prev) in &self.0 {
+                    match prev {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _lock = ENV_LOCK.lock().unwrap();
+        let keys = [
+            "CHAT_HOST_TOKEN",
+            "CHAT_ACCESS_TOKEN",
+            "CHAT_REFRESH_TOKEN",
+            "CHAT_SUPERVISOR_API_KEY",
+        ];
+        let _guard = EnvGuard(
+            keys.iter()
+                .map(|&k| {
+                    let prev = std::env::var(k).ok();
+                    std::env::set_var(k, format!("secret_{k}"));
+                    (k, prev)
+                })
+                .collect(),
+        );
+
+        let cmd = if cfg!(windows) {
+            "Write-Output \"$env:CHAT_HOST_TOKEN|$env:CHAT_ACCESS_TOKEN|$env:CHAT_REFRESH_TOKEN|$env:CHAT_SUPERVISOR_API_KEY\""
+        } else {
+            "printf '%s|%s|%s|%s' \"$CHAT_HOST_TOKEN\" \"$CHAT_ACCESS_TOKEN\" \"$CHAT_REFRESH_TOKEN\" \"$CHAT_SUPERVISOR_API_KEY\""
+        };
+        let (st, v) = exec
+            .execute(
+                &owner_ctx,
+                "run_command",
+                json!({ "command": cmd, "cwd": work.to_string_lossy() }),
+            )
+            .await;
+        assert_eq!(st, 200, "run_command failed: {v}");
+        let stdout = v["stdout"].as_str().unwrap_or("");
+        assert_eq!(stdout.trim(), "|||", "scrubbed env keys leaked: {stdout}");
+    }
+
+    #[test]
+    fn write_file_and_policy_reject_empty_roots_and_dangling_symlinks_without_creating_dirs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let canon_root = root.canonicalize().unwrap();
+
+        // Empty authorized_roots must be rejected across write_file, verify_write_file_unchanged, and validate_local_tool_policy.
+        let empty_policy = LocalToolPolicy {
+            authorized_roots: Some(vec![]),
+            ..Default::default()
+        };
+        let write_args = json!({ "path": root.join("ok.txt").to_string_lossy(), "content": "hi" });
+        assert_eq!(exec_write_file(&write_args, &empty_policy).unwrap_err().0, 403);
+        assert_eq!(
+            verify_write_file_unchanged(&root.join("ok.txt").to_string_lossy(), &empty_policy, "00", 2)
+                .unwrap_err()
+                .0,
+            403
+        );
+        assert_eq!(
+            validate_local_tool_policy("write_file", &write_args, &empty_policy)
+                .unwrap_err()
+                .0,
+            403
+        );
+
+        // Symlink checks (dangling symlink and symlinked blocked dir).
+        let dangling = root.join("dangling_out.txt");
+        let outside_missing = outside.join("created_via_symlink.txt");
+        let symlink_ok = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside_missing, &dangling).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&outside_missing, &dangling).is_ok()
+            }
+        };
+        if symlink_ok {
+            let scoped_policy = LocalToolPolicy {
+                authorized_roots: Some(vec![canon_root.clone()]),
+                ..Default::default()
+            };
+            let sup_policy = LocalToolPolicy {
+                authorized_roots: None,
+                scrub_host_env: true,
+                blocked_dirs: vec![outside.canonicalize().unwrap()],
+            };
+            let dangling_args =
+                json!({ "path": dangling.to_string_lossy(), "content": "pwn" });
+
+            assert_eq!(
+                exec_write_file(&dangling_args, &scoped_policy).unwrap_err().0,
+                403
+            );
+            assert_eq!(
+                exec_write_file(&dangling_args, &sup_policy).unwrap_err().0,
+                403
+            );
+            assert_eq!(
+                verify_write_file_unchanged(
+                    &dangling.to_string_lossy(),
+                    &scoped_policy,
+                    "00",
+                    3
+                )
+                .unwrap_err()
+                .0,
+                403
+            );
+            assert_eq!(
+                validate_local_tool_policy("write_file", &dangling_args, &scoped_policy)
+                    .unwrap_err()
+                    .0,
+                403
+            );
+            assert!(
+                !outside_missing.exists(),
+                "dangling symlink target must never be created"
+            );
+
+            // Symlinked directory pointing to a blocked directory must fail BEFORE create_dir_all creates subdirs inside it!
+            let link_dir = root.join("link_to_blocked");
+            let dir_link_ok = {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&outside, &link_dir).is_ok()
+                }
+                #[cfg(windows)]
+                {
+                    std::os::windows::fs::symlink_dir(&outside, &link_dir).is_ok()
+                }
+            };
+            if dir_link_ok {
+                let nested = link_dir.join("should_not_exist_dir").join("file.txt");
+                let nested_args =
+                    json!({ "path": nested.to_string_lossy(), "content": "x", "create_dirs": true });
+                assert_eq!(
+                    exec_write_file(&nested_args, &sup_policy).unwrap_err().0,
+                    403
+                );
+                assert!(
+                    !outside.join("should_not_exist_dir").exists(),
+                    "create_dir_all must not run before ancestor validation"
+                );
+            }
+        }
+
+        // On Windows without symlink privilege, also verify NTFS junctions (unprivileged reparse points).
+        #[cfg(windows)]
+        {
+            let scoped_policy = LocalToolPolicy {
+                authorized_roots: Some(vec![canon_root.clone()]),
+                ..Default::default()
+            };
+            let sup_policy = LocalToolPolicy {
+                authorized_roots: None,
+                scrub_host_env: true,
+                blocked_dirs: vec![outside.canonicalize().unwrap()],
+            };
+            let junc_link = root.join("junc_to_blocked");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junc_link.to_string_lossy(),
+                    &outside.to_string_lossy(),
+                ])
+                .output();
+            if status.is_ok_and(|o| o.status.success()) {
+                let nested = junc_link.join("should_not_exist_junc").join("file.txt");
+                let nested_args =
+                    json!({ "path": nested.to_string_lossy(), "content": "x", "create_dirs": true });
+                assert_eq!(
+                    exec_write_file(&nested_args, &scoped_policy).unwrap_err().0,
+                    403
+                );
+                assert_eq!(
+                    exec_write_file(&nested_args, &sup_policy).unwrap_err().0,
+                    403
+                );
+                assert_eq!(
+                    validate_local_tool_policy("write_file", &nested_args, &scoped_policy)
+                        .unwrap_err()
+                        .0,
+                    403
+                );
+                assert!(
+                    !outside.join("should_not_exist_junc").exists(),
+                    "create_dir_all must not run before junction ancestor validation"
+                );
+                let _ = std::fs::remove_dir(&junc_link);
+            }
+        }
     }
 }

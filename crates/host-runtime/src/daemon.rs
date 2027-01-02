@@ -2013,8 +2013,7 @@ impl HostRuntime {
             }
             "host_get_supervisor_config" => {
                 let cfg = self.store.config()?;
-                let ver = self.store.supervisor_config_version();
-                Ok(redact_remote_supervisor_config(&cfg, ver))
+                Ok(redact_remote_supervisor_config(&cfg, cfg.config_version))
             }
             "host_list_direct_api_models" => {
                 let cfg = self.store.config()?;
@@ -2048,6 +2047,15 @@ impl HostRuntime {
                 let obj = raw
                     .as_object()
                     .ok_or_else(|| "主管本地配置参数必须为 JSON 对象".to_string())?;
+                let clear_api_key = obj.get("clear_api_key").and_then(Value::as_bool);
+                let provided_api_key = obj
+                    .get("api_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if clear_api_key == Some(true) && provided_api_key.is_some() {
+                    return Err("不能同时指定 api_key 和 clear_api_key".into());
+                }
                 let (saved, next_ver) = self.store.set_config_checked(expected_version, |cfg| {
                     cfg.driver_kind = "builtin_api".into();
                     if let Some(v) = obj.get("model").and_then(Value::as_str) {
@@ -2065,13 +2073,35 @@ impl HostRuntime {
                     if let Some(v) = obj.get("max_blocked_tool_calls").and_then(Value::as_u64) {
                         cfg.max_blocked_tool_calls = v.clamp(1, 50) as u32;
                     }
+                    let prev_url = crate::store::normalize_api_base_url(&cfg.api_base_url);
                     if let Some(v) = obj.get("api_base_url").and_then(Value::as_str) {
                         let s = v.trim();
-                        if !s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://")
-                        {
-                            return Err("api_base_url 必须以 http:// 或 https:// 开头".into());
+                        if !s.is_empty() {
+                            let lower = s.to_ascii_lowercase();
+                            if lower.starts_with("http:///") || lower.starts_with("https:///") {
+                                return Err("api_base_url 缺少有效主机名".into());
+                            }
+                            let parsed = url::Url::parse(s)
+                                .map_err(|e| format!("api_base_url 格式无效：{e}"))?;
+                            if !matches!(parsed.scheme(), "http" | "https") {
+                                return Err("api_base_url 必须使用 http:// 或 https:// 协议".into());
+                            }
+                            if parsed.host_str().is_none_or(|h| h.is_empty()) {
+                                return Err("api_base_url 缺少有效主机名".into());
+                            }
+                            if !parsed.username().is_empty() || parsed.password().is_some() {
+                                return Err("api_base_url 不允许包含内嵌用户名或密码".into());
+                            }
                         }
                         cfg.api_base_url = s.to_string();
+                    }
+                    let next_url = crate::store::normalize_api_base_url(&cfg.api_base_url);
+                    if clear_api_key == Some(true) {
+                        cfg.api_key.clear();
+                    } else if let Some(new_key) = provided_api_key {
+                        cfg.api_key = new_key.to_string();
+                    } else if prev_url != next_url {
+                        cfg.api_key.clear();
                     }
                     if let Some(v) = obj.get("api_timeout_secs") {
                         cfg.api_timeout_secs = match v {
@@ -3488,5 +3518,250 @@ mod tests {
         assert!(op_ask_err.starts_with("approval_required:"), "{op_ask_err}");
 
         srv_task.abort();
+    }
+
+    async fn spawn_mock_models_capture_server(
+        models_body: &'static str,
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured_conn = captured_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    captured_conn
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{models_body}",
+                        models_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), captured, handle)
+    }
+
+    #[tokio::test]
+    async fn host_set_supervisor_config_clears_api_key_on_base_url_change_and_validates_url() {
+        let dir = tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+        let (mock_url, captured_reqs, srv_handle) =
+            spawn_mock_models_capture_server(r#"{"data":[{"id":"local-model"}]}"#).await;
+
+        // Seed initial endpoint + secret key
+        let mut init_cfg = rt.store.config().unwrap();
+        init_cfg.api_base_url = "https://old.example.com/v1".into();
+        init_cfg.api_key = "sk-old-secret".into();
+        rt.store.set_config(init_cfg).unwrap();
+
+        // 1. Equivalent canonical URL (trailing slash + uppercase) preserves existing key
+        let same_url = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": 1,
+                    "patch": { "api_base_url": "HTTPS://OLD.EXAMPLE.COM/v1/" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_url["has_api_key"], true);
+        assert_eq!(same_url["config_version"], 2);
+
+        // 2. Changing api_base_url without api_key clears stored api_key and sends NO Authorization header
+        let changed = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": 2,
+                    "patch": { "api_base_url": mock_url }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed["has_api_key"], false);
+        assert_eq!(changed["config_version"], 3);
+        assert!(rt.store.config().unwrap().api_key.is_empty());
+
+        let models_res = rt
+            .handle_rpc("host_list_direct_api_models", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(models_res["models"], json!(["local-model"]));
+        {
+            let reqs = captured_reqs.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(
+                !reqs[0].to_ascii_lowercase().contains("authorization:"),
+                "must NOT send Authorization header after base_url changed without api_key: {}",
+                reqs[0]
+            );
+        }
+
+        // 3. Changing api_base_url WITH explicit new api_key stores and sends the new key
+        let (mock_url_2, captured_reqs_2, srv_handle_2) =
+            spawn_mock_models_capture_server(r#"{"data":[{"id":"new-model"}]}"#).await;
+        let with_new_key = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": 3,
+                    "patch": {
+                        "api_base_url": mock_url_2,
+                        "api_key": "sk-new-secret"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_new_key["has_api_key"], true);
+        assert_eq!(with_new_key["config_version"], 4);
+
+        let models_res_2 = rt
+            .handle_rpc("host_list_direct_api_models", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(models_res_2["models"], json!(["new-model"]));
+        {
+            let reqs = captured_reqs_2.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(
+                reqs[0]
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer sk-new-secret"),
+                "expected new bearer token: {}",
+                reqs[0]
+            );
+        }
+
+        // 4. Changing api_base_url with explicit replacement key equal to prior key keeps it
+        let reentered = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": 4,
+                    "patch": {
+                        "api_base_url": "https://reentered.example.com/v1",
+                        "api_key": "sk-new-secret"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reentered["has_api_key"], true);
+        assert_eq!(reentered["config_version"], 5);
+
+        // 5. Conflicting flags (clear_api_key: true + non-empty api_key) and invalid URLs fail without mutating
+        let conflict_flags = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": 5,
+                    "patch": {
+                        "api_key": "sk-abc",
+                        "clear_api_key": true
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(conflict_flags.contains("不能同时指定"), "{conflict_flags}");
+
+        for bad_url in [
+            "ftp://example.com/v1",
+            "https://user:pass@example.com/v1",
+            "http://",
+            "http:///v1",
+            "not-a-url",
+        ] {
+            let err = rt
+                .handle_rpc(
+                    "host_set_supervisor_config",
+                    json!({
+                        "expected_version": 5,
+                        "patch": { "api_base_url": bad_url }
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("api_base_url"),
+                "bad_url={bad_url}, err={err}"
+            );
+        }
+        assert_eq!(rt.store.config().unwrap().config_version, 5);
+
+        // 6. clear_api_key: true clears api_key
+        let cleared = rt
+            .handle_rpc(
+                "host_set_supervisor_config",
+                json!({
+                    "expected_version": 5,
+                    "patch": { "clear_api_key": true }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared["has_api_key"], false);
+        assert_eq!(cleared["config_version"], 6);
+        assert!(rt.store.config().unwrap().api_key.is_empty());
+
+        srv_handle.abort();
+        srv_handle_2.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_host_set_supervisor_config_with_same_expected_version_allows_one_winner() {
+        let dir = tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(dir.path().to_path_buf(), Default::default()).unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let mut futs = Vec::new();
+        for idx in 0..4 {
+            let rt_clone = rt.clone();
+            let b = barrier.clone();
+            futs.push(tokio::spawn(async move {
+                b.wait().await;
+                rt_clone
+                    .handle_rpc(
+                        "host_set_supervisor_config",
+                        json!({
+                            "expected_version": 0,
+                            "patch": { "model": format!("winner-{idx}") }
+                        }),
+                    )
+                    .await
+            }));
+        }
+
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for f in futs {
+            match f.await.unwrap() {
+                Ok(v) => {
+                    assert_eq!(v["config_version"], 1);
+                    ok_count += 1;
+                }
+                Err(e) => {
+                    assert!(e.contains("冲突"), "unexpected error: {e}");
+                    err_count += 1;
+                }
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(err_count, 3);
+        assert_eq!(rt.store.config().unwrap().config_version, 1);
     }
 }

@@ -250,4 +250,100 @@ describe("Slim Built-in Supervisor UI", () => {
       expect(host.textContent).toContain("Cargo.toml");
     });
   });
+
+  it("clears loaded api_key when api_base_url changes before fetchApiModels on desktop, while preserving explicit new api_key", async () => {
+    vi.spyOn(acpHost, "isLocalAcpHost").mockReturnValue(true);
+    (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    setState({
+      acpHosts: [hostFixture],
+      supervisors: [supFixture],
+    });
+    vi.spyOn(hostBridge, "getSupervisorConfig").mockResolvedValue({
+      driver_kind: "builtin_api",
+      agent_id: null,
+      model: "gpt-4o",
+      thinking_level: "medium",
+      profile_md: "# WorkBox Persona",
+      allowed_global_mcp_prefixes: [],
+      isolate_default_customizations: true,
+      warm_ttl_secs: 900,
+      warm_max_turns: 20,
+      max_parallel_subagents: 1,
+      max_blocked_tool_calls: 5,
+      approval_timeout_secs: 600,
+      api_base_url: "https://api.openai.com/v1",
+      api_key: "sk-old-desktop-secret",
+      has_api_key: true,
+      allow_local_tools: false,
+      config_version: 2,
+    });
+    vi.spyOn(hostBridge, "listSchedules").mockResolvedValue([]);
+    const listModelsSpy = vi
+      .spyOn(hostBridge, "listDirectApiModels")
+      .mockResolvedValue({ models: ["llama3.2"], default_model: null });
+
+    const setInputValue = (el: HTMLInputElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(el, value);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    };
+
+    const { host } = await mount(<SupervisorConfigModal host={hostFixture} onClose={() => {}} />);
+
+    const baseUrlInput = () =>
+      host.querySelector<HTMLInputElement>('[data-testid="supervisor-api-base-url"]')!;
+    const apiKeyInput = () =>
+      host.querySelector<HTMLInputElement>('[data-testid="supervisor-api-key"]')!;
+    const fetchBtn = () =>
+      host.querySelector<HTMLButtonElement>('[data-testid="supervisor-fetch-models-btn"]')!;
+
+    await vi.waitFor(() => {
+      expect(baseUrlInput().value).toBe("https://api.openai.com/v1");
+      expect(apiKeyInput().value).toBe("sk-old-desktop-secret");
+    });
+
+    // 1. Editing only trailing slash / host casing keeps loaded api_key
+    await act(async () => {
+      setInputValue(baseUrlInput(), "HTTPS://API.OPENAI.COM/v1/");
+    });
+    expect(apiKeyInput().value).toBe("sk-old-desktop-secret");
+
+    // 2. Changing api_base_url to a different endpoint without editing api_key clears api_key before fetchApiModels runs
+    await act(async () => {
+      setInputValue(baseUrlInput(), "http://127.0.0.1:11434/v1");
+    });
+    expect(apiKeyInput().value).toBe("");
+
+    await act(async () => {
+      fetchBtn().click();
+    });
+    await vi.waitFor(() => {
+      expect(listModelsSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(listModelsSpy).toHaveBeenLastCalledWith({
+      apiBaseUrl: "http://127.0.0.1:11434/v1",
+      apiKey: undefined,
+    });
+
+    // 3. Entering an explicit new api_key and changing api_base_url preserves the explicit key
+    await act(async () => {
+      setInputValue(apiKeyInput(), "sk-new-explicit");
+    });
+    await act(async () => {
+      setInputValue(baseUrlInput(), "https://custom.example.com/v1");
+    });
+    expect(apiKeyInput().value).toBe("sk-new-explicit");
+
+    await act(async () => {
+      fetchBtn().click();
+    });
+    await vi.waitFor(() => {
+      expect(listModelsSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(listModelsSpy).toHaveBeenLastCalledWith({
+      apiBaseUrl: "https://custom.example.com/v1",
+      apiKey: "sk-new-explicit",
+    });
+  });
 });

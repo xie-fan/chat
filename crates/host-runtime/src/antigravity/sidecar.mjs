@@ -50,6 +50,21 @@ function readBridgeConfig() {
   }
 }
 
+function stripVerbatimPrefix(rawPath) {
+  const s = String(rawPath ?? "").replace(/\\/g, "/");
+  if (!s) return "";
+  if (/^\/\/\?\/unc\//i.test(s)) {
+    return "//" + s.slice(8);
+  }
+  if (/^\/\/\?\/[A-Za-z]:(?:\/|$)/.test(s)) {
+    return s.slice(4);
+  }
+  if (s.startsWith("//?/")) {
+    return s.slice(4);
+  }
+  return s;
+}
+
 function normalizePathKey(raw) {
   if (typeof raw !== "string") return "";
   let s = raw.trim();
@@ -57,18 +72,42 @@ function normalizePathKey(raw) {
   if (s.toLowerCase().startsWith("file://")) {
     try {
       const u = new URL(s);
-      s = decodeURIComponent(u.pathname || "");
-      if (/^\/[A-Za-z]:\//.test(s)) {
-        s = s.slice(1);
+      const pathname = decodeURIComponent(u.pathname || "");
+      if (u.hostname && u.hostname.toLowerCase() !== "localhost") {
+        s = `//${u.hostname}${pathname}`;
+      } else {
+        s = pathname;
+        if (/^\/[A-Za-z]:(?:\/|$)/.test(s)) {
+          s = s.slice(1);
+        }
       }
     } catch {
       // fall through to raw path cleanup
     }
   }
-  s = s.replace(/\\/g, "/");
+  s = stripVerbatimPrefix(s);
   if (!s) return "";
-  if (s.startsWith("//?/")) s = s.slice(4);
+  if (!/^\/\//.test(s)) {
+    try {
+      const real =
+        typeof realpathSync.native === "function"
+          ? realpathSync.native(s)
+          : realpathSync(s);
+      if (typeof real === "string" && real) {
+        s = stripVerbatimPrefix(real);
+      }
+    } catch {
+      // Fall back to lexical normalization when the path does not exist on disk.
+    }
+  }
+  if (!s) return "";
+  if (!s.startsWith("//")) {
+    s = s.replace(/\/+/g, "/");
+  } else {
+    s = "//" + s.slice(2).replace(/\/+/g, "/");
+  }
   while (s.length > 1 && s.endsWith("/")) {
+    if (s === "//") break;
     if (s.length === 3 && /^[A-Za-z]:\/$/.test(s)) break;
     s = s.slice(0, -1);
   }
