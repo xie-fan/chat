@@ -3939,3 +3939,214 @@ async fn personal_agent_disable_cancels_pending_inputs_across_reenable() {
     assert_ne!(new_claim["job"]["lease"]["input_id"], in1_id.to_string());
     assert_eq!(count_inputs(&st.pool, alice_uuid, None).await, 2);
 }
+
+/// L-04: 管理员更新或删除供应商/模型时，必须在提交后向所有受影响用户（含授权表与 personal_agents 模型引用）
+/// 发送 `personal_agent` WS 失效通知，且不误发给无关用户。
+#[tokio::test]
+async fn personal_agent_admin_provider_model_mutations_notify_affected_users() {
+    let (_guard, base, st) = spawn_named_state(&format!("chat_it_pa_l04_{}", uniq())).await;
+    st.personal_agent.set_master_key(Some(
+        chat_server::personal_agent::MasterKey::parse(TEST_MASTER_KEY_HEX).unwrap(),
+    ));
+
+    let admin = register(&base, &format!("pl04adm_{}", uniq())).await;
+    let alice = register(&base, &format!("pl04a_{}", uniq())).await;
+    let bob = register(&base, &format!("pl04b_{}", uniq())).await;
+    let carol = register(&base, &format!("pl04c_{}", uniq())).await;
+
+    let (p1, m1) = create_provider_and_model(
+        &base,
+        &admin.access,
+        "L04-P1",
+        "openai_chat",
+        "https://l04p1.example.com/v1",
+        "sk-l04-p1",
+        "gpt-l04-1",
+        "llm",
+        64_000,
+    )
+    .await;
+    let (_p2, m2) = create_provider_and_model(
+        &base,
+        &admin.access,
+        "L04-P2",
+        "openai_chat",
+        "https://l04p2.example.com/v1",
+        "sk-l04-p2",
+        "gpt-l04-2",
+        "llm",
+        64_000,
+    )
+    .await;
+
+    // Alice 仅持有 m1 授权；Bob 在 personal_agents 中引用 m1（即使随后撤销授权，仍保留 primary_model_id = m1）；
+    // Carol 仅持有 m2，与 p1/m1 完全无关。
+    grant_models(&base, &admin.access, &alice.id, &[&m1]).await;
+    grant_models(&base, &admin.access, &bob.id, &[&m1]).await;
+    grant_models(&base, &admin.access, &carol.id, &[&m2]).await;
+
+    assert_eq!(
+        put_pa(
+            &base,
+            &bob.access,
+            json!({ "enabled": true, "primary_model_id": &m1 }),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&admin.access),
+            Method::DELETE,
+            &format!("/v1/admin/personal-agent/users/{}/models/{m1}", bob.id),
+            None,
+        )
+        .await
+        .0,
+        204
+    );
+
+    let mut ws_alice = open_ws(&base, &alice).await;
+    let mut ws_bob = open_ws(&base, &bob).await;
+    let mut ws_carol = open_ws(&base, &carol).await;
+
+    async fn assert_pa_invalidate<S>(ws: &mut S, label: &str)
+    where
+        S: StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        let frame = tokio::time::timeout(Dur::from_secs(2), next_of(ws, "invalidate"))
+            .await
+            .unwrap_or_else(|_| panic!("{label} timed out waiting for invalidate"));
+        assert_eq!(frame["what"], "personal_agent", "{label}: {frame}");
+    }
+
+    async fn assert_no_ws_frame<S>(ws: &mut S, label: &str)
+    where
+        S: StreamExt<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        let got = tokio::time::timeout(Dur::from_millis(200), ws.next()).await;
+        assert!(got.is_err(), "{label} unexpectedly received frame: {got:?}");
+    }
+
+    // 1. update_model -> 通知 Alice（grant）与 Bob（personal_agents.primary_model_id），不通知 Carol
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&admin.access),
+            Method::PUT,
+            &format!("/v1/admin/personal-agent/models/{m1}"),
+            Some(json!({ "display_name": "L04-Renamed-Model" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_pa_invalidate(&mut ws_alice, "alice update_model").await;
+    assert_pa_invalidate(&mut ws_bob, "bob update_model").await;
+    assert_no_ws_frame(&mut ws_carol, "carol update_model").await;
+
+    // 2. update_provider -> 通知 Alice 与 Bob，不通知 Carol
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&admin.access),
+            Method::PUT,
+            &format!("/v1/admin/personal-agent/providers/{p1}"),
+            Some(json!({ "name": "L04-P1-Renamed" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_pa_invalidate(&mut ws_alice, "alice update_provider").await;
+    assert_pa_invalidate(&mut ws_bob, "bob update_provider").await;
+    assert_no_ws_frame(&mut ws_carol, "carol update_provider").await;
+
+    // 3. delete_model -> 提交前收集受影响用户并在提交后通知 Alice 与 Bob（随后 ON DELETE CASCADE/SET NULL 清掉关联），不通知 Carol
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&admin.access),
+            Method::DELETE,
+            &format!("/v1/admin/personal-agent/models/{m1}"),
+            None,
+        )
+        .await
+        .0,
+        204
+    );
+    assert_pa_invalidate(&mut ws_alice, "alice delete_model").await;
+    assert_pa_invalidate(&mut ws_bob, "bob delete_model").await;
+    assert_no_ws_frame(&mut ws_carol, "carol delete_model").await;
+
+    // 4. 在 p1 下新建 m3 并授权给 Alice + 设为 Bob summary_model_id（via m2 primary + m3 summary），验证 delete_provider
+    let (c, m3_resp) = api_req(
+        &base,
+        Some(&admin.access),
+        Method::POST,
+        "/v1/admin/personal-agent/models",
+        Some(json!({
+            "provider_id": &p1,
+            "model_id": "gpt-l04-3",
+            "model_kind": "llm",
+            "protocol": "openai_chat",
+            "context_limit": 64_000,
+        })),
+    )
+    .await;
+    assert_eq!(c, 201, "{m3_resp}");
+    let m3 = m3_resp["id"].as_str().unwrap().to_string();
+    grant_models(&base, &admin.access, &alice.id, &[&m3]).await;
+    assert_pa_invalidate(&mut ws_alice, "alice grant m3").await;
+    grant_models(&base, &admin.access, &bob.id, &[&m3]).await;
+    assert_pa_invalidate(&mut ws_bob, "bob grant m3").await;
+    assert_eq!(
+        put_pa(&base, &bob.access, json!({ "summary_model_id": &m3 }))
+            .await
+            .0,
+        200
+    );
+    // put_pa 会广播 friends / conversations / personal_agent，先排空直到看到 personal_agent
+    tokio::time::timeout(Dur::from_secs(2), async {
+        loop {
+            let frame = next_of(&mut ws_bob, "invalidate").await;
+            if frame["what"] == "personal_agent" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("bob set summary m3 timed out waiting for personal_agent invalidate");
+    // 撤销 Bob 的 m3 grant 后，仅靠 personal_agents.summary_model_id 仍应收到 delete_provider 通知
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&admin.access),
+            Method::DELETE,
+            &format!("/v1/admin/personal-agent/users/{}/models/{m3}", bob.id),
+            None,
+        )
+        .await
+        .0,
+        204
+    );
+    assert_pa_invalidate(&mut ws_bob, "bob revoke m3").await;
+
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&admin.access),
+            Method::DELETE,
+            &format!("/v1/admin/personal-agent/providers/{p1}"),
+            None,
+        )
+        .await
+        .0,
+        204
+    );
+    assert_pa_invalidate(&mut ws_alice, "alice delete_provider").await;
+    assert_pa_invalidate(&mut ws_bob, "bob delete_provider").await;
+    assert_no_ws_frame(&mut ws_carol, "carol delete_provider").await;
+}

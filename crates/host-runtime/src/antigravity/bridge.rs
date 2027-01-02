@@ -557,6 +557,7 @@ async fn write_json_response(stream: &mut TcpStream, status: u16, body: Value) {
     let _ = stream.write_all(header.as_bytes()).await;
     let _ = stream.write_all(&encoded).await;
     let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
 }
 
 fn check_request_auth(req: &ParsedHttpRequest, port: u16, expected_secret: &str) -> Result<(), (u16, &'static str)> {
@@ -1272,5 +1273,129 @@ mod tests {
             fut3.await.unwrap(),
             Err(SidecarDispatchError::BridgeStopped)
         ));
+    }
+
+    #[tokio::test]
+    async fn worst_case_32k_sidecar_job_and_result_fit_within_512kib_and_oversized_rejected_with_413() {
+        let dir = tempdir().unwrap();
+        let bridge = Arc::new(AntigravitySidecarBridge::new(dir.path().to_path_buf()));
+        let port = bridge.ensure_started().await.unwrap();
+        let desc: Value =
+            serde_json::from_str(&fs::read_to_string(bridge.config_path()).unwrap()).unwrap();
+        let secret = desc["secret"].as_str().unwrap().to_string();
+
+        let client = crate::http_client_for_url(&format!("http://127.0.0.1:{port}/sidecar/heartbeat"));
+        let hb = client
+            .post(format!("http://127.0.0.1:{port}/sidecar/heartbeat"))
+            .bearer_auth(&secret)
+            .json(&json!({ "sidecar_id": SIDECAR_ID, "agentapi_available": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb.status().as_u16(), 200);
+
+        // 32,000 CJK + JSON-escaped characters (`\"\\\n` + CJK).
+        let worst_text: String = "中文\"\\\n".repeat(6_400);
+        assert_eq!(worst_text.chars().count(), 32_000);
+
+        let attachments: Vec<super::super::SidecarAttachmentSpec> = (0..20)
+            .map(|i| super::super::SidecarAttachmentSpec {
+                attachment_id: Uuid::new_v4().to_string(),
+                file_name: format!("attachment_{i:02}_screenshot.png"),
+                mime: "image/png".into(),
+                size: 1_048_576,
+                local_path: format!("C:\\Users\\demo\\workspace\\project\\.chat-pa-tmp\\op\\{i:02}_attachment.png"),
+            })
+            .collect();
+        let attachment_paths: Vec<String> = attachments.iter().map(|a| a.local_path.clone()).collect();
+        let workspace_paths: Vec<String> = (0..20)
+            .map(|i| format!("C:\\Users\\demo\\workspace\\project-sub-{i:02}"))
+            .collect();
+
+        let job = SidecarJob {
+            job_id: "op-worst-32k".into(),
+            task_id: "task-worst-32k".into(),
+            operation_id: "op-worst-32k".into(),
+            kind: "append".into(),
+            native_session_id: "conv-worst-32k".into(),
+            expected_native_project_id: Some("ag-proj-worst".into()),
+            expected_work_dir: Some("C:\\Users\\demo\\workspace\\project".into()),
+            ambiguous_work_dir: false,
+            authorized_project_ids: (0..20).map(|i| format!("ag-proj-{i:02}")).collect(),
+            instruction: worst_text.clone(),
+            attachments,
+        };
+        let job_bytes = serde_json::to_vec(&job).unwrap();
+        assert!(
+            job_bytes.len() < MAX_HTTP_BODY_BYTES,
+            "worst-case SidecarJob ({} bytes) exceeded 512 KiB",
+            job_bytes.len()
+        );
+
+        let result = SidecarJobResult {
+            job_id: "op-worst-32k".into(),
+            task_id: "task-worst-32k".into(),
+            operation_id: "op-worst-32k".into(),
+            native_session_id: "conv-worst-32k".into(),
+            status: "dispatched".into(),
+            reason_code: Some("ok_dispatched".into()),
+            error: Some("诊断信息：".repeat(200)),
+            verified_project_id: Some("ag-proj-worst".into()),
+            verified_workspace_paths: workspace_paths,
+            delivered_instruction: Some(worst_text.clone()),
+            attachment_paths: attachment_paths.clone(),
+        };
+        let result_bytes = serde_json::to_vec(&result).unwrap();
+        assert!(
+            result_bytes.len() < MAX_HTTP_BODY_BYTES,
+            "worst-case SidecarJobResult ({} bytes) exceeded 512 KiB",
+            result_bytes.len()
+        );
+
+        let b = bridge.clone();
+        let dispatch_fut = tokio::spawn(async move { b.dispatch_job(job).await });
+
+        let poll_resp: Value = client
+            .post(format!("http://127.0.0.1:{port}/sidecar/poll"))
+            .bearer_auth(&secret)
+            .json(&json!({ "sidecar_id": SIDECAR_ID }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(poll_resp["job"]["instruction"], worst_text);
+
+        let post_ok = client
+            .post(format!("http://127.0.0.1:{port}/sidecar/result"))
+            .bearer_auth(&secret)
+            .header("Content-Type", "application/json")
+            .body(result_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_ok.status().as_u16(), 200);
+
+        let delivered = dispatch_fut.await.unwrap().unwrap();
+        assert_eq!(delivered.delivered_instruction.as_deref(), Some(worst_text.as_str()));
+        assert_eq!(delivered.attachment_paths, attachment_paths);
+
+        // Over-limit body (> MAX_HTTP_BODY_BYTES) must be rejected with 413 Payload Too Large.
+        let mut raw_stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let over_len = MAX_HTTP_BODY_BYTES + 1;
+        let raw_req = format!(
+            "POST /sidecar/result HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {over_len}\r\nConnection: close\r\n\r\n"
+        );
+        raw_stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        raw_stream.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 413 "),
+            "expected HTTP 413 response, got: {resp_str}"
+        );
+
+        bridge.stop();
     }
 }

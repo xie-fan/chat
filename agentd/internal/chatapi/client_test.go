@@ -2,7 +2,9 @@ package chatapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -214,6 +216,198 @@ func TestSanitizeTransportErrRedactsSecretsAndURLs(t *testing.T) {
 		}
 		if strings.Contains(err.Error(), "user:pass") || strings.Contains(err.Error(), "secret-tok") {
 			t.Fatalf("deadline error leaked URL credentials: %s", err.Error())
+		}
+	})
+}
+
+type stubTimeoutNetErr struct {
+	msg string
+}
+
+func (e stubTimeoutNetErr) Error() string   { return e.msg }
+func (e stubTimeoutNetErr) Timeout() bool   { return true }
+func (e stubTimeoutNetErr) Temporary() bool { return true }
+
+func TestClientArtifactFetchTimeoutSeparationAndSlowResponse(t *testing.T) {
+	const (
+		svcToken   = "service-token-artifact-timeout-test-123456"
+		leaseToken = "pat_lease_artifact_timeout_999"
+	)
+
+	// 1. Default and explicit timeout alignment: httpClient preserves cfg.HTTPTimeout (default 30s),
+	//    while artifactHTTPClient uses max(timeout, 75s).
+	defaultClient := NewClient("http://127.0.0.1:8080", svcToken, 0, nil)
+	if defaultClient.httpClient.Timeout != 30*time.Second {
+		t.Fatalf("default httpClient.Timeout = %v, want 30s", defaultClient.httpClient.Timeout)
+	}
+	if defaultClient.artifactHTTPClient.Timeout != defaultArtifactFetchTimeout {
+		t.Fatalf("default artifactHTTPClient.Timeout = %v, want %v", defaultClient.artifactHTTPClient.Timeout, defaultArtifactFetchTimeout)
+	}
+
+	standardClient := NewClient("http://127.0.0.1:8080", svcToken, 5*time.Second, nil)
+	if standardClient.httpClient.Timeout != 5*time.Second {
+		t.Fatalf("httpClient.Timeout = %v, want 5s", standardClient.httpClient.Timeout)
+	}
+	if standardClient.artifactHTTPClient.Timeout != 75*time.Second {
+		t.Fatalf("artifactHTTPClient.Timeout = %v, want 75s", standardClient.artifactHTTPClient.Timeout)
+	}
+
+	largeClient := NewClient("http://127.0.0.1:8080", svcToken, 90*time.Second, nil)
+	if largeClient.httpClient.Timeout != 90*time.Second || largeClient.artifactHTTPClient.Timeout != 90*time.Second {
+		t.Fatalf("timeouts = (%v, %v), want (90s, 90s)", largeClient.httpClient.Timeout, largeClient.artifactHTTPClient.Timeout)
+	}
+
+	standardClient.SetArtifactFetchTimeout(0)
+	if standardClient.artifactHTTPClient.Timeout != defaultArtifactFetchTimeout {
+		t.Fatalf("SetArtifactFetchTimeout(0) = %v, want %v", standardClient.artifactHTTPClient.Timeout, defaultArtifactFetchTimeout)
+	}
+	var nilClient *Client
+	nilClient.SetArtifactFetchTimeout(10 * time.Millisecond)
+
+	// 2. Slow response exceeding normal httpTimeout (40ms) fails on normal endpoints,
+	//    while FetchTaskArtifact succeeds via artifactHTTPClient (250ms) and still rejects redirects.
+	evilTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilTarget.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /internal/agent/inputs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(110 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"input_id":"in-1","owner_id":"owner-1","seq":1,"source_kind":"message","status":"running","attempt":1,"history_version":1,"last_history_seq":1,"compacted_through_seq":0}`))
+	})
+	mux.HandleFunc("POST /internal/agent/inputs/{id}/tasks/{tid}/artifacts/fetch", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("tid") == "redirect-task" {
+			http.Redirect(w, r, evilTarget.URL+"/steal", http.StatusTemporaryRedirect)
+			return
+		}
+		select {
+		case <-time.After(110 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(HostArtifactUploadResp{
+			ArtifactID:   "art-1",
+			AttachmentID: "att-1",
+			TaskID:       r.PathValue("tid"),
+			FileName:     "build.log",
+			MIME:         "text/plain",
+			Size:         128,
+			Source:       "on_demand",
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := NewClient(srv.URL, svcToken, 40*time.Millisecond, nil)
+	client.SetArtifactFetchTimeout(300 * time.Millisecond)
+
+	if _, err := client.GetInputStatus(t.Context(), "in-1", leaseToken); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("GetInputStatus should time out at 40ms, got %v", err)
+	}
+
+	resp, err := client.FetchTaskArtifact(t.Context(), "in-1", leaseToken, "task-1", FetchTaskArtifactReq{
+		Path:           "/work/build.log",
+		ClientUploadID: "upload-1",
+	})
+	if err != nil {
+		t.Fatalf("FetchTaskArtifact failed despite 300ms artifact timeout: %v", err)
+	}
+	if resp.ArtifactID != "art-1" || resp.AttachmentID != "att-1" {
+		t.Fatalf("unexpected artifact response: %+v", resp)
+	}
+
+	if _, err := client.FetchTaskArtifact(t.Context(), "in-1", leaseToken, "redirect-task", FetchTaskArtifactReq{
+		Path: "/work/build.log",
+	}); !errors.Is(err, ErrRedirectRejected) {
+		t.Fatalf("FetchTaskArtifact must reject redirects, got %v", err)
+	}
+}
+
+func TestFetchTaskArtifactTimeoutErrorTraceableAndSanitized(t *testing.T) {
+	const (
+		svcToken   = "svc-token-artifact-secret-999"
+		leaseToken = "pat_lease_artifact_secret_888"
+		taskID     = "11111111-1111-1111-1111-111111111111"
+	)
+
+	t.Run("real HTTP client timeout preserves traceability without leaking base URL or tokens", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(200 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+
+		parsedSrv, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatalf("url.Parse: %v", err)
+		}
+
+		client := NewClient(srv.URL, svcToken, 5*time.Second, nil)
+		client.SetArtifactFetchTimeout(35 * time.Millisecond)
+
+		_, err = client.FetchTaskArtifact(t.Context(), "in-1", leaseToken, taskID, FetchTaskArtifactReq{
+			Path:           "/work/slow.zip",
+			ClientUploadID: "upload-slow-1",
+		})
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected errors.Is(err, context.DeadlineExceeded), got %v", err)
+		}
+		netErr, ok := errors.AsType[net.Error](err)
+		if !ok || !netErr.Timeout() {
+			t.Fatalf("expected net.Error with Timeout()=true, got %T (%v)", err, err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "artifact fetch timeout") || !strings.Contains(msg, taskID) {
+			t.Fatalf("timeout error missing traceable context: %s", msg)
+		}
+		for _, forbidden := range []string{srv.URL, parsedSrv.Host, svcToken, leaseToken} {
+			if strings.Contains(msg, forbidden) {
+				t.Fatalf("timeout error leaked %q: %s", forbidden, msg)
+			}
+		}
+	})
+
+	t.Run("net.Error timeout without DeadlineExceeded stays traceable and scrubbed", func(t *testing.T) {
+		client := NewClient("https://internal.example:8443", svcToken, 5*time.Second, stubRoundTripper(func(*http.Request) (*http.Response, error) {
+			return nil, &url.Error{
+				Op:  "Post",
+				URL: "https://svc:pw@internal.example:8443/internal/agent/inputs/in-1/tasks/" + taskID + "/artifacts/fetch?token=qsecret",
+				Err: stubTimeoutNetErr{msg: "i/o timeout with Bearer raw-tok and " + svcToken + " and " + leaseToken},
+			}
+		}))
+
+		_, err := client.FetchTaskArtifact(t.Context(), "in-1", leaseToken, taskID, FetchTaskArtifactReq{Path: "/work/a.bin"})
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+		netErr, ok := errors.AsType[net.Error](err)
+		if !ok || !netErr.Timeout() {
+			t.Fatalf("expected net.Error with Timeout()=true, got %T (%v)", err, err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("non-deadline net.Error should not falsely match context.DeadlineExceeded: %v", err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "artifact fetch timeout") || !strings.Contains(msg, taskID) {
+			t.Fatalf("timeout error missing traceable context: %s", msg)
+		}
+		for _, forbidden := range []string{"internal.example:8443", "svc:pw", "qsecret", "raw-tok", svcToken, leaseToken} {
+			if strings.Contains(msg, forbidden) {
+				t.Fatalf("timeout error leaked %q: %s", forbidden, msg)
+			}
 		}
 	})
 }

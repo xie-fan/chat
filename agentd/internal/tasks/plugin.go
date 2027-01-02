@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -699,7 +700,7 @@ func newFetchTaskArtifactTool(client *chatapi.Client) tools.Tool {
 		})
 		if err != nil {
 			notifyIfLeaseLost(scope, err)
-			if msg, handled := formatUserFacingAPIError("提取任务产物失败", err); handled {
+			if msg, handled := formatFetchArtifactError(ctx, taskID, uploadID, err); handled {
 				return tools.Result{Content: msg}, nil
 			}
 			return tools.Result{}, err
@@ -887,6 +888,44 @@ func formatUserFacingAPIError(prefix string, err error) (string, bool) {
 		return fmt.Sprintf("%s（HTTP %d）：%s", prefix, apiErr.StatusCode, apiErr.Message), true
 	}
 	return "", false
+}
+
+func formatFetchArtifactError(ctx context.Context, taskID, uploadID string, err error) (string, bool) {
+	if chatapi.IsLeaseLostError(err) || errors.Is(ctx.Err(), context.Canceled) {
+		return "", false
+	}
+	if msg, handled := formatUserFacingAPIError("提取任务产物失败", err); handled {
+		return msg, true
+	}
+	if apiErr, ok := errors.AsType[*chatapi.APIError](err); ok {
+		return fmt.Sprintf(
+			"提取任务产物失败（%s，HTTP %d，task_id=%s，client_upload_id=%s，可保持相同参数重试以避免重复上传）：%s",
+			cmp.Or(apiErr.Code, "server_error"),
+			apiErr.StatusCode,
+			taskID,
+			uploadID,
+			apiErr.Message,
+		), true
+	}
+	if isTimeoutErr(err) && ctx.Err() == nil {
+		return fmt.Sprintf(
+			"提取任务产物超时（task_id=%s，client_upload_id=%s，可保持相同参数重试以避免重复上传）：%s",
+			taskID,
+			uploadID,
+			err.Error(),
+		), true
+	}
+	return "", false
+}
+
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return true
+	}
+	return false
 }
 
 func formatHosts(hosts []chatapi.PersonalAgentHostView, globalDefaultHarness string) string {

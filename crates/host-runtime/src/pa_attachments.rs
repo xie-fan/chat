@@ -9,14 +9,17 @@
 //!   (`<authorized_dir>/.chat-pa-tmp/<operation_id>/`).
 //! - Rolls back immediately on any failure and cleans up on terminal operation settlement.
 
-use crate::http_client_for_url;
+use crate::http_client_for_artifact_transfer;
 use crate::personal_agent::{is_within_roots, normalize_server_url, PersonalAgentLocalSettings};
 use crate::store::HostStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 pub const STAGING_ROOT_DIR_NAME: &str = ".chat-pa-tmp";
@@ -232,7 +235,7 @@ pub async fn stage_operation_attachments(
     let _ = store.pa_record_staged_dir(operation_id, &staging_dir_str);
 
     let base = normalize_server_url(server_url);
-    let client = http_client_for_url(&base);
+    let client = http_client_for_artifact_transfer(&base, Duration::from_secs(55));
     let mut files = Vec::with_capacity(attachment_ids.len());
     let mut total_bytes = 0u64;
 
@@ -247,7 +250,7 @@ pub async fn stage_operation_attachments(
             let url = format!(
                 "{base}/v1/personal-agent/host-ops/{task_uuid}/{op_uuid}/attachments/{att_uuid}"
             );
-            let resp = client
+            let mut resp = client
                 .get(&url)
                 .bearer_auth(host_token)
                 .send()
@@ -321,42 +324,24 @@ pub async fn stage_operation_attachments(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| att_uuid.to_string());
 
-            let bytes = resp.bytes().await.map_err(|e| {
-                (
-                    "attachment_delivery_failed".into(),
-                    format!("读取原图/附件响应体失败：{e}，任务尚未启动"),
-                )
-            })?;
-
-            let actual_size = bytes.len() as u64;
-            if actual_size == 0
-                || actual_size != expected_size
-                || actual_size > MAX_STAGED_ATTACHMENT_BYTES
-            {
-                return Err((
-                    "attachment_integrity_mismatch".into(),
-                    "原图/附件字节长度与服务端校验不一致，任务尚未启动".into(),
-                ));
-            }
-            total_bytes = total_bytes.saturating_add(actual_size);
-            if total_bytes > MAX_STAGED_TOTAL_BYTES {
-                return Err((
-                    "attachment_delivery_failed".into(),
-                    "单次操作附件总大小超过 100 MiB 限制，任务尚未启动".into(),
-                ));
-            }
-
-            let actual_sha = hex::encode(Sha256::digest(&bytes));
-            if actual_sha != expected_sha {
-                return Err((
-                    "attachment_integrity_mismatch".into(),
-                    "原图/附件 SHA-256 完整性校验未通过，任务尚未启动".into(),
-                ));
+            if let Some(cl) = resp.content_length() {
+                if cl == 0 || cl != expected_size || cl > MAX_STAGED_ATTACHMENT_BYTES {
+                    return Err((
+                        "attachment_integrity_mismatch".into(),
+                        "原图/附件字节长度与服务端校验不一致，任务尚未启动".into(),
+                    ));
+                }
+                if total_bytes.saturating_add(cl) > MAX_STAGED_TOTAL_BYTES {
+                    return Err((
+                        "attachment_delivery_failed".into(),
+                        "单次操作附件总大小超过 100 MiB 限制，任务尚未启动".into(),
+                    ));
+                }
             }
 
             let safe_name = sanitize_staged_filename(&raw_name, idx + 1, &mime);
             let dest = staging_dir.join(&safe_name);
-            let mut f = fs::OpenOptions::new()
+            let std_file = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .open(&dest)
@@ -367,13 +352,65 @@ pub async fn stage_operation_attachments(
                     )
                 })?;
             crate::media::restrict_file_owner(&dest);
-            f.write_all(&bytes).map_err(|e| {
+            let mut file = tokio::fs::File::from_std(std_file);
+
+            let mut hasher = Sha256::new();
+            let mut actual_size = 0u64;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
                 (
                     "attachment_delivery_failed".into(),
-                    format!("保存临时附件内容失败：{e}，任务尚未启动"),
+                    format!("读取原图/附件响应体失败：{e}，任务尚未启动"),
+                )
+            })? {
+                let chunk_len = chunk.len() as u64;
+                actual_size = actual_size.saturating_add(chunk_len);
+                if actual_size > expected_size || actual_size > MAX_STAGED_ATTACHMENT_BYTES {
+                    return Err((
+                        "attachment_integrity_mismatch".into(),
+                        "原图/附件字节长度与服务端校验不一致，任务尚未启动".into(),
+                    ));
+                }
+                total_bytes = total_bytes.saturating_add(chunk_len);
+                if total_bytes > MAX_STAGED_TOTAL_BYTES {
+                    return Err((
+                        "attachment_delivery_failed".into(),
+                        "单次操作附件总大小超过 100 MiB 限制，任务尚未启动".into(),
+                    ));
+                }
+                hasher.update(&chunk);
+                file.write_all(&chunk).await.map_err(|e| {
+                    (
+                        "attachment_delivery_failed".into(),
+                        format!("保存临时附件内容失败：{e}，任务尚未启动"),
+                    )
+                })?;
+            }
+            file.flush().await.map_err(|e| {
+                (
+                    "attachment_delivery_failed".into(),
+                    format!("刷新临时附件内容失败：{e}，任务尚未启动"),
                 )
             })?;
-            let _ = f.sync_all();
+            let _ = file.sync_all().await;
+            drop(file);
+
+            if actual_size == 0
+                || actual_size != expected_size
+                || actual_size > MAX_STAGED_ATTACHMENT_BYTES
+            {
+                return Err((
+                    "attachment_integrity_mismatch".into(),
+                    "原图/附件字节长度与服务端校验不一致，任务尚未启动".into(),
+                ));
+            }
+
+            let actual_sha = hex::encode(hasher.finalize());
+            if actual_sha != expected_sha {
+                return Err((
+                    "attachment_integrity_mismatch".into(),
+                    "原图/附件 SHA-256 完整性校验未通过，任务尚未启动".into(),
+                ));
+            }
 
             let canon_file = dest.canonicalize().unwrap_or(dest);
             files.push(StagedOpAttachment {
@@ -408,6 +445,105 @@ pub fn cleanup_terminal_staged_attachments(store: &HostStore) {
         for op_id in ops {
             cleanup_operation_attachments(store, &op_id);
         }
+    }
+}
+
+pub fn cleanup_stale_staged_attachments(
+    store: &HostStore,
+    extra_roots: &[PathBuf],
+    max_age: Duration,
+) {
+    let mut tmp_roots = Vec::new();
+    let mut seen_roots = HashSet::new();
+    let mut push_tmp_root = |candidate: PathBuf| {
+        if candidate.as_os_str().is_empty() {
+            return;
+        }
+        let clean = crate::dirs::clean_path_str(&candidate);
+        let key = crate::personal_agent::normalized_dir_key(&clean);
+        if !key.is_empty() && seen_roots.insert(key) {
+            tmp_roots.push(PathBuf::from(clean));
+        }
+    };
+
+    for root in extra_roots {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        let tmp_root = if root.file_name() == Some(OsStr::new(STAGING_ROOT_DIR_NAME)) {
+            root.to_path_buf()
+        } else {
+            root.join(STAGING_ROOT_DIR_NAME)
+        };
+        push_tmp_root(tmp_root);
+    }
+    if let Ok(db_tmp_roots) = store.pa_list_staged_tmp_roots() {
+        for root in db_tmp_roots {
+            if root.file_name() == Some(OsStr::new(STAGING_ROOT_DIR_NAME)) {
+                push_tmp_root(root);
+            }
+        }
+    }
+
+    let mut active_ops = HashSet::new();
+    if let Ok(ids) = store.pa_list_active_staged_op_ids() {
+        for raw_id in ids {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            active_ops.insert(trimmed.to_ascii_lowercase());
+            if let Ok(u) = Uuid::parse_str(trimmed) {
+                active_ops.insert(u.simple().to_string());
+                active_ops.insert(u.hyphenated().to_string());
+            }
+        }
+    }
+
+    let now = SystemTime::now();
+    for tmp_root in tmp_roots {
+        let Ok(root_meta) = fs::symlink_metadata(&tmp_root) else {
+            continue;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&tmp_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            let dir_trimmed = dir_name.trim();
+            let is_active = active_ops.contains(&dir_trimmed.to_ascii_lowercase())
+                || Uuid::parse_str(dir_trimmed).is_ok_and(|u| {
+                    active_ops.contains(&u.simple().to_string())
+                        || active_ops.contains(&u.hyphenated().to_string())
+                });
+            if is_active {
+                continue;
+            }
+            let is_stale = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= max_age);
+            if !is_stale {
+                continue;
+            }
+            let entry_str = crate::dirs::clean_path_str(&entry_path);
+            remove_staging_dir_if_safe(&entry_path);
+            if !entry_path.exists() {
+                let _ = store.pa_prune_staged_dir(dir_trimmed, &entry_str);
+            }
+        }
+        let _ = fs::remove_dir(&tmp_root);
     }
 }
 
@@ -581,7 +717,7 @@ pub async fn upload_task_artifact(
     }
 
     let base = normalize_server_url(params.server_url);
-    let client = http_client_for_url(&base);
+    let client = http_client_for_artifact_transfer(&base, Duration::from_secs(50));
     let url = format!("{base}/v1/personal-agent/host-ops/{task_uuid}/artifacts");
     let resp = client
         .post(&url)
@@ -759,5 +895,370 @@ mod tests {
 
         h_ok.abort();
         h_bad.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_download_rejects_oversized_or_mismatched_content_length_fast() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("host-data");
+        let auth_dir = dir.path().join("repo");
+        fs::create_dir_all(&auth_dir).unwrap();
+        let store = HostStore::open(&data_dir).unwrap();
+
+        let mut settings = PersonalAgentLocalSettings::default();
+        settings
+            .apply_patch(PersonalAgentLocalSettingsPatch {
+                allowed_roots: Some(vec![auth_dir.to_string_lossy().into_owned()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Server advertises Content-Length exceeding MAX_STAGED_ATTACHMENT_BYTES and never writes body.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let sha = "a".repeat(64);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-Attachment-Sha256: {sha}\r\nX-Attachment-Size: 100\r\nX-Attachment-Name: big.bin\r\nConnection: close\r\n\r\n",
+                        MAX_STAGED_ATTACHMENT_BYTES + 1
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+
+        let task_id = Uuid::new_v4().to_string();
+        let op_id = Uuid::new_v4().to_string();
+        let att_id = Uuid::new_v4().to_string();
+
+        let started = std::time::Instant::now();
+        let err = stage_operation_attachments(
+            &store,
+            &base,
+            "chost_tok",
+            &task_id,
+            &op_id,
+            std::slice::from_ref(&att_id),
+            Some(&auth_dir.to_string_lossy()),
+            &settings,
+            &data_dir,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, "attachment_integrity_mismatch");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "oversized Content-Length should fail fast before reading body"
+        );
+        assert!(!auth_dir.join(STAGING_ROOT_DIR_NAME).exists());
+        assert!(store.pa_list_staged_tmp_roots().unwrap().is_empty());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_download_handles_chunked_transfer_and_aborts_on_overflow() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("host-data");
+        let auth_dir = dir.path().join("repo");
+        fs::create_dir_all(&auth_dir).unwrap();
+        let store = HostStore::open(&data_dir).unwrap();
+
+        let mut settings = PersonalAgentLocalSettings::default();
+        settings
+            .apply_patch(PersonalAgentLocalSettingsPatch {
+                allowed_roots: Some(vec![auth_dir.to_string_lossy().into_owned()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let part1 = b"\x89PNG\r\n\x1a\nchunk-one-";
+        let part2 = b"chunk-two-payload";
+        let mut full = Vec::new();
+        full.extend_from_slice(part1);
+        full.extend_from_slice(part2);
+        let sha = hex::encode(Sha256::digest(&full));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let sha_srv = sha.clone();
+        let expected_len = full.len();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let sha_srv = sha_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/00000000-0000-0000-0000-000000000099") {
+                        // Overflow case: X-Attachment-Size is 5, no Content-Length, stream sends > 5 bytes.
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nX-Attachment-Sha256: {sha_srv}\r\nX-Attachment-Size: 5\r\nX-Attachment-Name: overflow.txt\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(hdr.as_bytes()).await;
+                        let _ = s.write_all(b"A\r\n0123456789\r\n0\r\n\r\n").await;
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nTransfer-Encoding: chunked\r\nX-Attachment-Sha256: {sha_srv}\r\nX-Attachment-Size: {expected_len}\r\nX-Attachment-Name: streamed.png\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let c1 = format!("{:x}\r\n", part1.len());
+                    let _ = s.write_all(c1.as_bytes()).await;
+                    let _ = s.write_all(part1).await;
+                    let _ = s.write_all(b"\r\n").await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let c2 = format!("{:x}\r\n", part2.len());
+                    let _ = s.write_all(c2.as_bytes()).await;
+                    let _ = s.write_all(part2).await;
+                    let _ = s.write_all(b"\r\n0\r\n\r\n").await;
+                });
+            }
+        });
+
+        let task_id = Uuid::new_v4().to_string();
+        let op_ok = Uuid::new_v4().to_string();
+        let att_ok = Uuid::new_v4().to_string();
+        let batch = stage_operation_attachments(
+            &store,
+            &base,
+            "chost_tok",
+            &task_id,
+            &op_ok,
+            std::slice::from_ref(&att_ok),
+            Some(&auth_dir.to_string_lossy()),
+            &settings,
+            &data_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.files.len(), 1);
+        assert_eq!(batch.files[0].sha256, sha);
+        assert_eq!(fs::read(&batch.files[0].local_path).unwrap(), full);
+        cleanup_operation_attachments(&store, &op_ok);
+
+        let op_bad = Uuid::new_v4().to_string();
+        let err_overflow = stage_operation_attachments(
+            &store,
+            &base,
+            "chost_tok",
+            &task_id,
+            &op_bad,
+            &["00000000-0000-0000-0000-000000000099".to_string()],
+            Some(&auth_dir.to_string_lossy()),
+            &settings,
+            &data_dir,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_overflow.0, "attachment_integrity_mismatch");
+        assert!(!auth_dir.join(STAGING_ROOT_DIR_NAME).exists());
+
+        srv.abort();
+    }
+
+    #[test]
+    fn cleanup_stale_staged_attachments_handles_uuid_formats_active_ops_nesting_and_symlinks() {
+        use crate::pa_discovery::{DiscoveredProjectInput, build_discovered_candidates};
+        use crate::personal_agent::{PersonalAgentLocalSettingsPatch, PersonalAgentScope};
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("host-data");
+        let base_a = dir.path().join("proj-a");
+        let base_b = dir.path().join("proj-b");
+        let outside_target = dir.path().join("outside-secret");
+        fs::create_dir_all(&base_a).unwrap();
+        fs::create_dir_all(&base_b).unwrap();
+        fs::create_dir_all(&outside_target).unwrap();
+        fs::write(outside_target.join("keep.txt"), "do-not-delete").unwrap();
+
+        let store = HostStore::open(&data_dir).unwrap();
+
+        // Save unpaired/offline settings in personal_agent_settings and a discovered project in base_b.
+        let scope = PersonalAgentScope::new("https://chat.example.com", "host-1", "user-1").unwrap();
+        store
+            .update_personal_agent_settings(
+                &scope,
+                PersonalAgentLocalSettingsPatch {
+                    allowed_roots: Some(vec![base_a.to_string_lossy().into_owned()]),
+                    harnesses: Some(vec![crate::personal_agent::HarnessTogglePatch {
+                        id: "codex".into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cands = build_discovered_candidates(
+            &DiscoveredProjectInput {
+                harness: "codex".into(),
+                native_project_id: None,
+                directories: vec![base_b.to_string_lossy().into_owned()],
+                name_hint: None,
+                source: "hook".into(),
+            },
+            None,
+            &[],
+        );
+        store
+            .upsert_discovered_projects_if(&scope, "codex", &cands, || true)
+            .unwrap();
+
+        let tmp_a = base_a.join(STAGING_ROOT_DIR_NAME);
+        let tmp_b = base_b.join(STAGING_ROOT_DIR_NAME);
+        fs::create_dir_all(&tmp_a).unwrap();
+        fs::create_dir_all(&tmp_b).unwrap();
+
+        // 1. Active running operation: DB stores hyphenated UUID, disk uses simple UUID.
+        let active_uuid = Uuid::new_v4();
+        let active_hyphenated = active_uuid.hyphenated().to_string();
+        let active_simple = active_uuid.simple().to_string();
+        let active_dir = tmp_a.join(&active_simple);
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::write(active_dir.join("active.bin"), b"active").unwrap();
+        store
+            .pa_submit_operation(
+                &scope,
+                &active_hyphenated,
+                "task-1",
+                "run",
+                "local",
+                "codex",
+                "hash-1",
+                "{}",
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .pa_record_staged_dir(&active_hyphenated, &crate::dirs::clean_path_str(&active_dir))
+            .unwrap();
+
+        // 2. Stale orphan operation: DB stores hyphenated UUID, disk uses simple UUID.
+        let stale_uuid = Uuid::new_v4();
+        let stale_hyphenated = stale_uuid.hyphenated().to_string();
+        let stale_simple = stale_uuid.simple().to_string();
+        let stale_dir = tmp_a.join(&stale_simple);
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("stale.bin"), b"stale").unwrap();
+        store
+            .pa_record_staged_dir(&stale_hyphenated, &crate::dirs::clean_path_str(&stale_dir))
+            .unwrap();
+
+        // 3. Stale orphan dir in discovered project base_b (not even recorded in pa_staged_attachments).
+        let stale_b_dir = tmp_b.join(Uuid::new_v4().simple().to_string());
+        fs::create_dir_all(&stale_b_dir).unwrap();
+        fs::write(stale_b_dir.join("orphan.bin"), b"orphan").unwrap();
+
+        // 4. Symlink inside .chat-pa-tmp must never be followed or have its target deleted.
+        let symlink_path = tmp_a.join(Uuid::new_v4().simple().to_string());
+        #[cfg(unix)]
+        let symlink_created = std::os::unix::fs::symlink(&outside_target, &symlink_path).is_ok();
+        #[cfg(windows)]
+        let symlink_created = std::os::windows::fs::symlink_dir(&outside_target, &symlink_path).is_ok();
+
+        // Passing both `<base_a>` and `<base_a>/.chat-pa-tmp` must not double-nest `.chat-pa-tmp/.chat-pa-tmp`.
+        let known_bases = store.pa_list_known_staging_base_roots().unwrap();
+        assert!(known_bases
+            .iter()
+            .any(|p| crate::personal_agent::normalized_dir_key(&crate::dirs::clean_path_str(p))
+                == crate::personal_agent::normalized_dir_key(&crate::dirs::clean_path_str(&base_a))));
+        assert!(known_bases
+            .iter()
+            .any(|p| crate::personal_agent::normalized_dir_key(&crate::dirs::clean_path_str(p))
+                == crate::personal_agent::normalized_dir_key(&crate::dirs::clean_path_str(&base_b))));
+
+        let mut extra = known_bases;
+        extra.push(tmp_a.clone()); // Already ends with `.chat-pa-tmp`
+        // With 1-hour max_age, brand-new stale dirs are kept.
+        cleanup_stale_staged_attachments(&store, &extra, Duration::from_secs(3600));
+        assert!(stale_dir.exists());
+        assert!(stale_b_dir.exists());
+
+        // With zero max_age, stale non-active dirs are pruned (and hyphenated DB row deleted),
+        // while active dir and symlink target remain intact.
+        std::thread::sleep(Duration::from_millis(20));
+        cleanup_stale_staged_attachments(&store, &extra, Duration::ZERO);
+
+        assert!(active_dir.exists(), "active operation dir must be preserved");
+        assert!(!stale_dir.exists(), "stale dir must be removed");
+        assert!(!stale_b_dir.exists(), "stale dir in discovered root must be removed");
+        assert!(!tmp_b.exists(), "empty .chat-pa-tmp in base_b must be removed");
+        assert!(!tmp_a.join(STAGING_ROOT_DIR_NAME).exists());
+        assert!(
+            store
+                .pa_take_staged_dir(&stale_hyphenated)
+                .unwrap()
+                .is_none(),
+            "hyphenated pa_staged_attachments row must be pruned"
+        );
+        assert!(
+            store
+                .pa_take_staged_dir(&active_hyphenated)
+                .unwrap()
+                .is_some(),
+            "active pa_staged_attachments row must remain"
+        );
+        if symlink_created {
+            assert!(outside_target.join("keep.txt").exists());
+            let _ = fs::remove_dir(&symlink_path);
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_task_artifact_uses_transfer_client_and_succeeds() {
+        let dir = tempdir().unwrap();
+        let artifact = dir.path().join("report.txt");
+        let payload = b"hello artifact streaming";
+        fs::write(&artifact, payload).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 8192];
+            let _ = s.read(&mut buf).await;
+            let body = serde_json::json!({ "ok": true, "replayed": false }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+
+        let task_id = Uuid::new_v4().to_string();
+        let val = upload_task_artifact(UploadTaskArtifactParams {
+            server_url: &base,
+            host_token: "chost_tok",
+            task_id: &task_id,
+            operation_id: None,
+            event_id: None,
+            client_upload_id: "up-1",
+            source: "cli",
+            deliver_message: true,
+            caption: None,
+            canonical_file_path: &artifact,
+        })
+        .await
+        .unwrap();
+        assert_eq!(val["ok"], true);
+        srv.abort();
     }
 }

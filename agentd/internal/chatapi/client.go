@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -19,8 +20,10 @@ import (
 )
 
 const (
-	maxErrorBodyBytes   = 64 << 10
-	defaultContextLimit = 5000
+	maxErrorBodyBytes           = 64 << 10
+	defaultContextLimit         = 5000
+	defaultHTTPTimeout          = 30 * time.Second
+	defaultArtifactFetchTimeout = 75 * time.Second
 )
 
 var (
@@ -97,28 +100,66 @@ func IsNotFoundError(err error) bool {
 
 // Client talks to Rust's /internal/agent/* endpoints over the internal network.
 type Client struct {
-	baseURL      string
-	serviceToken string
-	httpClient   *http.Client
+	baseURL            string
+	serviceToken       string
+	httpClient         *http.Client
+	artifactHTTPClient *http.Client
 }
 
 // NewClient creates an internal API client that rejects all HTTP redirects so
 // service and lease tokens are never leaked to another origin.
 func NewClient(baseURL, serviceToken string, timeout time.Duration, transport http.RoundTripper) *Client {
 	if timeout <= 0 {
-		timeout = 30 * time.Second
+		timeout = defaultHTTPTimeout
+	}
+	checkRedirect := func(*http.Request, []*http.Request) error {
+		return ErrRedirectRejected
 	}
 	hc := &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return ErrRedirectRejected
-		},
+		Timeout:       timeout,
+		Transport:     transport,
+		CheckRedirect: checkRedirect,
+	}
+	artifactHC := &http.Client{
+		Timeout:       max(timeout, defaultArtifactFetchTimeout),
+		Transport:     transport,
+		CheckRedirect: checkRedirect,
 	}
 	return &Client{
-		baseURL:      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		serviceToken: strings.TrimSpace(serviceToken),
-		httpClient:   hc,
+		baseURL:            strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		serviceToken:       strings.TrimSpace(serviceToken),
+		httpClient:         hc,
+		artifactHTTPClient: artifactHC,
+	}
+}
+
+// SetArtifactFetchTimeout overrides the HTTP timeout used by FetchTaskArtifact.
+// Intended for deterministic tests; if d <= 0, defaultArtifactFetchTimeout is used.
+func (c *Client) SetArtifactFetchTimeout(d time.Duration) {
+	if c == nil {
+		return
+	}
+	if d <= 0 {
+		d = defaultArtifactFetchTimeout
+	}
+	base := c.artifactHTTPClient
+	if base == nil {
+		base = c.httpClient
+	}
+	var transport http.RoundTripper
+	checkRedirect := func(*http.Request, []*http.Request) error {
+		return ErrRedirectRejected
+	}
+	if base != nil {
+		transport = base.Transport
+		if base.CheckRedirect != nil {
+			checkRedirect = base.CheckRedirect
+		}
+	}
+	c.artifactHTTPClient = &http.Client{
+		Timeout:       d,
+		Transport:     transport,
+		CheckRedirect: checkRedirect,
 	}
 }
 
@@ -388,11 +429,25 @@ func (c *Client) GetTask(ctx context.Context, inputID, leaseToken, taskID string
 func (c *Client) FetchTaskArtifact(ctx context.Context, inputID, leaseToken, taskID string, req FetchTaskArtifactReq) (HostArtifactUploadResp, error) {
 	var resp HostArtifactUploadResp
 	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/tasks/" + url.PathEscape(taskID) + "/artifacts/fetch"
-	err := c.doJSON(ctx, http.MethodPost, path, leaseToken, req, &resp)
-	return resp, err
+	hc := c.artifactHTTPClient
+	if hc == nil {
+		hc = c.httpClient
+	}
+	err := c.doJSONWithClient(ctx, hc, http.MethodPost, path, leaseToken, req, &resp)
+	if err != nil {
+		return resp, c.sanitizeArtifactErr(err, taskID, hc, leaseToken)
+	}
+	return resp, nil
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path, leaseToken string, body any, out any) error {
+	return c.doJSONWithClient(ctx, c.httpClient, method, path, leaseToken, body, out)
+}
+
+func (c *Client) doJSONWithClient(ctx context.Context, hc *http.Client, method, path, leaseToken string, body any, out any) error {
+	if hc == nil {
+		hc = c.httpClient
+	}
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -411,7 +466,7 @@ func (c *Client) doJSON(ctx context.Context, method, path, leaseToken string, bo
 	req.Header.Set("Accept", "application/json")
 	c.applyAuth(req, leaseToken)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return c.sanitizeTransportErr(method+" "+path, err, leaseToken)
 	}
@@ -438,12 +493,86 @@ func (c *Client) applyAuth(req *http.Request, leaseToken string) {
 }
 
 type sanitizedInnerErr struct {
-	msg     string
-	timeout bool
+	msg       string
+	timeout   bool
+	temporary bool
+	deadline  bool
 }
 
-func (e sanitizedInnerErr) Error() string { return e.msg }
-func (e sanitizedInnerErr) Timeout() bool { return e.timeout }
+func (e sanitizedInnerErr) Error() string   { return e.msg }
+func (e sanitizedInnerErr) Timeout() bool   { return e.timeout }
+func (e sanitizedInnerErr) Temporary() bool { return e.temporary || e.timeout }
+func (e sanitizedInnerErr) Unwrap() error {
+	if e.deadline {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return true
+	}
+	return false
+}
+
+func (c *Client) sanitizeArtifactErr(err error, taskID string, hc *http.Client, extraTokens ...string) error {
+	if _, ok := errors.AsType[*APIError](err); ok {
+		return err
+	}
+	if errors.Is(err, ErrRedirectRejected) {
+		return fmt.Errorf("chatapi: artifact fetch (task_id=%s): %w", taskID, ErrRedirectRejected)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("chatapi: artifact fetch canceled (task_id=%s): %w", taskID, context.Canceled)
+	}
+	if isTimeoutError(err) {
+		var detail string
+		if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr.Err != nil {
+			detail = c.scrubBaseURLAndSecrets(urlErr.Err.Error(), extraTokens...)
+		} else {
+			detail = c.scrubBaseURLAndSecrets(err.Error(), extraTokens...)
+		}
+		if detail == "" {
+			detail = context.DeadlineExceeded.Error()
+		}
+		var clientTimeout time.Duration
+		if hc != nil {
+			clientTimeout = hc.Timeout
+		}
+		var msg string
+		if clientTimeout > 0 {
+			msg = fmt.Sprintf("chatapi: artifact fetch timeout (task_id=%s, timeout=%s): %s", taskID, clientTimeout, detail)
+		} else {
+			msg = fmt.Sprintf("chatapi: artifact fetch timeout (task_id=%s): %s", taskID, detail)
+		}
+		return sanitizedInnerErr{
+			msg:      msg,
+			timeout:  true,
+			deadline: errors.Is(err, context.DeadlineExceeded),
+		}
+	}
+	return errors.New("chatapi: artifact fetch (task_id=" + taskID + "): " + c.scrubBaseURLAndSecrets(err.Error(), extraTokens...))
+}
+
+func (c *Client) scrubBaseURLAndSecrets(text string, extraTokens ...string) string {
+	out := c.scrubSecrets(text, extraTokens...)
+	if out == "" || c.baseURL == "" {
+		return out
+	}
+	out = strings.ReplaceAll(out, c.baseURL, "")
+	if parsed, err := url.Parse(c.baseURL); err == nil && parsed.Host != "" {
+		if parsed.Scheme != "" {
+			out = strings.ReplaceAll(out, parsed.Scheme+"://[REDACTED]@"+parsed.Host, "")
+			out = strings.ReplaceAll(out, parsed.Scheme+"://"+parsed.Host, "")
+		}
+		out = strings.ReplaceAll(out, parsed.Host, "[REDACTED_HOST]")
+	}
+	return out
+}
 
 func (c *Client) sanitizeTransportErr(op string, err error, extraTokens ...string) error {
 	if errors.Is(err, ErrRedirectRejected) {
@@ -463,17 +592,31 @@ func (c *Client) sanitizeTransportErr(op string, err error, extraTokens ...strin
 		return fmt.Errorf("chatapi: %s (%s): %w", op, c.scrubSecrets(err.Error(), extraTokens...), context.Canceled)
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		if err == context.DeadlineExceeded {
-			return err
-		}
 		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			cleanInnerMsg := context.DeadlineExceeded.Error()
+			if urlErr.Err != nil {
+				if msg := c.scrubSecrets(urlErr.Err.Error(), extraTokens...); msg != "" {
+					cleanInnerMsg = msg
+				}
+			}
 			return fmt.Errorf("chatapi: %s: %w", op, &url.Error{
 				Op:  c.scrubSecrets(urlErr.Op, extraTokens...),
 				URL: c.scrubSecrets(urlErr.URL, extraTokens...),
-				Err: context.DeadlineExceeded,
+				Err: sanitizedInnerErr{msg: cleanInnerMsg, timeout: true, deadline: true},
 			})
 		}
-		return fmt.Errorf("chatapi: %s (%s): %w", op, c.scrubSecrets(err.Error(), extraTokens...), context.DeadlineExceeded)
+		if err == context.DeadlineExceeded {
+			return fmt.Errorf("chatapi: %s: %w", op, sanitizedInnerErr{
+				msg:      context.DeadlineExceeded.Error(),
+				timeout:  true,
+				deadline: true,
+			})
+		}
+		return fmt.Errorf("chatapi: %s: %w", op, sanitizedInnerErr{
+			msg:      c.scrubSecrets(err.Error(), extraTokens...),
+			timeout:  true,
+			deadline: true,
+		})
 	}
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		cleanInnerMsg := ""
@@ -486,6 +629,12 @@ func (c *Client) sanitizeTransportErr(op string, err error, extraTokens ...strin
 			Err: sanitizedInnerErr{msg: cleanInnerMsg, timeout: urlErr.Timeout()},
 		}
 		return fmt.Errorf("chatapi: %s: %w", op, cleanURLErr)
+	}
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return fmt.Errorf("chatapi: %s: %w", op, sanitizedInnerErr{
+			msg:     c.scrubSecrets(err.Error(), extraTokens...),
+			timeout: true,
+		})
 	}
 	return errors.New("chatapi: " + op + ": " + c.scrubSecrets(err.Error(), extraTokens...))
 }

@@ -11,8 +11,28 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use uuid::Uuid;
+
+fn maintenance_err() -> AppError {
+    AppError::coded(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "maintenance",
+        "服务维护中，请稍后",
+    )
+}
+
+fn is_maintenance_err(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::Coded {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "maintenance",
+            ..
+        }
+    )
+}
 
 pub const PERSONAL_AGENT_PROTOCOL: &str = "personal_agent_v1";
 const ALLOWED_LOCAL_TOOLS: &[&str] = &["list_dir", "read_file", "write_file", "run_command"];
@@ -295,18 +315,67 @@ pub(crate) async fn invoke_personal_agent_rpc<F>(
 where
     F: FnMut(i64) -> Value,
 {
+    let start_epoch = st.restore_epoch.load(Ordering::Acquire);
+    let deadline = tokio::time::Instant::now() + timeout;
+
     for attempt in 0..2 {
+        if st.maintenance.load(Ordering::Acquire)
+            || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+        {
+            return Err(maintenance_err());
+        }
+        if deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .is_zero()
+        {
+            return Err(AppError::bad_gateway("宿主机器响应超时"));
+        }
+
         let (_role, grants_version) =
             require_active_human_host_operator(st, owner_id, host_id).await?;
+
+        if st.maintenance.load(Ordering::Acquire)
+            || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+        {
+            return Err(maintenance_err());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::bad_gateway("宿主机器响应超时"));
+        }
+
         let params = build_params(grants_version);
-        match crate::acp::call_personal_agent_host_rpc(st, host_id, method, params, timeout).await?
+        match crate::acp::call_personal_agent_host_rpc(st, host_id, method, params, remaining)
+            .await?
         {
             Ok(data) => return Ok(data),
             Err(host_err) => {
                 let is_stale_cache = host_err.trim_start().starts_with("stale_grants_cache:");
                 if is_stale_cache && attempt == 0 {
+                    if st.maintenance.load(Ordering::Acquire)
+                        || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+                    {
+                        return Err(maintenance_err());
+                    }
+                    if deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .is_zero()
+                    {
+                        return Err(AppError::bad_gateway("宿主机器响应超时"));
+                    }
                     // 宿主授权缓存过期或版本落后：先重验权限，再强制推送最新 host_grants_sync 后重试一次。
                     let _ = require_active_human_host_operator(st, owner_id, host_id).await?;
+                    if st.maintenance.load(Ordering::Acquire)
+                        || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+                    {
+                        return Err(maintenance_err());
+                    }
+                    if deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .is_zero()
+                    {
+                        return Err(AppError::bad_gateway("宿主机器响应超时"));
+                    }
                     crate::supervisor::relay::push_host_grants_sync(st, host_id, false).await;
                     continue;
                 }
@@ -541,10 +610,20 @@ pub(crate) async fn apply_host_capabilities_sync(st: &SharedState, host_id: Uuid
             return;
         }
     }
+    let epoch = st.restore_epoch.load(Ordering::Acquire);
+    if st.maintenance.load(Ordering::Acquire) {
+        return;
+    }
     if require_active_human_host_operator(st, account_user_id, host_id)
         .await
         .is_err()
     {
+        return;
+    }
+    let Some(_storage) = crate::backup::storage_operation(st) else {
+        return;
+    };
+    if st.restore_epoch.load(Ordering::Acquire) != epoch {
         return;
     }
     if let Err(err) = upsert_snapshot(st, host_id, account_user_id, frame).await {
@@ -558,6 +637,10 @@ pub async fn query_host_capabilities(
     owner_id: Uuid,
     host_id: Uuid,
 ) -> AppResult<Value> {
+    let epoch = st.restore_epoch.load(Ordering::Acquire);
+    if st.maintenance.load(Ordering::Acquire) {
+        return Err(maintenance_err());
+    }
     let data = invoke_personal_agent_rpc(
         st,
         owner_id,
@@ -574,6 +657,12 @@ pub async fn query_host_capabilities(
         },
     )
     .await?;
+    let Some(_storage) = crate::backup::storage_operation(st) else {
+        return Err(maintenance_err());
+    };
+    if st.restore_epoch.load(Ordering::Acquire) != epoch {
+        return Err(maintenance_err());
+    }
     let _ = upsert_snapshot(st, host_id, owner_id, &data).await;
     Ok(data)
 }
@@ -585,16 +674,24 @@ pub(crate) async fn query_host_capabilities_on_conn(
     host_id: Uuid,
     conn_id: Uuid,
 ) -> AppResult<Value> {
-    let epoch = st.restore_epoch.load(std::sync::atomic::Ordering::Acquire);
+    let epoch = st.restore_epoch.load(Ordering::Acquire);
+    let deadline = tokio::time::Instant::now() + CAPABILITIES_RPC_TIMEOUT;
     for attempt in 0..2 {
+        if st.maintenance.load(Ordering::Acquire) || st.restore_epoch.load(Ordering::Acquire) != epoch
+        {
+            return Err(maintenance_err());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::bad_gateway("宿主机器响应超时"));
+        }
         let inflight = {
             let Some(_storage) = crate::backup::storage_operation(st) else {
-                return Err(AppError::coded(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "maintenance",
-                    "服务维护中",
-                ));
+                return Err(maintenance_err());
             };
+            if st.restore_epoch.load(Ordering::Acquire) != epoch {
+                return Err(maintenance_err());
+            }
             let (_role, grants_version) =
                 require_active_human_host_operator(st, owner_id, host_id).await?;
             crate::acp::start_personal_agent_host_rpc_on_conn(
@@ -610,23 +707,52 @@ pub(crate) async fn query_host_capabilities_on_conn(
                 }),
             )?
         };
-        match inflight.wait(CAPABILITIES_RPC_TIMEOUT).await? {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::bad_gateway("宿主机器响应超时"));
+        }
+        match inflight.wait(remaining).await? {
             Ok(data) => {
-                if let Some(_storage) = crate::backup::storage_operation(st) {
-                    if st.restore_epoch.load(std::sync::atomic::Ordering::Acquire) == epoch
-                        && st
-                            .acp_hosts
-                            .get(&host_id)
-                            .is_some_and(|c| c.conn_id == conn_id)
-                    {
-                        let _ = upsert_snapshot(st, host_id, owner_id, &data).await;
-                    }
+                let Some(_storage) = crate::backup::storage_operation(st) else {
+                    return Err(maintenance_err());
+                };
+                if st.restore_epoch.load(Ordering::Acquire) != epoch {
+                    return Err(maintenance_err());
+                }
+                if st
+                    .acp_hosts
+                    .get(&host_id)
+                    .is_some_and(|c| c.conn_id == conn_id)
+                {
+                    let _ = upsert_snapshot(st, host_id, owner_id, &data).await;
                 }
                 return Ok(data);
             }
             Err(host_err) => {
                 if host_err.trim_start().starts_with("stale_grants_cache:") && attempt == 0 {
+                    if st.maintenance.load(Ordering::Acquire)
+                        || st.restore_epoch.load(Ordering::Acquire) != epoch
+                    {
+                        return Err(maintenance_err());
+                    }
+                    if deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .is_zero()
+                    {
+                        return Err(AppError::bad_gateway("宿主机器响应超时"));
+                    }
                     let _ = require_active_human_host_operator(st, owner_id, host_id).await?;
+                    if st.maintenance.load(Ordering::Acquire)
+                        || st.restore_epoch.load(Ordering::Acquire) != epoch
+                    {
+                        return Err(maintenance_err());
+                    }
+                    if deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .is_zero()
+                    {
+                        return Err(AppError::bad_gateway("宿主机器响应超时"));
+                    }
                     crate::supervisor::relay::push_host_grants_sync(st, host_id, false).await;
                     continue;
                 }
@@ -840,6 +966,10 @@ pub async fn list_allowed_hosts_for_owner(
     owner_id: Uuid,
     refresh_live: bool,
 ) -> AppResult<Vec<PersonalAgentHostView>> {
+    let start_epoch = st.restore_epoch.load(Ordering::Acquire);
+    if st.maintenance.load(Ordering::Acquire) {
+        return Err(maintenance_err());
+    }
     let hosts = query_allowed_hosts_rows(st, owner_id, None).await?;
     if !refresh_live {
         return Ok(hosts);
@@ -853,7 +983,21 @@ pub async fn list_allowed_hosts_for_owner(
         return Ok(hosts);
     }
     for hid in live_ids {
-        let _ = query_host_capabilities(st, owner_id, hid).await;
+        if st.maintenance.load(Ordering::Acquire)
+            || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+        {
+            return Err(maintenance_err());
+        }
+        if let Err(err) = query_host_capabilities(st, owner_id, hid).await {
+            if is_maintenance_err(&err) {
+                return Err(err);
+            }
+        }
+    }
+    if st.maintenance.load(Ordering::Acquire)
+        || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+    {
+        return Err(maintenance_err());
     }
     query_allowed_hosts_rows(st, owner_id, None).await
 }
@@ -864,6 +1008,10 @@ pub async fn get_allowed_host_for_owner(
     host_id: Uuid,
     refresh_live: bool,
 ) -> AppResult<PersonalAgentHostView> {
+    let start_epoch = st.restore_epoch.load(Ordering::Acquire);
+    if st.maintenance.load(Ordering::Acquire) {
+        return Err(maintenance_err());
+    }
     let _ = require_active_human_host_operator(st, owner_id, host_id).await?;
     if refresh_live
         && st
@@ -871,7 +1019,21 @@ pub async fn get_allowed_host_for_owner(
             .get(&host_id)
             .is_some_and(|c| c.personal_agent_v1)
     {
-        let _ = query_host_capabilities(st, owner_id, host_id).await;
+        if st.maintenance.load(Ordering::Acquire)
+            || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+        {
+            return Err(maintenance_err());
+        }
+        if let Err(err) = query_host_capabilities(st, owner_id, host_id).await {
+            if is_maintenance_err(&err) {
+                return Err(err);
+            }
+        }
+    }
+    if st.maintenance.load(Ordering::Acquire)
+        || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+    {
+        return Err(maintenance_err());
     }
     query_allowed_hosts_rows(st, owner_id, Some(host_id))
         .await?

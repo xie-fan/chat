@@ -806,3 +806,207 @@ async fn cleanup_expires_messages_and_legacy_tasks_but_retains_registered_machin
     assert_eq!(list["machines"][0]["last_message_preview"], "");
     assert_eq!(client.get("client/whoami").await["machine_id"], json!(id));
 }
+
+#[tokio::test]
+async fn m2_h07_harness_upload_shares_owner_quota_atomically() {
+    let (_db, base, st) = spawn_named_state(&format!("chat_t_m2_hq_{}", uniq())).await;
+    let alice = register(&base, &format!("m2hq_{}", uniq())).await;
+    let alice_id = uuid(&json!(alice.id));
+    let conv = self_conv(&base, &alice).await["id"].as_str().unwrap().to_string();
+    let user = Api::new(&base, &alice.access);
+    let (_mid, token) = user.register("office").await;
+    let client = Api::new(&base, &token);
+
+    assert_eq!(
+        admin_put_settings(&base, &alice, json!({ "storage_quota_mb": 1 }))
+            .await
+            .status(),
+        200
+    );
+
+    // Upload 600 KiB via /v1/files, then 600 KiB via /v1/harness/client/files -> 413.
+    let (st1, att1) = upload_att(
+        &base,
+        &conv,
+        &alice.access,
+        "base.bin",
+        "application/octet-stream",
+        vec![0x11u8; 600 * 1024],
+    )
+    .await;
+    assert_eq!(st1, 200);
+
+    let part = reqwest::multipart::Part::bytes(vec![0x22u8; 600 * 1024])
+        .file_name("over.bin")
+        .mime_str("application/octet-stream")
+        .unwrap();
+    let resp = client
+        .request(Method::POST, "client/files")
+        .multipart(reqwest::multipart::Form::new().part("file", part))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 413);
+    let body: Value = resp.json().await.unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("存储空间已满"),
+        "{body}"
+    );
+    assert_eq!(row_counts(&st).await.2, 0);
+
+    // Delete unattached /v1/files upload -> frees quota, then run 4 concurrent 400 KiB uploads (2 files + 2 harness).
+    assert_eq!(
+        http()
+            .delete(format!("{base}/v1/files/{}", att1["id"].as_str().unwrap()))
+            .header("authorization", authz(&alice.access))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+
+    let blob = vec![0x33u8; 400 * 1024];
+    let mut futs = Vec::new();
+    for i in 0..4 {
+        let base = base.clone();
+        let conv = conv.clone();
+        let access = alice.access.clone();
+        let tok = token.clone();
+        let b = blob.clone();
+        futs.push(async move {
+            if i % 2 == 0 {
+                let (s, _) = upload_att(
+                    &base,
+                    &conv,
+                    &access,
+                    "f.bin",
+                    "application/octet-stream",
+                    b,
+                )
+                .await;
+                s
+            } else {
+                let p = reqwest::multipart::Part::bytes(b)
+                    .file_name("h.bin")
+                    .mime_str("application/octet-stream")
+                    .unwrap();
+                http()
+                    .post(format!("{base}/v1/harness/client/files"))
+                    .bearer_auth(tok)
+                    .multipart(reqwest::multipart::Form::new().part("file", p))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            }
+        });
+    }
+    let statuses = futures_util::future::join_all(futs).await;
+    assert_eq!(
+        statuses.iter().filter(|&&s| s == 200).count(),
+        2,
+        "expected exactly 2 x 400 KiB uploads to fit in 1 MiB: {statuses:?}"
+    );
+    assert_eq!(
+        statuses.iter().filter(|&&s| s == 413).count(),
+        2,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        chat_server::domain::storage_used(&st.pool, alice_id)
+            .await
+            .unwrap(),
+        2 * 400 * 1024
+    );
+}
+
+#[tokio::test]
+async fn m2_c01_harness_slow_upload_aborts_immediately_on_restore() {
+    let (_db, base, st, files_dir) = spawn_backup_env("m2_c01_harn").await;
+    let admin = register(&base, &format!("c01h_{}", uniq())).await;
+    let user = Api::new(&base, &admin.access);
+    let (_mid, token) = user.register("office").await;
+
+    let bk_name = create_and_wait_backup(&base, &admin.access).await;
+    let bk_bytes = download_backup(&base, &admin.access, &bk_name).await;
+
+    let boundary = "----M2HarnessC01";
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let upload_fut = tokio::spawn({
+        let base = base.clone();
+        let tok = token.clone();
+        let boundary = boundary.to_string();
+        async move {
+            let r = http()
+                .post(format!("{base}/v1/harness/client/files"))
+                .bearer_auth(tok)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(reqwest::Body::wrap_stream(stream))
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            (status, body)
+        }
+    });
+
+    let mut partial = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"slow.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    partial.extend(std::iter::repeat_n(0x44u8, 64 * 1024));
+    tx.send(Ok(partial)).await.unwrap();
+
+    tokio::time::timeout(Dur::from_secs(3), async {
+        loop {
+            let has_part = std::fs::read_dir(&files_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with(".upload-"));
+            if has_part {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("harness slow upload did not create .upload-*.part temp file");
+
+    let started = std::time::Instant::now();
+    let restore_resp = restore_upload(&base, &admin.access, bk_bytes, Some("RESTORE")).await;
+    assert_eq!(restore_resp.status().as_u16(), 200);
+    assert!(started.elapsed() < Dur::from_secs(3));
+
+    let (up_status, up_body) = tokio::time::timeout(Dur::from_secs(2), upload_fut)
+        .await
+        .expect("harness slow upload must abort immediately on restore")
+        .unwrap();
+    assert_eq!(up_status, 503, "{up_body}");
+    assert_eq!(up_body["code"], "maintenance", "{up_body}");
+    drop(tx);
+
+    assert_eq!(row_counts(&st).await.2, 0);
+    let leftover: Vec<_> = std::fs::read_dir(&files_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with(".upload-") || name.starts_with("harn-")
+        })
+        .collect();
+    assert!(leftover.is_empty(), "temp/orphan files leaked: {leftover:?}");
+}

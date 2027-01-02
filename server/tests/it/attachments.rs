@@ -750,3 +750,324 @@ async fn p2_1_quota_admin_and_validation() {
         .unwrap();
     assert!(info.get("storage_quota_mb").is_none());
 }
+
+fn multipart_chunk_stream(
+    rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+) -> reqwest::Body {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    reqwest::Body::wrap_stream(stream)
+}
+
+#[tokio::test]
+async fn m2_h07_concurrent_uploads_across_owner_and_bot_enforce_hard_quota_and_replay() {
+    let (_guard, base, state) = spawn_named_state(&format!("chat_t_m2_quota_{}", uniq())).await;
+    let admin = register(&base, &format!("m2ad_{}", uniq())).await;
+    let owner = register(&base, &format!("m2ow_{}", uniq())).await;
+    let owner_id = uuid::Uuid::parse_str(&owner.id).unwrap();
+    let c = http();
+
+    assert_eq!(
+        c.put(format!("{base}/v1/admin/settings"))
+            .header("authorization", authz(&admin.access))
+            .json(&json!({ "storage_quota_mb": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let bot_name = format!("m2bot_{}", uniq());
+    let bot: Value = c
+        .post(format!("{base}/v1/bots"))
+        .header("authorization", authz(&owner.access))
+        .json(&json!({ "username": bot_name, "webhook_url": "http://127.0.0.1:9/hook" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_id = bot["id"].as_str().unwrap().to_string();
+    let tok_resp: Value = c
+        .post(format!("{base}/v1/bots/{bot_id}/tokens"))
+        .header("authorization", authz(&owner.access))
+        .json(&json!({ "name": "t1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_token = tok_resp["tokens"][0]["token"].as_str().unwrap().to_string();
+    let group = mk_group(&base, &owner, std::slice::from_ref(&bot_id)).await;
+
+    // 6 concurrent 400 KiB uploads across /v1/files (owner) and /v1/bot/files (bot) -> max 2 fit in 1 MiB.
+    let chunk = vec![0x5Au8; 400 * 1024];
+    let mut keys = Vec::new();
+    let mut futs = Vec::new();
+    for i in 0..6 {
+        let key = uuid::Uuid::new_v4().to_string();
+        keys.push((i % 2 == 0, key.clone()));
+        let base = base.clone();
+        let group = group.clone();
+        let token = if i % 2 == 0 {
+            owner.access.clone()
+        } else {
+            bot_token.clone()
+        };
+        let path = if i % 2 == 0 { "/v1/files" } else { "/v1/bot/files" };
+        let body = chunk.clone();
+        futs.push(async move {
+            let form = reqwest::multipart::Form::new()
+                .text("conversation_id", group)
+                .text("client_upload_id", key)
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(body)
+                        .file_name("q.bin")
+                        .mime_str("application/octet-stream")
+                        .unwrap(),
+                );
+            let r = http()
+                .post(format!("{base}{path}"))
+                .header("authorization", authz(&token))
+                .multipart(form)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let val: Value = r.json().await.unwrap_or(Value::Null);
+            (i, status, val)
+        });
+    }
+    let results = futures_util::future::join_all(futs).await;
+    let ok_items: Vec<_> = results.iter().filter(|(_, s, _)| *s == 200).collect();
+    let rejected: Vec<_> = results.iter().filter(|(_, s, _)| *s == 413).collect();
+    assert_eq!(ok_items.len(), 2, "expected exactly 2 x 400 KiB uploads to succeed: {results:?}");
+    assert_eq!(rejected.len(), 4, "expected 4 uploads rejected with 413: {results:?}");
+    let used = chat_server::domain::storage_used(&state.pool, owner_id)
+        .await
+        .unwrap();
+    assert_eq!(used, 2 * 400 * 1024);
+
+    // client_upload_id replay still succeeds when remaining quota (< 400 KiB) cannot fit a new upload.
+    let (first_idx, _, first_val) = ok_items[0];
+    let (is_owner, ref replay_key) = keys[*first_idx];
+    let replay_token = if is_owner { &owner.access } else { &bot_token };
+    let replay_path = if is_owner { "/v1/files" } else { "/v1/bot/files" };
+    let replay_resp = c
+        .post(format!("{base}{replay_path}"))
+        .header("authorization", authz(replay_token))
+        .multipart(
+            reqwest::multipart::Form::new()
+                .text("conversation_id", group.clone())
+                .text("client_upload_id", replay_key.clone())
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(chunk.clone())
+                        .file_name("q.bin")
+                        .mime_str("application/octet-stream")
+                        .unwrap(),
+                ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), 200);
+    assert_eq!(replay_resp.json::<Value>().await.unwrap()["id"], first_val["id"]);
+
+    // acp_attachments also counts toward the same owner quota pool and blocks another 200 KiB upload.
+    sqlx::query(
+        "INSERT INTO acp_attachments (id, user_id, file_name, mime, size, storage_path)
+         VALUES ($1, $2, 'acp.bin', 'application/octet-stream', $3, $4)",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(owner_id)
+    .bind(150_i64 * 1024)
+    .bind(format!("acp-{}", uuid::Uuid::new_v4()))
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (st_after_acp, _) = upload_att(
+        &base,
+        &group,
+        &owner.access,
+        "over.bin",
+        "application/octet-stream",
+        vec![1u8; 200 * 1024],
+    )
+    .await;
+    assert_eq!(st_after_acp, 413);
+}
+
+#[tokio::test]
+async fn m2_h07_over_quota_returns_413_even_if_quota_disabled_mid_upload() {
+    let (_guard, base, _state) = spawn_named_state(&format!("chat_t_m2_midq_{}", uniq())).await;
+    let admin = register(&base, &format!("mqad_{}", uniq())).await;
+    let user = register(&base, &format!("mqu_{}", uniq())).await;
+    let conv = self_conv(&base, &user).await["id"].as_str().unwrap().to_string();
+    let c = http();
+
+    assert_eq!(
+        c.put(format!("{base}/v1/admin/settings"))
+            .header("authorization", authz(&admin.access))
+            .json(&json!({ "storage_quota_mb": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let boundary = "----M2OverQuotaBoundary";
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+    let upload_fut = tokio::spawn({
+        let base = base.clone();
+        let tok = user.access.clone();
+        let boundary = boundary.to_string();
+        async move {
+            let r = http()
+                .post(format!("{base}/v1/files"))
+                .header("authorization", authz(&tok))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(multipart_chunk_stream(rx))
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            (status, body)
+        }
+    });
+
+    // Send conversation_id + 1.1 MiB file body so read_upload_for_state marks over_quota = true.
+    let mut head = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"conversation_id\"\r\n\r\n{conv}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    head.extend(std::iter::repeat_n(0x41u8, 1_100_000));
+    tx.send(Ok(head)).await.unwrap();
+
+    // Let the server stream the >1 MiB chunk, then disable storage quota mid-upload.
+    tokio::time::sleep(Dur::from_millis(120)).await;
+    assert_eq!(
+        c.put(format!("{base}/v1/admin/settings"))
+            .header("authorization", authz(&admin.access))
+            .json(&json!({ "storage_quota_mb": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    tx.send(Ok(format!("\r\n--{boundary}--\r\n").into_bytes()))
+        .await
+        .unwrap();
+    drop(tx);
+
+    let (status, body) = upload_fut.await.unwrap();
+    assert_eq!(
+        status, 413,
+        "over_quota must return 413 even after quota disabled mid-upload, not 400 missing file: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("存储空间已满"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn m2_c01_slow_upload_aborts_immediately_on_restore() {
+    let (_db, base, _st, files_dir) = spawn_backup_env("m2_c01_file").await;
+    let admin = register(&base, &format!("c01f_{}", uniq())).await;
+    let conv = self_conv(&base, &admin).await["id"].as_str().unwrap().to_string();
+
+    let bk_name = create_and_wait_backup(&base, &admin.access).await;
+    let bk_bytes = download_backup(&base, &admin.access, &bk_name).await;
+
+    let boundary = "----M2C01SlowUpload";
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    let upload_fut = tokio::spawn({
+        let base = base.clone();
+        let tok = admin.access.clone();
+        let boundary = boundary.to_string();
+        async move {
+            let r = http()
+                .post(format!("{base}/v1/files"))
+                .header("authorization", authz(&tok))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(multipart_chunk_stream(rx))
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            (status, body)
+        }
+    });
+
+    let mut partial = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"conversation_id\"\r\n\r\n{conv}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"slow.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    partial.extend(std::iter::repeat_n(0x42u8, 64 * 1024));
+    tx.send(Ok(partial)).await.unwrap();
+
+    // Wait until .upload-*.part appears on disk so we know read_upload_for_state is actively blocked on field.chunk().
+    tokio::time::timeout(Dur::from_secs(3), async {
+        loop {
+            let has_part = std::fs::read_dir(&files_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with(".upload-"));
+            if has_part {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("slow upload did not create .upload-*.part temp file");
+
+    // Trigger real restore while the upload body stream stays open.
+    let started = std::time::Instant::now();
+    let restore_resp = restore_upload(&base, &admin.access, bk_bytes, Some("RESTORE")).await;
+    assert_eq!(restore_resp.status().as_u16(), 200);
+    assert!(
+        started.elapsed() < Dur::from_secs(3),
+        "restore blocked on slow upload: {:?}",
+        started.elapsed()
+    );
+
+    let (up_status, up_body) = tokio::time::timeout(Dur::from_secs(2), upload_fut)
+        .await
+        .expect("slow upload must abort immediately on restore")
+        .unwrap();
+    assert_eq!(up_status, 503, "{up_body}");
+    assert_eq!(up_body["code"], "maintenance", "{up_body}");
+    drop(tx);
+
+    let leftover_parts: Vec<_> = std::fs::read_dir(&files_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".upload-"))
+        .collect();
+    assert!(leftover_parts.is_empty(), "temp upload files leaked: {leftover_parts:?}");
+}
