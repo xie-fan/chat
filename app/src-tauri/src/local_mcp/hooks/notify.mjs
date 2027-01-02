@@ -25,6 +25,19 @@ function allocateStableEventId() {
   return "hk-" + rand;
 }
 
+function warnHookDelivery(message) {
+  try {
+    const line = `[chat-hook] ${message}\n`;
+    if (typeof writeSync === "function") {
+      writeSync(2, line);
+    } else {
+      globalThis.process?.stderr?.write?.(line);
+    }
+  } catch {
+    // Diagnostic logging must never interrupt the hook.
+  }
+}
+
 async function notify(harness, kind, payload, event = "") {
   const env = globalThis.process?.env;
   const managedExec = env?.CHAT_PA_MANAGED_EXEC === "1";
@@ -53,34 +66,61 @@ async function notify(harness, kind, payload, event = "") {
   }
   const serialized = JSON.stringify(bodyObj);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3000);
+  let port;
+  let local_secret;
+  const configController = new AbortController();
+  const configTimer = setTimeout(() => configController.abort(), 500);
   try {
-    const { port, local_secret } = JSON.parse(await readConfig(controller.signal));
-    if (!Number.isInteger(port) || port < 1 || port > 65535 || !local_secret) return;
-    const url = new URL("http://127.0.0.1:" + port + "/hook/notify");
-    if (harness) url.searchParams.set("harness", harness);
-    if (kind) url.searchParams.set("kind", kind);
-    if (event) url.searchParams.set("event", event);
-    // 首次上报前已分配稳定 event_id，遇到瞬时网络/5xx 故障重试时复用完全相同的 body 与 event_id。
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const response = await fetch(url, {
-          method: "POST",
-          redirect: "error",
-          headers: { Authorization: "Bearer " + local_secret, "Content-Type": "application/json" },
-          body: serialized,
-          signal: controller.signal,
-        });
-        await response?.body?.cancel?.();
-        if (!response || response.ok || typeof response.status !== "number" || response.status < 500) return;
-      } catch {
-        if (controller.signal.aborted || attempt === 1) return;
-      }
+    const rawConfig = await readConfig(configController.signal);
+    const parsed = JSON.parse(rawConfig);
+    port = parsed?.port;
+    local_secret = parsed?.local_secret;
+  } catch (err) {
+    if (configController.signal.aborted || err?.name === "AbortError") {
+      warnHookDelivery("notify failed: AbortError config read timeout after 500ms");
     }
-  } catch {
     // A missing config or offline desktop must not interrupt the harness.
+    return;
   } finally {
-    clearTimeout(timer);
+    clearTimeout(configTimer);
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || !local_secret) return;
+
+  const url = new URL("http://127.0.0.1:" + port + "/hook/notify");
+  if (harness) url.searchParams.set("harness", harness);
+  if (kind) url.searchParams.set("kind", kind);
+  if (event) url.searchParams.set("event", event);
+
+  // 首次上报前已分配稳定 event_id，遇到瞬时网络/5xx 故障重试时复用完全相同的 body 与 event_id。
+  let finalFailure = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const attemptController = new AbortController();
+    const attemptTimer = setTimeout(() => attemptController.abort(), 4000);
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        redirect: "error",
+        headers: { Authorization: "Bearer " + local_secret, "Content-Type": "application/json" },
+        body: serialized,
+        signal: attemptController.signal,
+      });
+      await response?.body?.cancel?.();
+      if (!response || response.ok || typeof response.status !== "number" || response.status < 500) return;
+      finalFailure = { type: "http_5xx", status: response.status };
+    } catch (err) {
+      if (attemptController.signal.aborted || err?.name === "AbortError") {
+        finalFailure = { type: "timeout" };
+      } else {
+        finalFailure = null;
+        if (attempt === 1) return;
+      }
+    } finally {
+      clearTimeout(attemptTimer);
+    }
+  }
+  if (finalFailure?.type === "timeout") {
+    warnHookDelivery("notify failed: AbortError timeout after 4000ms");
+  } else if (finalFailure?.type === "http_5xx") {
+    warnHookDelivery(`notify failed: server HTTP ${finalFailure.status}`);
   }
 }

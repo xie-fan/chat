@@ -2723,3 +2723,358 @@ async fn local_mcp_set_account_corrupted_config_syncs_acp_and_queries_paired_hos
     .unwrap();
     assert_eq!(view["binding"]["host_id"], json!(host_id));
 }
+
+#[tokio::test]
+async fn hook_notify_runs_discovery_concurrently_and_bounds_slow_discovery_and_remote_timeout() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let calls = Calls::default();
+    let remote_delay_ms = Arc::new(AtomicU64::new(300));
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = format!("http://{}", server.local_addr().unwrap());
+    let api = Router::new()
+        .route(
+            "/v1/harness/client/notify",
+            post({
+                let calls = calls.clone();
+                let remote_delay_ms = remote_delay_ms.clone();
+                move |Json(body): Json<Value>| {
+                    let calls = calls.clone();
+                    let remote_delay_ms = remote_delay_ms.clone();
+                    async move {
+                        let d = remote_delay_ms.load(Ordering::Relaxed);
+                        if d > 0 {
+                            tokio::time::sleep(Duration::from_millis(d)).await;
+                        }
+                        calls.lock().unwrap().push(("notify".into(), body.clone()));
+                        Json(json!({"skipped": false, "received": body}))
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(server, api).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalMcp::new(dir.path().join("mcp.json")).unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let user_id = Uuid::new_v4();
+    {
+        let mut rt = state.inner.lock().unwrap();
+        let account = Account {
+            server_url: remote,
+            user_id,
+        };
+        rt.config.port = port;
+        rt.config.bindings.insert(
+            account.key(),
+            AccountMachineBinding {
+                machine_id: Uuid::new_v4(),
+                machine_name: "PC".into(),
+                machine_token: "ch_harn_machine".into(),
+                enabled: true,
+                auto_away_on_lock: true,
+                auto_present_on_focus: true,
+                host_id: None,
+            },
+        );
+        rt.active = Some(account);
+    }
+    let router = http::router(state.clone());
+    tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    let base = format!("http://127.0.0.1:{port}");
+
+    // 1. Slow discovery (1500ms) is bounded at 500ms and runs concurrently with remote notify (300ms):
+    //    /hook/notify must complete remote delivery in < 1000ms rather than 1800ms.
+    http::set_test_discovery_delay(user_id, Some(Duration::from_millis(1500)));
+    let started = Instant::now();
+    let res = post_hook(
+        &state,
+        &base,
+        "?harness=Codex&kind=done",
+        json!({"project":"slow-disc","last_assistant_message":"ok"}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(res["received"]["project"], "slow-disc");
+    assert!(
+        elapsed < Duration::from_millis(1100),
+        "slow discovery must be bounded at 500ms concurrently with notify, elapsed={elapsed:?}"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    // 2. recent_mcp_done dedup runs BEFORE discovery: even with 1500ms discovery delay,
+    //    matching recent_mcp_done returns immediately without waiting for discovery.
+    {
+        let mut rt = state.inner.lock().unwrap();
+        rt.record_mcp_done("codex".into(), "dedup-proj".into());
+    }
+    let dedup_started = Instant::now();
+    let dedup_res = post_hook(
+        &state,
+        &base,
+        "?harness=Codex&kind=done",
+        json!({"project":"dedup-proj"}),
+    )
+    .await;
+    assert_eq!(dedup_res, json!({"skipped":true,"reason":"recent_mcp_notify"}));
+    assert!(
+        dedup_started.elapsed() < Duration::from_millis(250),
+        "recent_mcp_done dedup must happen before discovery"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    // 3. Hanging remote server (> 2800ms) must trigger send()'s 2800ms timeout and return 502
+    //    strictly before notify.mjs's 4000ms per-attempt AbortController timeout.
+    http::set_test_discovery_delay(user_id, None);
+    remote_delay_ms.store(4500, Ordering::Relaxed);
+    let timeout_started = Instant::now();
+    let timeout_res = request(&state, &format!("{base}/hook/notify?harness=Codex&kind=done"))
+        .json(&json!({"project":"slow-remote","last_assistant_message":"wait"}))
+        .send()
+        .await
+        .unwrap();
+    let timeout_elapsed = timeout_started.elapsed();
+    assert_eq!(timeout_res.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        timeout_elapsed >= Duration::from_millis(2500)
+            && timeout_elapsed < Duration::from_millis(3700),
+        "send() timeout should fire near 2800ms (< 4000ms), elapsed={timeout_elapsed:?}"
+    );
+}
+
+async fn run_node_output(
+    dir: &Path,
+    args: &[&str],
+    stdin: &str,
+    timeout: Duration,
+) -> (std::process::ExitStatus, String, String) {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = tokio::process::Command::new("node")
+        .current_dir(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    (
+        output.status,
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn notify_mjs_separates_budgets_retries_and_distinguishes_timeout_vs_5xx_on_stderr() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let config = dir.path().join("config");
+    hooks::change(&config, &home, "antigravity", true).unwrap();
+
+    // Syntax check both raw notify.mjs and generated chat-hook-notify.mjs.
+    let notify_mjs = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/local_mcp/hooks/notify.mjs");
+    let (status, _, stderr) = run_node_output(
+        dir.path(),
+        &["--check", notify_mjs.to_str().unwrap()],
+        "",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(status.success(), "{stderr}");
+
+    let helper = config.join("chat-hook-notify.mjs");
+    let (status, _, stderr) = run_node_output(
+        dir.path(),
+        &["--check", helper.to_str().unwrap()],
+        "",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(status.success(), "{stderr}");
+
+    let helper_args = [
+        helper.to_str().unwrap(),
+        "--harness",
+        "Antigravity",
+        "--kind",
+        "done",
+        "--antigravity",
+    ];
+    let payload = json!({"cwd":"C:\\repo\\app","last_assistant_message":"ok"}).to_string();
+
+    // 1. Missing local-mcp.json: silent, exit 0, stdout "{}\n".
+    let (status, stdout, stderr) =
+        run_node_output(dir.path(), &helper_args, &payload, Duration::from_secs(5)).await;
+    assert!(status.success());
+    assert_eq!(stdout, "{}\n");
+    assert!(stderr.is_empty(), "missing config must be silent: {stderr}");
+
+    // 2. ECONNREFUSED (closed port): silent, exit 0, stdout "{}\n".
+    let closed_socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_socket.local_addr().unwrap().port();
+    drop(closed_socket);
+    let cfg = Config {
+        port: closed_port,
+        local_secret: "secret_123456789012345678901234567890".into(),
+        bindings: HashMap::new(),
+    };
+    cfg.save(&config.join("local-mcp.json")).unwrap();
+    let (status, stdout, stderr) =
+        run_node_output(dir.path(), &helper_args, &payload, Duration::from_secs(5)).await;
+    assert!(status.success());
+    assert_eq!(stdout, "{}\n");
+    assert!(stderr.is_empty(), "ECONNREFUSED must be silent: {stderr}");
+
+    // 3. HTTP 502 on both attempts: exit 0, stdout "{}\n", concise 5xx stderr warning (not timeout).
+    let attempt_counter = Arc::new(AtomicUsize::new(0));
+    let seen_event_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mode = Arc::new(Mutex::new("always_502"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    let app = Router::new().route(
+        "/hook/notify",
+        post({
+            let attempt_counter = attempt_counter.clone();
+            let seen_event_ids = seen_event_ids.clone();
+            let mode = mode.clone();
+            move |Json(body): Json<Value>| {
+                let attempt_counter = attempt_counter.clone();
+                let seen_event_ids = seen_event_ids.clone();
+                let mode = mode.clone();
+                async move {
+                    let n = attempt_counter.fetch_add(1, Ordering::SeqCst);
+                    if let Some(eid) = body["event_id"].as_str() {
+                        seen_event_ids.lock().unwrap().push(eid.to_owned());
+                    }
+                    let cur_mode = *mode.lock().unwrap();
+                    match cur_mode {
+                        "always_502" => (StatusCode::BAD_GATEWAY, Json(json!({"error":"502"}))),
+                        "503_then_200" => {
+                            if n == 0 {
+                                (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"503"})))
+                            } else {
+                                (StatusCode::OK, Json(json!({"ok":true})))
+                            }
+                        }
+                        "hang1_then_200" => {
+                            if n == 0 {
+                                tokio::time::sleep(Duration::from_millis(4500)).await;
+                            }
+                            (StatusCode::OK, Json(json!({"ok":true})))
+                        }
+                        _ => (StatusCode::OK, Json(json!({"ok":true}))),
+                    }
+                }
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = Config {
+        port: mock_port,
+        local_secret: "secret_123456789012345678901234567890".into(),
+        bindings: HashMap::new(),
+    };
+    cfg.save(&config.join("local-mcp.json")).unwrap();
+
+    let (status, stdout, stderr) =
+        run_node_output(dir.path(), &helper_args, &payload, Duration::from_secs(5)).await;
+    assert!(status.success());
+    assert_eq!(stdout, "{}\n");
+    assert_eq!(attempt_counter.load(Ordering::SeqCst), 2);
+    {
+        let ids = seen_event_ids.lock().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], ids[1]);
+    }
+    assert!(
+        stderr.contains("502") && !stderr.contains("AbortError"),
+        "expected concise 5xx warning, got: {stderr}"
+    );
+
+    // 4. HTTP 503 on attempt 1 -> 200 on attempt 2: silent, exit 0, stdout "{}\n".
+    attempt_counter.store(0, Ordering::SeqCst);
+    seen_event_ids.lock().unwrap().clear();
+    *mode.lock().unwrap() = "503_then_200";
+    let (status, stdout, stderr) =
+        run_node_output(dir.path(), &helper_args, &payload, Duration::from_secs(5)).await;
+    assert!(status.success());
+    assert_eq!(stdout, "{}\n");
+    assert_eq!(attempt_counter.load(Ordering::SeqCst), 2);
+    assert!(stderr.is_empty(), "recovered retry must be silent: {stderr}");
+
+    // 5. Real per-attempt 4000ms AbortController timeout on attempt 1 followed by fresh 4000ms
+    //    budget succeeding on attempt 2.
+    attempt_counter.store(0, Ordering::SeqCst);
+    seen_event_ids.lock().unwrap().clear();
+    *mode.lock().unwrap() = "hang1_then_200";
+    let (status, stdout, stderr) =
+        run_node_output(dir.path(), &helper_args, &payload, Duration::from_secs(12)).await;
+    assert!(status.success());
+    assert_eq!(stdout, "{}\n");
+    assert_eq!(attempt_counter.load(Ordering::SeqCst), 2);
+    {
+        let ids = seen_event_ids.lock().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], ids[1]);
+    }
+    assert!(
+        stderr.is_empty(),
+        "recovered timeout retry must be silent: {stderr}"
+    );
+
+    // 6. Double AbortError timeout emits concise AbortError stderr warning (distinct from 5xx)
+    //    and preserves exit 0 + "{}\n" via deepseek/pi/notify module check.
+    hooks::change(&config, &home, "deepseek", true).unwrap();
+    let timeout_harness = format!(
+        r#"
+        import assert from "node:assert/strict";
+        import fs from "node:fs";
+        const src = fs.readFileSync({notify_path:?}, "utf8");
+        let calls = 0;
+        let lastTimeout = 0;
+        globalThis.fetch = async (_url, init) => {{
+          calls++;
+          assert.ok(init.signal instanceof AbortSignal);
+          throw new DOMException("The operation was aborted", "AbortError");
+        }};
+        const readConfig = async (signal) => {{
+          assert.ok(signal instanceof AbortSignal);
+          return JSON.stringify({{ port: {mock_port}, local_secret: "secret_123456789012345678901234567890" }});
+        }};
+        const notifyFn = new Function("readConfig", src + "\nreturn notify;")(readConfig);
+        await notifyFn("Antigravity", "done", {{ cwd: "/repo/app", last_assistant_message: "hi" }});
+        assert.equal(calls, 2);
+        "#,
+        notify_path = notify_mjs.to_string_lossy(),
+        mock_port = mock_port,
+    );
+    let (status, _stdout, stderr) = run_node_output(
+        dir.path(),
+        &["--input-type=module", "-e", &timeout_harness],
+        "",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(status.success(), "{stderr}");
+    assert!(
+        stderr.contains("AbortError") && !stderr.contains("HTTP 5"),
+        "expected AbortError timeout warning on stderr, got: {stderr}"
+    );
+}

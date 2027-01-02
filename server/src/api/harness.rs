@@ -10,6 +10,7 @@ use std::time::Duration;
 const MAX_TOKENS_PER_USER: i64 = 50;
 const MAX_CONTENT_CHARS: usize = 16_000;
 const MAX_NATIVE_ID_CHARS: usize = 256;
+const MAX_NATIVE_TURN_ID_CHARS: usize = 128;
 const MAX_NATIVE_PATH_CHARS: usize = 512;
 const MAX_NATIVE_WORKSPACE_PATHS: usize = 16;
 const MAX_NATIVE_FULL_TEXT_CHARS: usize = 64_000;
@@ -927,12 +928,13 @@ impl NativeMeta {
             (&mut self.root_conversation_id, "native.root_conversation_id"),
             (&mut self.conversation_id, "native.conversation_id"),
             (&mut self.project_id, "native.project_id"),
-            (&mut self.turn_id, "native.turn_id"),
             (&mut self.event_id, "native.event_id"),
             (&mut self.approval_id, "native.approval_id"),
         ] {
             *slot = clean_native_token(slot.take(), field, MAX_NATIVE_ID_CHARS)?;
         }
+        self.turn_id =
+            clean_native_token(self.turn_id.take(), "native.turn_id", MAX_NATIVE_TURN_ID_CHARS)?;
         self.cwd = clean_native_token(self.cwd.take(), "native.cwd", MAX_NATIVE_PATH_CHARS)?;
         if self.workspace_paths.len() > MAX_NATIVE_WORKSPACE_PATHS {
             return Err(AppError::bad_request(format!(
@@ -1054,7 +1056,14 @@ pub(super) async fn notify(
 
     // 已配对宿主在落库旧机器频道前先裁决是否归属个人 Agent：
     // 命中个人 Agent 时直接登记任务事件或来源提示，绝不再写入旧 harness_messages 或触发旧频道推送。
-    if let Some(host_id) = state.host_id {
+    // 若宿主的授权/令牌/绑定已被撤销（state.host_id == None），但 Hook 携带了可定位受控任务的原生标识，
+    // 仍先尝试仅对已有在途 PA 操作收尾释放或幂等重放，绝不把停用/撤权后仍在途收尾的载荷泄漏到旧频道。
+    let has_pa_locator = normalized_native.as_ref().is_some_and(|n| {
+        n.root_conversation_id.is_some()
+            || n.conversation_id.is_some()
+            || n.managed_task_id.is_some()
+    });
+    if state.host_id.is_some() || has_pa_locator {
         let project_label: String = req.project.trim().chars().take(80).collect();
         let title_label: String = req.title.trim().chars().take(120).collect();
         let harness_label: String = req
@@ -1071,26 +1080,28 @@ pub(super) async fn notify(
         } else {
             req.content.chars().take(MAX_CONTENT_CHARS).collect()
         };
-        let pa_outcome = crate::personal_agent::ingest_harness_notify(
-            &st,
-            crate::personal_agent::HarnessNotifyIn {
-                owner_id: uid,
-                host_id,
-                token_id: id,
-                machine_name: state.name.clone(),
-                send_policy: state.send_policy.clone(),
-                is_present_on_machine: state.present_token_id == Some(state.machine_id),
-                kind: kind.clone(),
-                force: req.options.force,
-                harness_name: harness_label,
-                project_label,
-                title: title_label,
-                content: content_raw,
-                attachment_id: req.attachment_id,
-                native: normalized_native.map(NativeMeta::into_pa_hook_meta),
-            },
-        )
-        .await?;
+        let hook_in = crate::personal_agent::HarnessNotifyIn {
+            owner_id: uid,
+            host_id: state.host_id.unwrap_or_else(Uuid::nil),
+            token_id: id,
+            machine_name: state.name.clone(),
+            send_policy: state.send_policy.clone(),
+            is_present_on_machine: state.present_token_id == Some(state.machine_id),
+            kind: kind.clone(),
+            force: req.options.force,
+            harness_name: harness_label,
+            project_label,
+            title: title_label,
+            content: content_raw,
+            attachment_id: req.attachment_id,
+            native: normalized_native.map(NativeMeta::into_pa_hook_meta),
+        };
+        let pa_outcome = if state.host_id.is_some() {
+            crate::personal_agent::ingest_harness_notify(&st, hook_in).await?
+        } else {
+            crate::personal_agent::try_settle_revoked_pa_hook_without_host_binding(&st, hook_in)
+                .await?
+        };
 
         match pa_outcome {
             crate::personal_agent::HarnessNotifyRouteOutcome::ControlledTask {
@@ -1626,9 +1637,18 @@ mod tests {
             .unwrap()
             .is_none());
 
+        let ok_turn: NativeMeta =
+            serde_json::from_value(json!({"turn_id": "t".repeat(MAX_NATIVE_TURN_ID_CHARS)}))
+                .unwrap();
+        assert_eq!(
+            ok_turn.normalize().unwrap().unwrap().turn_id.as_deref(),
+            Some("t".repeat(MAX_NATIVE_TURN_ID_CHARS).as_str())
+        );
+
         assert!(serde_json::from_value::<NativeMeta>(json!({"text_status": "bogus"})).is_err());
         for bad in [
             json!({"root_conversation_id": "x".repeat(MAX_NATIVE_ID_CHARS + 1)}),
+            json!({"turn_id": "t".repeat(MAX_NATIVE_TURN_ID_CHARS + 1)}),
             json!({"project_id": "bad\nid"}),
             json!({"workspace_paths": (0..=MAX_NATIVE_WORKSPACE_PATHS).map(|i| format!("/r/{i}")).collect::<Vec<_>>()}),
             json!({"full_text": "a".repeat(MAX_NATIVE_FULL_TEXT_CHARS + 1)}),

@@ -555,22 +555,28 @@ async fn dispatch_personal_agent_reminder(
     if s.push_ntfy_base.is_empty() {
         return Ok(());
     }
-    let Some((enabled, preview, topics)) = sqlx::query_as::<_, (bool, bool, Vec<String>)>(
-        "SELECT ps.enabled, ps.preview, array_agg(pd.topic)
-           FROM push_settings ps
-           JOIN push_devices pd ON pd.user_id = ps.user_id
-           JOIN memberships m ON m.user_id = ps.user_id AND m.conversation_id = $2
-          WHERE ps.user_id = $1
-          GROUP BY ps.enabled, ps.preview",
-    )
-    .bind(owner_id)
-    .bind(conv)
-    .fetch_optional(&st.pool)
-    .await?
+    let Some((enabled, preview, mute_forever, muted_until, topics)) =
+        sqlx::query_as::<_, (bool, bool, bool, Option<DateTime<Utc>>, Vec<String>)>(
+            "SELECT ps.enabled, ps.preview,
+                    COALESCE(cp.mute_forever, false), cp.muted_until,
+                    array_agg(pd.topic)
+               FROM push_settings ps
+               JOIN push_devices pd ON pd.user_id = ps.user_id
+               JOIN memberships m ON m.user_id = ps.user_id AND m.conversation_id = $2
+               LEFT JOIN conversation_preferences cp
+                 ON cp.conversation_id = $2 AND cp.user_id = ps.user_id
+              WHERE ps.user_id = $1
+              GROUP BY ps.enabled, ps.preview, cp.mute_forever, cp.muted_until",
+        )
+        .bind(owner_id)
+        .bind(conv)
+        .fetch_optional(&st.pool)
+        .await?
     else {
         return Ok(());
     };
-    if !enabled || topics.is_empty() {
+    let muted = mute_forever || muted_until.is_some_and(|t| t > Utc::now());
+    if !enabled || muted || topics.is_empty() {
         return Ok(());
     }
     // 记入 push_last，用户在任意端读过该私聊后通过同一 sequence_id 清掉通知。

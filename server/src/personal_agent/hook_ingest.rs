@@ -37,6 +37,46 @@ const EVENT_ROW_SELECT: &str =
             artifacts_json, payload_json, content_hash, input_id,
             reply_message_id, occurred_at, created_at
        FROM agent_events";
+const MAX_NATIVE_TURN_ID_CHARS: usize = 128;
+
+fn validate_hook_native_meta(native: &HookNativeMeta) -> AppResult<()> {
+    if native
+        .turn_id
+        .as_deref()
+        .is_some_and(|t| t.chars().count() > MAX_NATIVE_TURN_ID_CHARS)
+    {
+        return Err(AppError::bad_request(format!(
+            "native.turn_id 不能超过 {MAX_NATIVE_TURN_ID_CHARS} 字符"
+        )));
+    }
+    Ok(())
+}
+
+fn empty_snapshot_row() -> SnapshotRow {
+    SnapshotRow {
+        local_tools_enabled: false,
+        approval_mode: String::new(),
+        default_harness: String::new(),
+        harnesses_json: json!([]),
+        projects_json: json!([]),
+        capabilities_json: json!({}),
+    }
+}
+
+fn settled_after_revoke_decision() -> DeviceNotifyDecision {
+    DeviceNotifyDecision {
+        silent: true,
+        reason: "settled_after_revoke",
+        defer_reminder_on_away: false,
+    }
+}
+
+fn is_settled_after_revoke_event(ev: &EventRow) -> bool {
+    ev.payload_json
+        .get("settled_after_revoke")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct HookNativeMeta {
@@ -1186,6 +1226,25 @@ async fn find_terminal_event_for_op_in_tx(
         .await?)
 }
 
+async fn find_latest_event_for_op_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: Uuid,
+    op_id: Uuid,
+) -> AppResult<Option<EventRow>> {
+    let sql = format!(
+        "{EVENT_ROW_SELECT}
+          WHERE task_id = $1 AND operation_id = $2
+          ORDER BY created_at DESC
+          LIMIT 1
+          FOR UPDATE"
+    );
+    Ok(sqlx::query_as::<_, EventRow>(&sql)
+        .bind(task_id)
+        .bind(op_id)
+        .fetch_optional(&mut **tx)
+        .await?)
+}
+
 async fn select_active_work_op_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     task_id: Uuid,
@@ -1265,6 +1324,9 @@ async fn merge_or_replay_event_in_tx(
                 .await?;
                 newly_added_artifact = true;
                 json!([att.to_artifact_json()])
+            } else if is_settled_after_revoke_event(&existing) {
+                ensure_unreferenced_machine_attachment_in_tx(tx, ctx, aid).await?;
+                json!([])
             } else {
                 ensure_unreferenced_machine_attachment_in_tx(tx, ctx, aid).await?;
                 return Err(AppError::conflict("同一事件标识重复提交但附件不一致"));
@@ -1480,6 +1542,107 @@ async fn backfill_task_native_project_in_tx(
     Ok(())
 }
 
+async fn find_existing_task_for_revoked_with_host_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    host_id: Uuid,
+    exec: &str,
+    valid_root_id: Option<&str>,
+    native: &HookNativeMeta,
+) -> AppResult<Option<ExistingTaskRow>> {
+    if let Some(rid) = valid_root_id {
+        let row = sqlx::query_as::<_, (Uuid, Option<String>, Option<String>, String)>(
+            "SELECT id, project_id, native_project_id, work_dir
+               FROM agent_tasks
+              WHERE owner_id = $1
+                AND host_id = $2
+                AND executor = $3
+                AND native_session_id = $4
+              FOR UPDATE",
+        )
+        .bind(owner_id)
+        .bind(host_id)
+        .bind(exec)
+        .bind(rid)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some((id, project_id, native_project_id, work_dir)) = row {
+            return Ok(Some(ExistingTaskRow {
+                id,
+                project_id,
+                native_project_id,
+                work_dir,
+            }));
+        }
+    }
+
+    if let Some(mtid) = native.managed_task_id {
+        let row = sqlx::query_as::<_, (Uuid, Option<String>, Option<String>, String)>(
+            "SELECT id, project_id, native_project_id, work_dir
+               FROM agent_tasks
+              WHERE id = $1
+                AND owner_id = $2
+                AND host_id = $3
+                AND executor = $4
+                AND ($5::text IS NULL OR native_session_id IS NULL OR native_session_id = $5)
+              FOR UPDATE",
+        )
+        .bind(mtid)
+        .bind(owner_id)
+        .bind(host_id)
+        .bind(exec)
+        .bind(valid_root_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some((id, project_id, native_project_id, work_dir)) = row {
+            return Ok(Some(ExistingTaskRow {
+                id,
+                project_id,
+                native_project_id,
+                work_dir,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+async fn task_has_active_work_op_or_event_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    host_id: Uuid,
+    task_id: Uuid,
+    external_event_id: &str,
+    native_dedup_key: Option<&str>,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM agent_operations o
+              WHERE o.task_id = $1
+                AND o.owner_id = $2
+                AND o.kind IN ('create', 'append')
+                AND o.status IN ('running', 'waiting')
+                AND o.receipt_at IS NOT NULL
+         ) OR EXISTS (
+             SELECT 1 FROM agent_events e
+              WHERE e.host_id = $3
+                AND e.task_id = $1
+                AND e.external_event_id = $4
+         ) OR ($5::text IS NOT NULL AND EXISTS (
+             SELECT 1 FROM agent_events e
+              WHERE e.task_id = $1
+                AND e.native_dedup_key = $5
+         ))",
+    )
+    .bind(task_id)
+    .bind(owner_id)
+    .bind(host_id)
+    .bind(external_event_id)
+    .bind(native_dedup_key)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 // ---------- Per-Route Handlers ----------
 
 #[allow(clippy::too_many_arguments)]
@@ -1491,8 +1654,9 @@ async fn handle_revoked_existing_task_notify(
     ev: &PreparedHookEvent,
     attachment_id: Option<Uuid>,
     native_turn_id: Option<String>,
+    managed_op_id: Option<Uuid>,
 ) -> AppResult<HarnessNotifyRouteOutcome> {
-    // 停用/撤权前已登记的同一事件重放：严格校验附件并保持幂等，不重复写入旧频道。
+    // 停用/撤权前已登记或已撤权收尾的同一事件重放：严格校验附件并保持幂等，不重复写入旧频道。
     if let Some((kept, _)) = try_replay_or_merge_existing_event_in_tx(
         st,
         &mut tx,
@@ -1505,68 +1669,160 @@ async fn handle_revoked_existing_task_notify(
     .await?
     {
         tx.commit().await?;
-        return Ok(controlled_task_duplicate(
-            task.id,
-            ev,
-            kept.id,
-            kept.operation_id,
-        ));
+        let decision = if is_settled_after_revoke_event(&kept) {
+            settled_after_revoke_decision()
+        } else {
+            ev.notify_decision
+        };
+        return Ok(HarnessNotifyRouteOutcome::ControlledTask {
+            task_id: task.id,
+            event_id: kept.id,
+            operation_id: kept.operation_id,
+            duplicate: true,
+            created_task: false,
+            notify_decision: decision,
+        });
     }
 
-    // 已有真实在途的已接单操作：只做收尾释放并通知宿主清理，不把停用/撤权后的外部内容送给主模型。
-    if !ev.is_child_session && matches!(ev.event_kind, "completed" | "failed" | "canceled") {
-        if let Some(op_id) = select_active_work_op_in_tx(&mut tx, task.id, ctx.owner_id).await? {
-            if let Some(aid) = attachment_id {
-                ensure_unreferenced_machine_attachment_in_tx(&mut tx, ctx, aid).await?;
+    let is_closing = !ev.is_child_session && matches!(ev.event_kind, "completed" | "failed" | "canceled");
+    let settle_op_id = if let Some(mid) = managed_op_id {
+        let op_row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>)>(
+            "SELECT status, receipt_at
+               FROM agent_operations
+              WHERE id = $1 AND task_id = $2 AND owner_id = $3
+                AND kind IN ('create', 'append')
+              FOR UPDATE",
+        )
+        .bind(mid)
+        .bind(task.id)
+        .bind(ctx.owner_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match op_row {
+            None => {
+                return Err(AppError::conflict("managed_op_id 不属于目标任务或不存在"));
             }
-            let settle_req = HostTaskEventIn {
-                task_id: task.id,
-                operation_id: Some(op_id),
-                external_event_id: ev.external_event_id.clone(),
-                kind: ev.event_kind.to_string(),
-                native_session_id: ev.valid_root_id.clone(),
-                native_turn_id,
-                summary: "在途操作已在停用或撤权后收尾释放".to_string(),
-                content: String::new(),
-                artifacts: json!([]),
-                payload: json!({
-                    "source": "hook",
-                    "executor": ev.executor,
-                    "settled_after_revoke": true,
-                }),
-                occurred_at: Some(Utc::now()),
-            };
-            let (ingested, _) = ingest_host_task_event_in_tx(
-                st,
-                &mut tx,
-                ctx.owner_id,
-                ctx.dm_id,
-                ctx.host_id,
-                ctx.pa_enabled,
-                ctx.owner_disabled,
-                ctx.agent_disabled,
-                settle_req,
-                false,
-            )
-            .await?;
-            tx.commit().await?;
-            if !ingested.duplicate {
-                if !detail::emit_task_updated(st, ctx.owner_id, ctx.dm_id, task.id, Some(op_id))
-                    .await
-                {
-                    api::notify(st, &[ctx.owner_id], "personal_agent");
-                }
-                dispatcher::notify_host_operation_settled(
-                    st,
-                    ctx.host_id,
-                    task.id,
-                    op_id,
-                    ev.event_kind,
-                    None,
-                );
+            Some((status, _)) if is_terminal_status(&status) => {
+                let existing_ev = if is_closing {
+                    find_terminal_event_for_op_in_tx(&mut tx, task.id, mid).await?
+                } else {
+                    find_latest_event_for_op_in_tx(&mut tx, task.id, mid).await?
+                };
+                let (ev_id, decision) = if let Some(ex) = existing_ev {
+                    if let Some(aid) = attachment_id {
+                        if !attachment_already_in_event_in_tx(
+                            &mut tx,
+                            &ex,
+                            aid,
+                            ctx.dm_id,
+                            ctx.owner_id,
+                            ctx.agent_user_id,
+                        )
+                        .await?
+                        {
+                            ensure_unreferenced_machine_attachment_in_tx(&mut tx, ctx, aid).await?;
+                            if !is_settled_after_revoke_event(&ex) {
+                                return Err(AppError::conflict("同一事件标识重复提交但附件不一致"));
+                            }
+                        }
+                    }
+                    let d = if is_settled_after_revoke_event(&ex) {
+                        settled_after_revoke_decision()
+                    } else {
+                        ev.notify_decision
+                    };
+                    (ex.id, d)
+                } else {
+                    if let Some(aid) = attachment_id {
+                        ensure_unreferenced_machine_attachment_in_tx(&mut tx, ctx, aid).await?;
+                    }
+                    (Uuid::nil(), ev.notify_decision)
+                };
+                tx.commit().await?;
+                return Ok(HarnessNotifyRouteOutcome::ControlledTask {
+                    task_id: task.id,
+                    event_id: ev_id,
+                    operation_id: Some(mid),
+                    duplicate: true,
+                    created_task: false,
+                    notify_decision: decision,
+                });
             }
-            return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
+            Some((status, receipt_at))
+                if is_closing
+                    && matches!(status.as_str(), "running" | "waiting")
+                    && receipt_at.is_some() =>
+            {
+                Some(mid)
+            }
+            Some(_) => None,
         }
+    } else if is_closing {
+        select_active_work_op_in_tx(&mut tx, task.id, ctx.owner_id).await?
+    } else {
+        None
+    };
+
+    // 已有真实在途的已接单操作：只做收尾释放并通知宿主清理，不把停用/撤权后的外部内容送给主模型，
+    // 且返回 ControlledTask(settled_after_revoke) 阻止 post-revocation 文本/附件泄漏到旧 harness_messages。
+    if let Some(op_id) = settle_op_id {
+        if let Some(aid) = attachment_id {
+            ensure_unreferenced_machine_attachment_in_tx(&mut tx, ctx, aid).await?;
+        }
+        let settle_req = HostTaskEventIn {
+            task_id: task.id,
+            operation_id: Some(op_id),
+            external_event_id: ev.external_event_id.clone(),
+            kind: ev.event_kind.to_string(),
+            native_session_id: ev.valid_root_id.clone(),
+            native_turn_id,
+            summary: "在途操作已在停用或撤权后收尾释放".to_string(),
+            content: String::new(),
+            artifacts: json!([]),
+            payload: json!({
+                "source": "hook",
+                "executor": ev.executor,
+                "settled_after_revoke": true,
+            }),
+            occurred_at: Some(Utc::now()),
+        };
+        let (ingested, _) = ingest_host_task_event_in_tx(
+            st,
+            &mut tx,
+            ctx.owner_id,
+            ctx.dm_id,
+            ctx.host_id,
+            ctx.pa_enabled,
+            ctx.owner_disabled,
+            ctx.agent_disabled,
+            settle_req,
+            false,
+        )
+        .await?;
+        tx.commit().await?;
+        if !ingested.duplicate {
+            if !detail::emit_task_updated(st, ctx.owner_id, ctx.dm_id, task.id, Some(op_id))
+                .await
+            {
+                api::notify(st, &[ctx.owner_id], "personal_agent");
+            }
+            dispatcher::notify_host_operation_settled(
+                st,
+                ctx.host_id,
+                task.id,
+                op_id,
+                ev.event_kind,
+                None,
+            );
+        }
+        return Ok(HarnessNotifyRouteOutcome::ControlledTask {
+            task_id: task.id,
+            event_id: ingested.event.id,
+            operation_id: ingested.event.operation_id,
+            duplicate: ingested.duplicate,
+            created_task: false,
+            notify_decision: settled_after_revoke_decision(),
+        });
     }
 
     tx.rollback().await?;
@@ -1604,6 +1860,7 @@ async fn handle_existing_task_notify(
                 &ev,
                 req.attachment_id,
                 native.turn_id.clone(),
+                native.managed_op_id,
             )
             .await;
         }
@@ -1643,10 +1900,8 @@ async fn handle_existing_task_notify(
         ));
     }
 
-    // 仅对非重复事件选择归属操作；子会话永不关闭根操作；已终态受控 op 的迟到回报合并原事件、永不误关下一轮。
-    let active_op_id = if ev.is_child_session {
-        None
-    } else if matched_by_managed_create {
+    // 仅对非重复事件选择归属操作；显式指定 managed_op_id 时严禁降级为 None（触发 is_desktop_hook_turn）或串选其他活跃操作。
+    let active_op_id = if matched_by_managed_create {
         native.managed_op_id
     } else if let Some(mid) = native.managed_op_id {
         let op_row = sqlx::query_as::<_, (String, Option<DateTime<Utc>>)>(
@@ -1662,50 +1917,75 @@ async fn handle_existing_task_notify(
         .fetch_optional(&mut *tx)
         .await?;
         match op_row {
-            Some((status, _))
-                if is_terminal_status(&status)
-                    && matches!(ev.event_kind, "completed" | "failed" | "canceled") =>
-            {
-                let existing_ev = find_terminal_event_for_op_in_tx(&mut tx, task.id, mid).await?;
-                let (ev_id, late_posteds) = if let Some(ex) = existing_ev {
-                    let (merged, posteds) = merge_or_replay_event_in_tx(
-                        st,
-                        &mut tx,
-                        ex,
-                        ctx,
-                        &ev,
-                        req.attachment_id,
-                        true,
-                    )
-                    .await?;
-                    (merged.id, posteds)
+            None => {
+                return Err(AppError::conflict("managed_op_id 不属于目标任务或不存在"));
+            }
+            Some((status, _)) if is_terminal_status(&status) => {
+                if matches!(ev.event_kind, "completed" | "failed" | "canceled") {
+                    let existing_ev = find_terminal_event_for_op_in_tx(&mut tx, task.id, mid).await?;
+                    let (ev_id, late_posteds) = if let Some(ex) = existing_ev {
+                        let (merged, posteds) = merge_or_replay_event_in_tx(
+                            st,
+                            &mut tx,
+                            ex,
+                            ctx,
+                            &ev,
+                            req.attachment_id,
+                            true,
+                        )
+                        .await?;
+                        (merged.id, posteds)
+                    } else {
+                        if let Some(aid) = req.attachment_id {
+                            ensure_unreferenced_machine_attachment_in_tx(&mut tx, ctx, aid).await?;
+                            return Err(AppError::conflict("目标操作已终结且无对应事件可附加产物"));
+                        }
+                        (Uuid::nil(), Vec::new())
+                    };
+                    tx.commit().await?;
+                    for p in &late_posteds {
+                        crate::ws::broadcast_posted(st, ctx.dm_id, p).await;
+                    }
+                    if !late_posteds.is_empty() {
+                        if !detail::emit_task_updated(st, ctx.owner_id, ctx.dm_id, task.id, Some(mid))
+                            .await
+                        {
+                            api::notify(st, &[ctx.owner_id], "personal_agent");
+                        }
+                    }
+                    return Ok(controlled_task_duplicate(task.id, &ev, ev_id, Some(mid)));
                 } else {
-                    if let Some(aid) = req.attachment_id {
-                        ensure_unreferenced_machine_attachment_in_tx(&mut tx, ctx, aid).await?;
-                        return Err(AppError::conflict("目标操作已终结且无对应事件可附加产物"));
-                    }
-                    (Uuid::nil(), Vec::new())
-                };
-                tx.commit().await?;
-                for p in &late_posteds {
-                    crate::ws::broadcast_posted(st, ctx.dm_id, p).await;
+                    let existing_ev = find_latest_event_for_op_in_tx(&mut tx, task.id, mid).await?;
+                    let ev_id = if let Some(ex) = existing_ev {
+                        if let Some(aid) = req.attachment_id {
+                            if !attachment_already_in_event_in_tx(
+                                &mut tx,
+                                &ex,
+                                aid,
+                                ctx.dm_id,
+                                ctx.owner_id,
+                                ctx.agent_user_id,
+                            )
+                            .await?
+                            {
+                                ensure_unreferenced_machine_attachment_in_tx(&mut tx, ctx, aid).await?;
+                            }
+                        }
+                        ex.id
+                    } else {
+                        if let Some(aid) = req.attachment_id {
+                            ensure_unreferenced_machine_attachment_in_tx(&mut tx, ctx, aid).await?;
+                        }
+                        Uuid::nil()
+                    };
+                    tx.commit().await?;
+                    return Ok(controlled_task_duplicate(task.id, &ev, ev_id, Some(mid)));
                 }
-                if !late_posteds.is_empty() {
-                    if !detail::emit_task_updated(st, ctx.owner_id, ctx.dm_id, task.id, Some(mid))
-                        .await
-                    {
-                        api::notify(st, &[ctx.owner_id], "personal_agent");
-                    }
-                }
-                return Ok(controlled_task_duplicate(task.id, &ev, ev_id, Some(mid)));
             }
-            Some((status, receipt_at))
-                if matches!(status.as_str(), "running" | "waiting") && receipt_at.is_some() =>
-            {
-                Some(mid)
-            }
-            _ => select_active_work_op_in_tx(&mut tx, task.id, ctx.owner_id).await?,
+            Some(_) => Some(mid),
         }
+    } else if ev.is_child_session {
+        None
     } else {
         select_active_work_op_in_tx(&mut tx, task.id, ctx.owner_id).await?
     };
@@ -1947,6 +2227,7 @@ async fn handle_new_manual_task_notify(
     .execute(&mut *tx)
     .await?;
 
+    validate_hook_native_meta(native)?;
     let event_row_id = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO agent_events
              (owner_id, task_id, operation_id, host_id, external_event_id, kind,
@@ -2266,6 +2547,9 @@ pub async fn ingest_harness_notify(
     st: &SharedState,
     req: HarnessNotifyIn,
 ) -> AppResult<HarnessNotifyRouteOutcome> {
+    let native = req.native.clone().unwrap_or_default();
+    validate_hook_native_meta(&native)?;
+
     let Some(dm_id) =
         sqlx::query_scalar::<_, Uuid>("SELECT dm_id FROM personal_agents WHERE owner_id = $1")
             .bind(req.owner_id)
@@ -2275,13 +2559,23 @@ pub async fn ingest_harness_notify(
         return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
     };
 
-    let native = req.native.clone().unwrap_or_default();
     let executor = canonical_harness_executor(&req.harness_name);
     if executor == Some("antigravity")
         && native.source_runtime.as_deref() == Some("antigravity_cli")
     {
         return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
     }
+
+    let raw_root_id = native
+        .root_conversation_id
+        .as_deref()
+        .or(native.conversation_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let valid_root_id = match (executor, raw_root_id) {
+        (Some(exec), Some(rid)) if is_valid_hook_root_id(exec, rid) => Some(rid.to_string()),
+        _ => None,
+    };
 
     let mut tx = st.pool.begin().await?;
     // 统一锁序：conversations(dm_id) -> personal_agents(owner_id) -> agent_tasks -> agent_operations / agent_events
@@ -2306,20 +2600,54 @@ pub async fn ingest_harness_notify(
         tx.rollback().await?;
         return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
     };
-    if !pa_enabled || owner_disabled || agent_disabled {
+
+    let paired_host =
+        devices::require_paired_host_operator_in_tx(&mut tx, req.owner_id, req.host_id).await;
+    if !pa_enabled || owner_disabled || agent_disabled || paired_host.is_err() {
+        if let Some(exec) = executor {
+            if let Some(task) = find_existing_task_for_revoked_with_host_in_tx(
+                &mut tx,
+                req.owner_id,
+                req.host_id,
+                exec,
+                valid_root_id.as_deref(),
+                &native,
+            )
+            .await?
+            {
+                let root_key = valid_root_id
+                    .clone()
+                    .unwrap_or_else(|| format!("task:{}", task.id));
+                let ev = prepare_hook_event(exec, root_key, valid_root_id, &req, &native);
+                let ctx = ActivePaCtx {
+                    owner_id: req.owner_id,
+                    agent_user_id,
+                    dm_id,
+                    host_id: req.host_id,
+                    token_id: req.token_id,
+                    host_name: String::new(),
+                    snapshot: empty_snapshot_row(),
+                    pa_enabled,
+                    owner_disabled,
+                    agent_disabled,
+                };
+                return handle_revoked_existing_task_notify(
+                    st,
+                    tx,
+                    &ctx,
+                    &task,
+                    &ev,
+                    req.attachment_id,
+                    native.turn_id.clone(),
+                    native.managed_op_id,
+                )
+                .await;
+            }
+        }
         tx.rollback().await?;
         return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
     }
-
-    let host_name =
-        match devices::require_paired_host_operator_in_tx(&mut tx, req.owner_id, req.host_id).await
-        {
-            Ok((_role, name, _gv)) => name,
-            Err(_) => {
-                tx.rollback().await?;
-                return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
-            }
-        };
+    let (_role, host_name, _gv) = paired_host.unwrap();
     let snapshot = load_owner_snapshot_in_tx(&mut tx, req.host_id, req.owner_id).await?;
     let ctx = ActivePaCtx {
         owner_id: req.owner_id,
@@ -2332,17 +2660,6 @@ pub async fn ingest_harness_notify(
         pa_enabled,
         owner_disabled,
         agent_disabled,
-    };
-
-    let raw_root_id = native
-        .root_conversation_id
-        .as_deref()
-        .or(native.conversation_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let valid_root_id = match (executor, raw_root_id) {
-        (Some(exec), Some(rid)) if is_valid_hook_root_id(exec, rid) => Some(rid.to_string()),
-        _ => None,
     };
 
     if let Some(exec) = executor {
@@ -2372,6 +2689,203 @@ pub async fn ingest_harness_notify(
     }
 
     handle_source_only_notice_notify(st, tx, &ctx, &req, &native, executor).await
+}
+
+/// 当 `harness_tokens.host_id` 已清空、宿主授权/令牌已被撤销或 `acp_hosts` 已删除时，
+/// `/v1/harness/client/notify` 的 `state.host_id` 为 `None`；此入口不依赖 `acp_hosts`/`acp_host_grants`/`acp_host_tokens`，
+/// 直接按 `(owner_id, executor, native_session_id)` 或 `(owner_id, managed_task_id)` 匹配存在在途操作或已记录重放事件的 PA 任务，
+/// 以完成停用/撤权后收尾释放与幂等去重，绝不泄漏到旧 `harness_messages`。
+pub(crate) async fn try_settle_revoked_pa_hook_without_host_binding(
+    st: &SharedState,
+    req: HarnessNotifyIn,
+) -> AppResult<HarnessNotifyRouteOutcome> {
+    let native = req.native.clone().unwrap_or_default();
+    validate_hook_native_meta(&native)?;
+
+    let Some(exec) = canonical_harness_executor(&req.harness_name) else {
+        return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
+    };
+    if exec == "antigravity" && native.source_runtime.as_deref() == Some("antigravity_cli") {
+        return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
+    }
+
+    let raw_root_id = native
+        .root_conversation_id
+        .as_deref()
+        .or(native.conversation_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let valid_root_id = raw_root_id
+        .filter(|rid| is_valid_hook_root_id(exec, rid))
+        .map(str::to_string);
+    if valid_root_id.is_none() && native.managed_task_id.is_none() {
+        return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
+    }
+
+    let Some(dm_id) =
+        sqlx::query_scalar::<_, Uuid>("SELECT dm_id FROM personal_agents WHERE owner_id = $1")
+            .bind(req.owner_id)
+            .fetch_optional(&st.pool)
+            .await?
+    else {
+        return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
+    };
+
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE")
+        .bind(dm_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let pa_state = sqlx::query_as::<_, (Uuid, bool, bool, bool)>(
+        "SELECT pa.agent_user_id, pa.enabled,
+                (ou.disabled_at IS NOT NULL), (au.disabled_at IS NOT NULL)
+           FROM personal_agents pa
+           JOIN users ou ON ou.id = pa.owner_id
+           JOIN users au ON au.id = pa.agent_user_id
+          WHERE pa.owner_id = $1
+          FOR UPDATE OF pa",
+    )
+    .bind(req.owner_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((agent_user_id, pa_enabled, owner_disabled, agent_disabled)) = pa_state else {
+        tx.rollback().await?;
+        return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
+    };
+
+    let mut matched: Option<(ExistingTaskRow, Uuid, PreparedHookEvent)> = None;
+
+    if let Some(ref rid) = valid_root_id {
+        let candidate_ev = prepare_hook_event(exec, rid.clone(), Some(rid.clone()), &req, &native);
+        let row = sqlx::query_as::<_, (Uuid, Uuid, Option<String>, Option<String>, String)>(
+            "SELECT t.id, t.host_id, t.project_id, t.native_project_id, t.work_dir
+               FROM agent_tasks t
+              WHERE t.owner_id = $1
+                AND t.executor = $2
+                AND t.native_session_id = $3
+                AND (
+                    EXISTS (
+                        SELECT 1 FROM agent_operations o
+                         WHERE o.task_id = t.id
+                           AND o.owner_id = t.owner_id
+                           AND o.kind IN ('create', 'append')
+                           AND o.status IN ('running', 'waiting')
+                           AND o.receipt_at IS NOT NULL
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM agent_events e
+                         WHERE e.host_id = t.host_id
+                           AND e.task_id = t.id
+                           AND e.external_event_id = $4
+                    )
+                    OR ($5::text IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM agent_events e
+                         WHERE e.task_id = t.id
+                           AND e.native_dedup_key = $5
+                    ))
+                )
+              ORDER BY t.updated_at DESC
+              LIMIT 1
+              FOR UPDATE OF t",
+        )
+        .bind(req.owner_id)
+        .bind(exec)
+        .bind(rid)
+        .bind(&candidate_ev.external_event_id)
+        .bind(&candidate_ev.native_dedup_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((id, task_host_id, project_id, native_project_id, work_dir)) = row {
+            matched = Some((
+                ExistingTaskRow {
+                    id,
+                    project_id,
+                    native_project_id,
+                    work_dir,
+                },
+                task_host_id,
+                candidate_ev,
+            ));
+        }
+    }
+
+    if matched.is_none() {
+        if let Some(mtid) = native.managed_task_id {
+            let row = sqlx::query_as::<_, (Uuid, Uuid, Option<String>, Option<String>, String)>(
+                "SELECT t.id, t.host_id, t.project_id, t.native_project_id, t.work_dir
+                   FROM agent_tasks t
+                  WHERE t.id = $1
+                    AND t.owner_id = $2
+                    AND t.executor = $3
+                    AND ($4::text IS NULL OR t.native_session_id IS NULL OR t.native_session_id = $4)
+                  FOR UPDATE OF t",
+            )
+            .bind(mtid)
+            .bind(req.owner_id)
+            .bind(exec)
+            .bind(&valid_root_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((id, task_host_id, project_id, native_project_id, work_dir)) = row {
+                let root_key = valid_root_id
+                    .clone()
+                    .unwrap_or_else(|| format!("task:{id}"));
+                let candidate_ev =
+                    prepare_hook_event(exec, root_key, valid_root_id.clone(), &req, &native);
+                let eligible = task_has_active_work_op_or_event_in_tx(
+                    &mut tx,
+                    req.owner_id,
+                    task_host_id,
+                    id,
+                    &candidate_ev.external_event_id,
+                    candidate_ev.native_dedup_key.as_deref(),
+                )
+                .await?;
+                if eligible {
+                    matched = Some((
+                        ExistingTaskRow {
+                            id,
+                            project_id,
+                            native_project_id,
+                            work_dir,
+                        },
+                        task_host_id,
+                        candidate_ev,
+                    ));
+                }
+            }
+        }
+    }
+
+    let Some((task, task_host_id, ev)) = matched else {
+        tx.rollback().await?;
+        return Ok(HarnessNotifyRouteOutcome::FallbackLegacy);
+    };
+
+    let ctx = ActivePaCtx {
+        owner_id: req.owner_id,
+        agent_user_id,
+        dm_id,
+        host_id: task_host_id,
+        token_id: req.token_id,
+        host_name: String::new(),
+        snapshot: empty_snapshot_row(),
+        pa_enabled,
+        owner_disabled,
+        agent_disabled,
+    };
+    handle_revoked_existing_task_notify(
+        st,
+        tx,
+        &ctx,
+        &task,
+        &ev,
+        req.attachment_id,
+        native.turn_id.clone(),
+        native.managed_op_id,
+    )
+    .await
 }
 
 #[cfg(test)]
