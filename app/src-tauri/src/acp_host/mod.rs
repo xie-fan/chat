@@ -702,6 +702,34 @@ pub async fn host_compare_and_swap_supervisor_config(
     rt.store.compare_and_swap_config(expected_version, config)
 }
 
+fn prepare_direct_api_models_config(
+    mut cfg: SupervisorLocalConfig,
+    api_base_url: Option<String>,
+    api_key: Option<String>,
+) -> SupervisorLocalConfig {
+    let stored_key = cfg.api_key.trim().to_string();
+    let trimmed_key = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    let mut base_url_changed = false;
+    if let Some(url) = api_base_url {
+        let prev_norm = host_runtime::store::normalize_api_base_url(&cfg.api_base_url);
+        let next_norm = host_runtime::store::normalize_api_base_url(&url);
+        base_url_changed = next_norm != prev_norm;
+        cfg.api_base_url = url;
+    }
+    if base_url_changed {
+        match trimmed_key {
+            None => cfg.api_key.clear(),
+            Some(ref k) if !stored_key.is_empty() && k == &stored_key => cfg.api_key.clear(),
+            Some(k) => cfg.api_key = k,
+        }
+    } else if let Some(k) = trimmed_key {
+        cfg.api_key = k;
+    }
+    cfg
+}
+
 #[tauri::command]
 pub async fn host_list_direct_api_models(
     app: AppHandle,
@@ -711,13 +739,7 @@ pub async fn host_list_direct_api_models(
 ) -> Result<DirectApiModelsResult, String> {
     let rt = state.bind_app(&app);
     rt.verify_desktop_session_access()?;
-    let mut cfg = rt.store.config()?;
-    if let Some(url) = api_base_url {
-        cfg.api_base_url = url;
-    }
-    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
-        cfg.api_key = key;
-    }
+    let cfg = prepare_direct_api_models_config(rt.store.config()?, api_base_url, api_key);
     host_runtime::llm_provider::list_direct_api_models(&cfg).await
 }
 
@@ -1421,5 +1443,115 @@ mod tests {
         assert!(settings.authorized_roots().is_empty());
 
         rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn host_list_direct_api_models_clears_stale_key_when_base_url_changes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = captured.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured_conn = captured_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    captured_conn
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let body = r#"{"data":[{"id":"ollama-llama3"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mock_url = format!("http://{addr}/v1");
+        let stored_cfg = SupervisorLocalConfig {
+            api_base_url: "https://old-provider.example.com/v1".into(),
+            api_key: "sk-old-provider-secret".into(),
+            ..Default::default()
+        };
+
+        // 1. Changing api_base_url without a new api_key clears stored cfg.api_key and sends NO Authorization header
+        let prepared_changed =
+            prepare_direct_api_models_config(stored_cfg.clone(), Some(mock_url.clone()), None);
+        assert!(prepared_changed.api_key.is_empty());
+        let res = host_runtime::llm_provider::list_direct_api_models(&prepared_changed)
+            .await
+            .unwrap();
+        assert_eq!(res.models, vec!["ollama-llama3"]);
+
+        // 2. Blank api_key with changed api_base_url also clears stored cfg.api_key
+        let prepared_blank = prepare_direct_api_models_config(
+            stored_cfg.clone(),
+            Some(mock_url.clone()),
+            Some("   ".into()),
+        );
+        assert!(prepared_blank.api_key.is_empty());
+
+        // 2b. Stale carry-over api_key equal to stored cfg.api_key with changed api_base_url is also cleared
+        let prepared_stale_carry = prepare_direct_api_models_config(
+            stored_cfg.clone(),
+            Some(mock_url.clone()),
+            Some("sk-old-provider-secret".into()),
+        );
+        assert!(prepared_stale_carry.api_key.is_empty());
+        let _ = host_runtime::llm_provider::list_direct_api_models(&prepared_stale_carry)
+            .await
+            .unwrap();
+
+        // 3. Equivalent canonical api_base_url preserves stored cfg.api_key
+        let prepared_equiv = prepare_direct_api_models_config(
+            stored_cfg.clone(),
+            Some("HTTPS://OLD-PROVIDER.EXAMPLE.COM/v1/".into()),
+            None,
+        );
+        assert_eq!(prepared_equiv.api_key, "sk-old-provider-secret");
+
+        // 4. Changing api_base_url WITH an explicit new api_key sends the new key
+        let prepared_new = prepare_direct_api_models_config(
+            stored_cfg,
+            Some(mock_url),
+            Some("sk-explicit-new".into()),
+        );
+        assert_eq!(prepared_new.api_key, "sk-explicit-new");
+        let _ = host_runtime::llm_provider::list_direct_api_models(&prepared_new)
+            .await
+            .unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            !reqs[0].to_ascii_lowercase().contains("authorization:"),
+            "first request must NOT send stale Authorization header: {}",
+            reqs[0]
+        );
+        assert!(
+            !reqs[1].to_ascii_lowercase().contains("authorization:"),
+            "stale carry-over request must NOT send stale Authorization header: {}",
+            reqs[1]
+        );
+        assert!(
+            reqs[2]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-explicit-new"),
+            "explicit new key request must send explicit Authorization header: {}",
+            reqs[2]
+        );
+
+        srv.abort();
     }
 }

@@ -76,24 +76,13 @@ pub fn normalize_dir_display(raw: &str) -> Option<String> {
     }
 }
 
-fn strip_verbatim_drive_prefix(raw: &str) -> &str {
-    for prefix in ["\\\\?\\", "//?/"] {
-        if let Some(rest) = raw.strip_prefix(prefix) {
-            let b = rest.as_bytes();
-            if b.len() >= 3
-                && b[0].is_ascii_alphabetic()
-                && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/')
-            {
-                return rest;
-            }
-        }
-    }
-    raw
+fn strip_verbatim_drive_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    crate::dirs::strip_verbatim_prefix(raw)
 }
 
 fn expand_tilde_for_key(raw: &str, home_dir: Option<&Path>) -> PathBuf {
-    let trimmed = strip_verbatim_drive_prefix(raw.trim());
+    let stripped = strip_verbatim_drive_prefix(raw.trim());
+    let trimmed = stripped.as_ref();
     if trimmed == "~" {
         return home_dir
             .map(Path::to_path_buf)
@@ -135,14 +124,23 @@ fn is_local_canonicalizable_path(path: &Path) -> bool {
 }
 
 fn lexical_dir_key(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    if let Some(rest) = s.strip_prefix("//?/") {
-        let b = rest.as_bytes();
-        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-            s = rest.to_string();
+    let mut s = crate::dirs::strip_verbatim_prefix(raw.trim()).replace('\\', "/");
+    if s.starts_with("//") {
+        let mut collapsed = String::from("//");
+        let mut prev_slash = true;
+        for ch in s[2..].chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    collapsed.push('/');
+                }
+                prev_slash = true;
+            } else {
+                collapsed.push(ch);
+                prev_slash = false;
+            }
         }
-    }
-    if !s.starts_with("//") {
+        s = collapsed;
+    } else {
         let mut collapsed = String::with_capacity(s.len());
         let mut prev_slash = false;
         for ch in s.chars() {
@@ -159,6 +157,9 @@ fn lexical_dir_key(raw: &str) -> String {
         s = collapsed;
     }
     while s.len() > 1 && s.ends_with('/') {
+        if s == "//" {
+            break;
+        }
         let bytes = s.as_bytes();
         if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             break;
@@ -167,7 +168,7 @@ fn lexical_dir_key(raw: &str) -> String {
     }
     let is_windows_drive =
         s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
-    if cfg!(windows) || is_windows_drive {
+    if cfg!(windows) || is_windows_drive || s.starts_with("//") {
         s.to_ascii_lowercase()
     } else {
         s
@@ -814,15 +815,9 @@ pub fn is_within_roots(target: &Path, roots: &[PathBuf]) -> bool {
 }
 
 /// Validates a path that may not exist yet (for `write_file`) BEFORE creating parent dirs:
-/// canonicalizes the nearest existing ancestor and resolves remaining relative components
-/// lexically (rejecting `..` escapes) to ensure the destination stays within `roots`.
-pub fn resolve_nonexistent_path_within_roots(
-    target: &Path,
-    roots: &[PathBuf],
-) -> Result<PathBuf, String> {
-    if roots.is_empty() {
-        return Err("尚未配置已授权目录".into());
-    }
+/// canonicalizes the nearest existing ancestor (rejecting dangling symlinks or symlink tail
+/// components) and resolves remaining relative components lexically (rejecting `..` escapes).
+pub(crate) fn resolve_nonexistent_path(target: &Path) -> Result<PathBuf, String> {
     let abs = if target.is_absolute() {
         target.to_path_buf()
     } else {
@@ -832,15 +827,28 @@ pub fn resolve_nonexistent_path_within_roots(
     };
     let mut existing = abs.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return Err("目标路径的父目录不存在".into());
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            return Err("目标路径无效".into());
-        };
-        existing = parent;
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_meta) => {
+                if !existing.exists() {
+                    return Err("拒绝跟随无效或悬空符号链接".into());
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    return Err("目标路径的父目录不存在".into());
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    return Err("目标路径无效".into());
+                };
+                existing = parent;
+            }
+            Err(e) => {
+                return Err(format!("无法解析目标路径：{e}"));
+            }
+        }
     }
     let mut resolved = existing
         .canonicalize()
@@ -854,7 +862,31 @@ pub fn resolve_nonexistent_path_within_roots(
         } else if s != "." {
             resolved.push(seg);
         }
+        if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+            if meta.file_type().is_symlink() || !resolved.exists() {
+                return Err("拒绝跟随无效或悬空符号链接".into());
+            }
+        }
     }
+    if resolved.exists() {
+        resolved = resolved
+            .canonicalize()
+            .map_err(|e| format!("无法解析目标路径：{e}"))?;
+    }
+    Ok(resolved)
+}
+
+/// Validates a path that may not exist yet (for `write_file`) BEFORE creating parent dirs:
+/// canonicalizes the nearest existing ancestor and resolves remaining relative components
+/// lexically (rejecting `..` escapes and symlinks) to ensure the destination stays within `roots`.
+pub fn resolve_nonexistent_path_within_roots(
+    target: &Path,
+    roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if roots.is_empty() {
+        return Err("尚未配置已授权目录".into());
+    }
+    let resolved = resolve_nonexistent_path(target)?;
     if !is_within_roots(&resolved, roots) {
         return Err("路径脱离已授权目录范围".into());
     }
@@ -1292,6 +1324,191 @@ mod tests {
         assert_eq!(settings.allowed_roots.len(), 2);
         let roots = settings.authorized_roots();
         assert_eq!(roots, vec![existing.canonicalize().unwrap()]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unc_and_verbatim_display_and_keys_normalize_consistently() {
+        assert_eq!(
+            normalize_dir_display(r"\\?\UNC\server\share\repo\").as_deref(),
+            Some(r"\\server\share\repo")
+        );
+        assert_eq!(
+            normalize_dir_display("//?/UNC/server/share/repo/").as_deref(),
+            Some("//server/share/repo")
+        );
+        assert_eq!(
+            normalize_dir_display(r"\\?\C:\repo\").as_deref(),
+            Some(r"C:\repo")
+        );
+        assert_eq!(
+            normalize_dir_display("//?/C:/repo/").as_deref(),
+            Some("C:/repo")
+        );
+        assert_eq!(
+            normalize_dir_display(r"\\server\share\repo\").as_deref(),
+            Some(r"\\server\share\repo")
+        );
+
+        let unc_key = normalized_dir_key(r"\\server\share\Repo");
+        assert_eq!(unc_key, "//server/share/repo");
+        assert_eq!(
+            normalized_dir_key(r"\\?\UNC\Server\Share\Repo\"),
+            unc_key
+        );
+        assert_eq!(
+            normalized_dir_key("//?/unc/server/share/repo/"),
+            unc_key
+        );
+        assert_eq!(
+            normalized_dir_key("//server//share/Repo/"),
+            unc_key
+        );
+        assert_eq!(
+            normalized_dir_key(r"\\?\C:\Repo\"),
+            normalized_dir_key("//?/C:/repo")
+        );
+
+        // Non-ASCII verbatim inputs must not panic on char boundaries.
+        for raw in [r"\\?\a中", "//?/a中", r"\\?\😀a", "//?/éé"] {
+            assert_eq!(normalize_dir_display(raw).as_deref(), Some(raw));
+            assert!(!normalized_dir_key(raw).is_empty());
+        }
+    }
+
+    #[test]
+    fn resolve_nonexistent_path_within_roots_rejects_empty_roots_and_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "chat_pa_resolve_nonexistent_{}",
+            Uuid::new_v4().simple()
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let canon_root = root.canonicalize().unwrap();
+
+        // Empty roots must always fail.
+        assert!(resolve_nonexistent_path_within_roots(&root.join("a.txt"), &[]).is_err());
+
+        // Valid nonexistent nested path inside root succeeds.
+        let ok = resolve_nonexistent_path_within_roots(
+            &root.join("nested").join("file.txt"),
+            std::slice::from_ref(&canon_root),
+        )
+        .unwrap();
+        assert!(ok.starts_with(&canon_root));
+
+        // Escape via `..` fails.
+        assert!(resolve_nonexistent_path_within_roots(
+            &root.join("nested").join("..").join("..").join("outside").join("x.txt"),
+            std::slice::from_ref(&canon_root),
+        )
+        .is_err());
+
+        // Symlink tests (skip gracefully only if Windows lacks symlink privilege).
+        let dangling = root.join("dangling_link");
+        let outside_missing = outside.join("target.txt");
+        let symlink_created = {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside_missing, &dangling).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&outside_missing, &dangling).is_ok()
+            }
+        };
+        if symlink_created {
+            let err = resolve_nonexistent_path_within_roots(
+                &dangling,
+                std::slice::from_ref(&canon_root),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("符号链接"),
+                "expected dangling symlink rejection, got: {err}"
+            );
+
+            // Attempt via `nonexistent/../dangling_link` must also be rejected!
+            let err_dotdot = resolve_nonexistent_path_within_roots(
+                &root.join("nonexistent").join("..").join("dangling_link"),
+                std::slice::from_ref(&canon_root),
+            )
+            .unwrap_err();
+            assert!(
+                err_dotdot.contains("符号链接"),
+                "expected symlink tail rejection, got: {err_dotdot}"
+            );
+
+            // Non-dangling symlink pointing outside root must be rejected!
+            let real_outside = outside.join("real.txt");
+            std::fs::write(&real_outside, "secret").unwrap();
+            let escape_link = root.join("escape_link");
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&real_outside, &escape_link);
+            #[cfg(windows)]
+            let _ = std::os::windows::fs::symlink_file(&real_outside, &escape_link);
+            assert!(resolve_nonexistent_path_within_roots(
+                &escape_link,
+                std::slice::from_ref(&canon_root),
+            )
+            .is_err());
+
+            // Non-dangling symlink pointing inside root resolves inside root.
+            let real_inside = root.join("real_inside.txt");
+            std::fs::write(&real_inside, "ok").unwrap();
+            let inside_link = root.join("inside_link");
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&real_inside, &inside_link);
+            #[cfg(windows)]
+            let _ = std::os::windows::fs::symlink_file(&real_inside, &inside_link);
+            let resolved_inside = resolve_nonexistent_path_within_roots(
+                &inside_link,
+                std::slice::from_ref(&canon_root),
+            )
+            .unwrap();
+            assert_eq!(resolved_inside, real_inside.canonicalize().unwrap());
+        }
+
+        // On Windows without symlink privilege, also verify NTFS junctions (unprivileged reparse points).
+        #[cfg(windows)]
+        {
+            let junc_target = outside.join("junc_target_dir");
+            std::fs::create_dir_all(&junc_target).unwrap();
+            let junc_link = root.join("junc_escape");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junc_link.to_string_lossy(),
+                    &junc_target.to_string_lossy(),
+                ])
+                .output();
+            if status.is_ok_and(|o| o.status.success()) {
+                assert!(
+                    resolve_nonexistent_path_within_roots(
+                        &junc_link.join("nested.txt"),
+                        std::slice::from_ref(&canon_root),
+                    )
+                    .is_err(),
+                    "junction pointing outside root must be rejected"
+                );
+                // Delete target to turn it into a dangling junction.
+                std::fs::remove_dir_all(&junc_target).unwrap();
+                assert!(
+                    resolve_nonexistent_path_within_roots(
+                        &junc_link.join("nested.txt"),
+                        std::slice::from_ref(&canon_root),
+                    )
+                    .is_err(),
+                    "dangling junction must be rejected"
+                );
+                let _ = std::fs::remove_dir(&junc_link);
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

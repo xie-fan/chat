@@ -583,9 +583,13 @@ mod tests {
     #[tokio::test]
     async fn direct_api_driver_executes_native_write_and_read_tools() {
         let dir = tempdir().unwrap();
-        let store = Arc::new(HostStore::open(dir.path()).unwrap());
+        let data_dir = dir.path().join("host-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(HostStore::open(&data_dir).unwrap());
         let engine = SupervisorEngine::new(store.clone());
-        let target = dir.path().join("note.txt");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let target = work.join("note.txt");
         let mock = Arc::new(MockLlmProvider::new(vec![
             Ok(LlmResponse {
                 text: String::new(),

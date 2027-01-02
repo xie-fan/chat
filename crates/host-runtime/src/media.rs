@@ -175,10 +175,17 @@ pub fn validate_outbound_file_path(raw: &str) -> Result<PathBuf, String> {
         return Err("文件路径不能为空".into());
     }
     let expanded = crate::dirs::expand_tilde(trimmed);
+    if crate::dirs::is_sensitive_path(&expanded)
+        || crate::tools::is_blocked_credential_filename(&expanded)
+    {
+        return Err("拒绝上传敏感路径文件".into());
+    }
     let canon = expanded
         .canonicalize()
         .map_err(|e| format!("文件不存在或无法访问：{e}"))?;
-    if crate::dirs::is_sensitive_path(&canon) {
+    if crate::dirs::is_sensitive_path(&canon)
+        || crate::tools::is_blocked_credential_filename(&canon)
+    {
         return Err("拒绝上传敏感路径文件".into());
     }
     let meta = std::fs::metadata(&canon).map_err(|e| format!("读取文件信息失败：{e}"))?;
@@ -223,5 +230,45 @@ pub fn cleanup_staged_media_dir(data_dir: &Path) {
         for (path, _) in entries.into_iter().take(overflow) {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn validate_outbound_file_path_blocks_credential_filenames_and_sensitive_dirs() {
+        let dir = tempdir().unwrap();
+        for fname in [
+            "host-auth.json",
+            "local-mcp.json",
+            "antigravity-sidecar-bridge.json",
+            "install-id",
+            "host-runtime.db",
+            "host-runtime.lock",
+        ] {
+            let f = dir.path().join(fname);
+            std::fs::write(&f, "secret").unwrap();
+            let err = validate_outbound_file_path(&f.to_string_lossy()).unwrap_err();
+            assert!(
+                err.contains("敏感"),
+                "expected credential filename {fname} to be rejected, got: {err}"
+            );
+        }
+
+        let ssh_dir = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let key_file = ssh_dir.join("id_rsa");
+        std::fs::write(&key_file, "private").unwrap();
+        assert!(validate_outbound_file_path(&key_file.to_string_lossy()).is_err());
+
+        let normal = dir.path().join("report.txt");
+        std::fs::write(&normal, "ok").unwrap();
+        assert_eq!(
+            validate_outbound_file_path(&normal.to_string_lossy()).unwrap(),
+            normal.canonicalize().unwrap()
+        );
     }
 }

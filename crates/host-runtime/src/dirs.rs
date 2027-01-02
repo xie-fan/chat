@@ -53,13 +53,45 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-pub fn clean_path_str(p: &Path) -> String {
-    let s = p.to_string_lossy().to_string();
-    #[cfg(windows)]
-    if let Some(stripped) = s.strip_prefix("\\\\?\\") {
-        return stripped.to_string();
+pub(crate) fn strip_verbatim_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        let b = rest.as_bytes();
+        if b.len() >= 4
+            && b[..3].eq_ignore_ascii_case(b"UNC")
+            && matches!(b[3], b'\\' | b'/')
+        {
+            let unc_prefix = if b[3] == b'\\' { "\\\\" } else { "//" };
+            return std::borrow::Cow::Owned(format!("{unc_prefix}{}", &rest[4..]));
+        }
+        if b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || matches!(b[2], b'\\' | b'/'))
+        {
+            return std::borrow::Cow::Borrowed(rest);
+        }
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        let b = rest.as_bytes();
+        if b.len() >= 4
+            && b[..3].eq_ignore_ascii_case(b"UNC")
+            && matches!(b[3], b'/' | b'\\')
+        {
+            return std::borrow::Cow::Owned(format!("//{}", &rest[4..]));
+        }
+        if b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || matches!(b[2], b'/' | b'\\'))
+        {
+            return std::borrow::Cow::Borrowed(rest);
+        }
     }
-    s
+    std::borrow::Cow::Borrowed(raw)
+}
+
+pub fn clean_path_str(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    strip_verbatim_prefix(&s).into_owned()
 }
 
 pub fn list_dir(raw_path: &str) -> Result<Value, String> {
@@ -579,5 +611,48 @@ mod tests {
         assert_eq!(res_uri["content"], "# 中文标题\n内容\n");
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn clean_path_str_normalizes_verbatim_unc_and_drive_prefixes() {
+        assert_eq!(
+            clean_path_str(Path::new(r"\\?\UNC\server\share\repo")),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            clean_path_str(Path::new(r"\\?\unc\server\share\repo")),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            clean_path_str(Path::new("//?/UNC/server/share/repo")),
+            "//server/share/repo"
+        );
+        assert_eq!(
+            clean_path_str(Path::new("//?/unc/server/share/repo")),
+            "//server/share/repo"
+        );
+        assert_eq!(clean_path_str(Path::new(r"\\?\C:\repo")), r"C:\repo");
+        assert_eq!(clean_path_str(Path::new("//?/C:/repo")), "C:/repo");
+        assert_eq!(
+            clean_path_str(Path::new(r"\\server\share\repo")),
+            r"\\server\share\repo"
+        );
+        assert_eq!(
+            clean_path_str(Path::new("//server/share/repo")),
+            "//server/share/repo"
+        );
+        // Non-ASCII verbatim inputs whose 3rd byte splits a multi-byte UTF-8 char must not panic.
+        assert_eq!(clean_path_str(Path::new(r"\\?\a中")), r"\\?\a中");
+        assert_eq!(clean_path_str(Path::new("//?/a中")), "//?/a中");
+        assert_eq!(clean_path_str(Path::new(r"\\?\😀a")), r"\\?\😀a");
+        assert_eq!(clean_path_str(Path::new("//?/éé")), "//?/éé");
+        assert_eq!(
+            clean_path_str(Path::new(r"\\?\UNC\中文\共享")),
+            r"\\中文\共享"
+        );
+        assert_eq!(
+            clean_path_str(Path::new("//?/UNC/中文/共享")),
+            "//中文/共享"
+        );
     }
 }
