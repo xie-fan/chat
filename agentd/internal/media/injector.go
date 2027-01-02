@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +14,11 @@ import (
 var (
 	_ ai.Model          = (*injectedModel)(nil)
 	_ ai.StreamingModel = (*streamingInjectedModel)(nil)
+
+	mediaURLRegexp            = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://(?:\[REDACTED\]|[^\s"'\}\],\)]+)`)
+	mediaUserinfoRegexp       = regexp.MustCompile(`([a-zA-Z0-9._-]+:[^\s@"'<>]+)(@)`)
+	mediaSensitiveQueryRegexp = regexp.MustCompile(`(?i)([?&])(key|api_key|apikey|token|access_token|secret|auth|sig|signature|x-goog-api-key|x-api-key)=(?:\[REDACTED\]|[^\s&#"'\}\],\)]+)`)
+	mediaBearerTokenRegexp    = regexp.MustCompile(`(?i)\bBearer[ \t]+(?:\[REDACTED\]|[^\s"'\}\],\)]+)`)
 )
 
 type turnMediaCtxKey struct{}
@@ -141,6 +147,18 @@ func (tm *TurnMedia) Close() {
 	tm.toolBindings = nil
 }
 
+func sanitizeLoadError(err error) string {
+	if err == nil {
+		return ""
+	}
+	out := mediaURLRegexp.ReplaceAllString(err.Error(), "[REDACTED]")
+	out = mediaUserinfoRegexp.ReplaceAllString(out, "[REDACTED]${2}")
+	out = mediaSensitiveQueryRegexp.ReplaceAllString(out, "${1}${2}=[REDACTED]")
+	out = mediaBearerTokenRegexp.ReplaceAllString(out, "Bearer [REDACTED]")
+	out = strings.Join(strings.Fields(out), " ")
+	return out
+}
+
 func (tm *TurnMedia) ensureInputImagesLoaded(ctx context.Context) ([]LoadedImage, []string, error) {
 	if !tm.visionEnabled || len(tm.inputRefs) == 0 || tm.loader == nil {
 		return nil, nil, nil
@@ -167,7 +185,7 @@ func (tm *TurnMedia) ensureInputImagesLoaded(ctx context.Context) ([]LoadedImage
 				return nil, nil, ctx.Err()
 			}
 			notes = append(notes, fmt.Sprintf("[图片加载失败: attachment_id=%s, file_name=%s, reason=%s]",
-				ref.AttachmentID, ref.FileName, err.Error()))
+				ref.AttachmentID, ref.FileName, sanitizeLoadError(err)))
 			continue
 		}
 		if len(img.Data) == 0 {

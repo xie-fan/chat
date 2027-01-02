@@ -410,7 +410,7 @@ async fn put_personal_agent(
                             claim_token_hash = NULL,
                             lease_expires_at = NULL,
                             updated_at = now()
-                      WHERE owner_id = $1 AND status = 'claimed'",
+                      WHERE owner_id = $1 AND status IN ('pending', 'claimed')",
                 )
                 .bind(uid)
                 .execute(&mut *tx)

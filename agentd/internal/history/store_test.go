@@ -104,3 +104,86 @@ func TestStoreStagingPreservesSeqSignaturesToolsAndDiscardsOnFailure(t *testing.
 		t.Fatalf("DiscardTurn did not clear staged buffers: %+v %+v %v", d2, cp2, err)
 	}
 }
+
+func TestReplaceFinalAssistantText(t *testing.T) {
+	store, err := NewFromContext(chatapi.ContextResp{
+		HistoryVersion: 1,
+		LastHistorySeq: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store.BeginTurn()
+	if store.ReplaceFinalAssistantText("no assistant yet") {
+		t.Fatal("expected false on empty pendingAppend")
+	}
+
+	// Only user/tool records -> still false.
+	if _, err := store.Append(t.Context(), ai.UserText("u1")); err != nil {
+		t.Fatal(err)
+	}
+	if store.ReplaceFinalAssistantText("still no assistant") {
+		t.Fatal("expected false when pendingAppend has no assistant message")
+	}
+
+	// Earlier assistant with text/tool call, tool result, and final assistant with ThinkingPart only (0 TextParts).
+	earlierAsst := ai.AssistantParts(
+		ai.TextPart{Text: "calling tool"},
+		ai.ToolCallPart{ID: "call_1", Name: "query_tasks", Arguments: json.RawMessage(`{}`)},
+	)
+	toolRes := ai.ToolResults(ai.ToolResultPart{ToolCallID: "call_1", Name: "query_tasks", Content: "ok"})
+	finalThinkingOnly := ai.AssistantParts(
+		ai.ThinkingPart{Text: "reasoning", ThoughtSignature: "c2lnLWZpbmFs"},
+	)
+	if _, err := store.Append(t.Context(), earlierAsst, toolRes, finalThinkingOnly); err != nil {
+		t.Fatal(err)
+	}
+
+	tsBefore := store.pendingAppend[3].Timestamp
+	seqBefore := store.pendingAppend[3].Seq
+
+	if !store.ReplaceFinalAssistantText("authoritative fallback reply") {
+		t.Fatal("expected true when replacing thinking-only final assistant message")
+	}
+
+	// Also verify replacing again when TextPart already exists strips old TextParts and preserves non-text parts.
+	if !store.ReplaceFinalAssistantText("final reply v2") {
+		t.Fatal("expected true on second replace")
+	}
+
+	if store.pendingAppend[1].Message.Text() != "calling tool" {
+		t.Fatalf("earlier assistant text was modified: %q", store.pendingAppend[1].Message.Text())
+	}
+	finalRec := store.pendingAppend[3]
+	if finalRec.Seq != seqBefore || !finalRec.Timestamp.Equal(tsBefore) {
+		t.Fatalf("seq/timestamp mutated: got seq=%d ts=%v, want seq=%d ts=%v", finalRec.Seq, finalRec.Timestamp, seqBefore, tsBefore)
+	}
+	if finalRec.Message.Text() != "final reply v2" {
+		t.Fatalf("unexpected final assistant text: %q", finalRec.Message.Text())
+	}
+	if len(finalRec.Message.Parts) != 2 {
+		t.Fatalf("expected ThinkingPart + 1 TextPart, got %d parts: %+v", len(finalRec.Message.Parts), finalRec.Message.Parts)
+	}
+	tp, ok := finalRec.Message.Parts[0].(ai.ThinkingPart)
+	if !ok || tp.ThoughtSignature != "c2lnLWZpbmFs" {
+		t.Fatalf("ThinkingPart lost or modified: %+v", finalRec.Message.Parts[0])
+	}
+
+	// StagedDelta and CommitTurn remain consistent.
+	delta, _, err := store.StagedDelta()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delta) != 4 || *delta[3].Seq != int64(seqBefore) {
+		t.Fatalf("unexpected delta after replace: %+v", delta)
+	}
+	store.CommitTurn(2, int64(seqBefore))
+	committed, err := store.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(committed) != 4 || committed[3].Message.Text() != "final reply v2" {
+		t.Fatalf("unexpected committed records: %+v", committed)
+	}
+}

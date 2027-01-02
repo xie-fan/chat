@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/xie-fan/agent/ai"
@@ -244,5 +246,39 @@ func TestPrepareRequestRepeatedToolCallIDsAcrossTurnsAndSteps(t *testing.T) {
 	}
 	if gotCompacted != compactedReq || len(gotCompacted.Messages) != 4 {
 		t.Fatalf("missing current turn must not inject images onto earlier turns: len=%d", len(gotCompacted.Messages))
+	}
+}
+
+func TestPrepareRequestSanitizesImageLoadErrorNotes(t *testing.T) {
+	const userText = "看图"
+	tm := NewTurnMedia(true, userText, []ImageRef{
+		{AttachmentID: "att-url", FileName: "a.png", MIMEType: "image/png"},
+		{AttachmentID: "att-status", FileName: "b.png", MIMEType: "image/png"},
+	}, func(_ context.Context, ref ImageRef) (LoadedImage, error) {
+		if ref.AttachmentID == "att-url" {
+			return LoadedImage{}, errors.New(`Get "https://svc:pw@10.0.0.5:8080/internal/agent/inputs/in-1/attachments/att-url?token=secret123": HTTP 502 Bad Gateway (Authorization: Bearer tok-999)`)
+		}
+		return LoadedImage{}, errors.New("chatapi error (status=404, code=not_found): attachment not found")
+	})
+	defer tm.Close()
+
+	req := &ai.Request{Messages: []ai.Message{ai.UserText(userText)}}
+	got, err := tm.PrepareRequest(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(got.Messages))
+	}
+	combined := got.Messages[0].Text()
+	for _, forbidden := range []string{"10.0.0.5", "svc", "pw", "secret123", "tok-999", "https://"} {
+		if strings.Contains(combined, forbidden) {
+			t.Fatalf("prompt note leaked %q: %s", forbidden, combined)
+		}
+	}
+	for _, keep := range []string{"attachment_id=att-url", "HTTP 502 Bad Gateway", "attachment_id=att-status", "status=404, code=not_found"} {
+		if !strings.Contains(combined, keep) {
+			t.Fatalf("prompt note missing safe summary %q: %s", keep, combined)
+		}
 	}
 }

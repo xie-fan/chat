@@ -155,6 +155,8 @@ pub struct InputStatusResp {
     pub last_error: Option<String>,
     pub result: Option<Value>,
     pub updated_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_matches: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1197,6 +1199,7 @@ pub(crate) async fn renew_lease(
 pub(crate) async fn get_input_status(
     st: &SharedState,
     input_id: Uuid,
+    lease_token: Option<&str>,
 ) -> AppResult<InputStatusResp> {
     #[derive(sqlx::FromRow)]
     struct StatusRow {
@@ -1213,13 +1216,16 @@ pub(crate) async fn get_input_status(
         last_error: Option<String>,
         result_summary: Option<Value>,
         updated_at: DateTime<Utc>,
+        claim_token_hash: Option<String>,
+        finished_token_hash: Option<String>,
     }
 
     let r = sqlx::query_as::<_, StatusRow>(
         "SELECT i.id AS input_id, i.owner_id, i.seq, i.source_kind, i.status,
                 i.attempt_count, pa.history_version, pa.last_history_seq,
                 pa.compacted_through_seq, i.reply_message_id, i.last_error,
-                i.result_summary, i.updated_at
+                i.result_summary, i.updated_at,
+                i.claim_token_hash, i.finished_token_hash
            FROM agent_inputs i
            JOIN personal_agents pa ON pa.owner_id = i.owner_id
           WHERE i.id = $1",
@@ -1228,6 +1234,18 @@ pub(crate) async fn get_input_status(
     .fetch_optional(&st.pool)
     .await?
     .ok_or_else(|| AppError::not_found("input not found"))?;
+
+    let lease_matches = lease_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|tok| {
+            let h = hash_lease_token(tok);
+            if r.status == "done" || r.status == "failed" {
+                r.finished_token_hash.as_deref() == Some(h.as_str())
+            } else {
+                r.claim_token_hash.as_deref() == Some(h.as_str())
+            }
+        });
 
     Ok(InputStatusResp {
         input_id: r.input_id,
@@ -1243,6 +1261,7 @@ pub(crate) async fn get_input_status(
         last_error: r.last_error,
         result: r.result_summary,
         updated_at: r.updated_at,
+        lease_matches,
     })
 }
 
@@ -1684,32 +1703,6 @@ pub(crate) async fn finish_input(
         ));
     }
 
-    // 停用兜底：若个人 Agent 在推理期间被关闭，作废该租约且不发回复、不写历史、不广播。
-    if !row.enabled || row.owner_disabled || row.agent_disabled {
-        if row.claim_token_hash.as_deref() == Some(token_hash.as_str()) {
-            sqlx::query(
-                "UPDATE agent_inputs
-                    SET status = 'failed',
-                        last_error = 'personal_agent_disabled',
-                        claim_token_hash = NULL,
-                        lease_expires_at = NULL,
-                        updated_at = now()
-                  WHERE id = $1",
-            )
-            .bind(input_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
-        }
-        return Err(AppError::coded(
-            StatusCode::CONFLICT,
-            "agent_disabled",
-            "personal agent is disabled",
-        ));
-    }
-
     if row.claim_token_hash.as_deref() != Some(token_hash.as_str()) {
         tx.rollback().await?;
         return Err(AppError::coded(
@@ -1750,6 +1743,28 @@ pub(crate) async fn finish_input(
             StatusCode::CONFLICT,
             "history_version_conflict",
             "base_history_version does not match current history_version",
+        ));
+    }
+
+    // 停用兜底：若个人 Agent 在推理期间被关闭，作废该租约且不发回复、不写历史、不广播。
+    if !row.enabled || row.owner_disabled || row.agent_disabled {
+        sqlx::query(
+            "UPDATE agent_inputs
+                SET status = 'failed',
+                    last_error = 'personal_agent_disabled',
+                    claim_token_hash = NULL,
+                    lease_expires_at = NULL,
+                    updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(input_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Err(AppError::coded(
+            StatusCode::CONFLICT,
+            "agent_disabled",
+            "personal agent is disabled",
         ));
     }
 

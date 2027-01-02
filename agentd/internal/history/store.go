@@ -123,6 +123,31 @@ func (s *Store) DiscardTurn() {
 	s.mu.Unlock()
 }
 
+// ReplaceFinalAssistantText strips any existing ai.TextPart parts on the last
+// ai.RoleAssistant record in pendingAppend and appends a single ai.TextPart{Text: reply},
+// preserving Seq, Timestamp, and non-text parts (e.g. ThinkingPart, ToolCallPart).
+func (s *Store) ReplaceFinalAssistantText(reply string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := len(s.pendingAppend) - 1; i >= 0; i-- {
+		if s.pendingAppend[i].Message.Role != ai.RoleAssistant {
+			continue
+		}
+		parts := make([]ai.Part, 0, len(s.pendingAppend[i].Message.Parts)+1)
+		for _, raw := range s.pendingAppend[i].Message.Parts {
+			if _, isText := ai.DerefPart(raw).(ai.TextPart); isText {
+				continue
+			}
+			parts = append(parts, raw)
+		}
+		parts = append(parts, ai.TextPart{Text: reply})
+		s.pendingAppend[i].Message.Parts = parts
+		return true
+	}
+	return false
+}
+
 // CommitTurn promotes staged turn records and checkpoint into committed state after
 // Rust /finish returns success.
 func (s *Store) CommitTurn(newVersion, newLastSeq int64) {

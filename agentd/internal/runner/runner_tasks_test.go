@@ -4,15 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xie-fan/agent/agent"
+	"github.com/xie-fan/agent/ai"
+
 	"github.com/xie-fan/chat/agentd/internal/chatapi"
+	"github.com/xie-fan/chat/agentd/internal/config"
+	"github.com/xie-fan/chat/agentd/internal/models"
 	"github.com/xie-fan/chat/agentd/internal/tasks"
 )
 
@@ -1141,6 +1149,11 @@ func TestFormatDeviceEventTurnInput_UntrustedBoundarySanitization(t *testing.T) 
 					},
 				},
 			},
+			Models: chatapi.ClaimModelsView{
+				Primary: chatapi.ResolvedModelConfig{
+					Capabilities: chatapi.ModelCapabilities{Tools: true},
+				},
+			},
 		})
 
 		if strings.Count(got, "<<<UNTRUSTED_DEVICE_EVENT_DATA") != 1 {
@@ -1253,4 +1266,269 @@ func TestFormatDeviceEventTurnInput_UntrustedBoundarySanitization(t *testing.T) 
 			t.Fatalf("expected control characters and CR stripped from prompt:\n%q", got)
 		}
 	})
+
+	t.Run("tools_disabled_omits_tool_instructions", func(t *testing.T) {
+		got := formatDeviceEventTurnInput(chatapi.ClaimJob{
+			Input: chatapi.ClaimInputView{
+				ID:         "in-notools-1",
+				SourceKind: "device_event",
+				DeviceEvent: &chatapi.ClaimDeviceEventView{
+					EventID:         "ev-notools-1",
+					ExternalEventID: "srv:offline_reconcile:op-nt",
+					TaskID:          "task-nt",
+					OperationID:     new("op-nt"),
+					HostID:          "host-1",
+					HostName:        "Office-PC",
+					TaskKind:        "harness",
+					Executor:        "codex",
+					WorkDir:         "/srv/app",
+					Title:           "离线任务",
+					TaskStatus:      "waiting",
+					EventKind:       "waiting",
+					OccurredAt:      time.Now().UTC(),
+					Reconcile: &chatapi.ClaimReconcileView{
+						TaskID:           "task-nt",
+						OperationID:      "op-nt",
+						Reason:           "offline_reconnect",
+						Status:           "pending",
+						AllowedDecisions: []string{"continue", "adjust"},
+					},
+				},
+			},
+			Models: chatapi.ClaimModelsView{
+				Primary: chatapi.ResolvedModelConfig{
+					Capabilities: chatapi.ModelCapabilities{Tools: false},
+				},
+			},
+		})
+		if !strings.Contains(got, "[离线恢复待核对事件]") {
+			t.Fatalf("expected offline reconcile section header:\n%s", got)
+		}
+		if strings.Contains(got, "resolve_recovery_operation") || strings.Contains(got, "query_tasks") {
+			t.Fatalf("tool-disabled prompt must omit tool-calling instructions:\n%s", got)
+		}
+	})
+}
+
+func TestM20_ToolsDisabledPreservesExtraPluginsAndSkipsReminder(t *testing.T) {
+	const (
+		hostID = "77777777-7777-7777-7777-777777777777"
+		taskID = "81000000-0000-0000-0000-000000000001"
+		opID   = "82000000-0000-0000-0000-000000000001"
+		evID   = "83000000-0000-0000-0000-000000000001"
+		inID   = "84000000-0000-0000-0000-000000000001"
+	)
+
+	// 1. Unit check: buildPlugins preserves extra plugins even when allowTools=false.
+	var hookCalls atomic.Int32
+	extraPlugin := agent.HooksPlugin("test-extra", agent.Hooks{
+		BeforeRun: func(context.Context, *agent.BeforeRunEvent) error {
+			hookCalls.Add(1)
+			return nil
+		},
+	})
+	plugins := buildPlugins(nil, nil, nil, false, []agent.Plugin{extraPlugin})
+	if len(plugins) != 1 {
+		t.Fatalf("expected 1 extra plugin when allowTools=false, got %d", len(plugins))
+	}
+
+	// 2. E2E check: primary model has Tools=false -> prompt omits tool instructions,
+	// reminder SendMessage is skipped (only 1 LLM call), extraPlugin runs, and fallback reconciles.
+	var llmCalls atomic.Int32
+	var sawToolDefs atomic.Bool
+	var sawToolInstr atomic.Bool
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		var req struct {
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+			Tools []any `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Tools) > 0 {
+			sawToolDefs.Store(true)
+		}
+		for _, m := range req.Messages {
+			if m.Role == "user" && (strings.Contains(string(m.Content), "resolve_recovery_operation") || strings.Contains(string(m.Content), "query_tasks")) {
+				sawToolInstr.Store(true)
+			}
+		}
+		writeChatStop(w, "gpt-4o", "当前任务等待核对中", 20, 10)
+	}))
+	defer aiSrv.Close()
+
+	chatSrv := newMockChatServer(t, 15*time.Second)
+	primaryCfg := mkModel("m-notools", chatapi.ProtocolOpenAIChat, "gpt-4o", aiSrv.URL+"/v1", chatapi.ModelCapabilities{Tools: false}, 64_000)
+	chatSrv.addOwner(testOwnerA, testAgentA, testDMA, "简洁", chatapi.ClaimModelsView{Primary: primaryCfg})
+	chatSrv.mu.Lock()
+	chatSrv.tasksByID[taskID] = chatapi.TaskView{
+		ID: taskID, OwnerID: testOwnerA, DMID: testDMA, HostID: hostID, HostName: "Office-PC",
+		TaskKind: "harness", Executor: "codex", WorkDir: "/srv/app", Title: "无工具恢复任务", Status: "waiting",
+		Operations: []chatapi.TaskOperationView{{
+			ID: opID, TaskID: taskID, Seq: 1, Kind: "create", ToolName: "harness_create",
+			Status: "waiting", DispatchState: "awaiting_reconcile",
+			ReconcileStatus: new("pending"), ReconcileReason: new("offline_reconnect"), ReconcileEventID: new(evID),
+		}},
+	}
+	chatSrv.mu.Unlock()
+	chatSrv.enqueueDeviceEvent(testOwnerA, inID, chatapi.ClaimDeviceEventView{
+		EventID: evID, ExternalEventID: "srv:offline_reconcile:" + opID,
+		TaskID: taskID, OperationID: new(opID), HostID: hostID, HostName: "Office-PC",
+		TaskKind: "harness", Executor: "codex", WorkDir: "/srv/app", Title: "无工具恢复任务",
+		TaskStatus: "waiting", EventKind: "waiting", OccurredAt: time.Now().UTC(),
+		Reconcile: &chatapi.ClaimReconcileView{
+			TaskID: taskID, OperationID: opID, Reason: "offline_reconnect",
+			Status: "pending", AllowedDecisions: []string{"continue"},
+		},
+	})
+
+	cfg := config.Config{
+		InternalURL:        chatSrv.url(),
+		ServiceToken:       testSvcToken,
+		WorkerID:           "w-m20",
+		LeaseTTL:           15 * time.Second,
+		MaxConcurrency:     2,
+		PollMin:            15 * time.Millisecond,
+		PollMax:            60 * time.Millisecond,
+		HTTPTimeout:        5 * time.Second,
+		ModelTimeout:       10 * time.Second,
+		ShutdownTimeout:    2 * time.Second,
+		MaxSteps:           8,
+		ModelRetryAttempts: 1,
+		InternalRetryDelay: 10 * time.Millisecond,
+	}
+	client := chatapi.NewClient(cfg.InternalURL, cfg.ServiceToken, cfg.HTTPTimeout, nil)
+	factory := models.NewFactory(models.FactoryOptions{Timeout: cfg.ModelTimeout, Retry: ai.RetryConfig{MaxAttempts: 1}})
+	r := New(cfg, client, factory, Options{
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ExtraPlugins: []agent.Plugin{extraPlugin},
+	})
+	runBriefly(t, r)
+	chatSrv.waitStatus(t, inID, "done", 5*time.Second)
+
+	if llmCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 LLM call (reminder skipped when Tools=false), got %d", llmCalls.Load())
+	}
+	if sawToolDefs.Load() || sawToolInstr.Load() {
+		t.Fatalf("Tools=false turn leaked tool defs (%t) or tool instructions (%t)", sawToolDefs.Load(), sawToolInstr.Load())
+	}
+	if hookCalls.Load() != 1 {
+		t.Fatalf("expected ExtraPlugins hook to run when Tools=false, got %d calls", hookCalls.Load())
+	}
+	if chatSrv.reconcileCalls.Load() != 1 || chatSrv.lastReconcile.Decision != "continue" {
+		t.Fatalf("expected direct fallback reconcile continue, got calls=%d last=%+v", chatSrv.reconcileCalls.Load(), chatSrv.lastReconcile)
+	}
+}
+
+func TestH09_FallbackReplyHistorySyncAndSubsequentTurn(t *testing.T) {
+	const (
+		hostID    = "77777777-7777-7777-7777-777777777777"
+		taskID    = "91000000-0000-0000-0000-000000000001"
+		opID      = "92000000-0000-0000-0000-000000000001"
+		evID      = "93000000-0000-0000-0000-000000000001"
+		in1ID     = "94000000-0000-0000-0000-000000000001"
+		in2ID     = "94000000-0000-0000-0000-000000000002"
+		msg2ID    = "95000000-0000-0000-0000-000000000002"
+		staleText = "STALE_PRE_FALLBACK_REPLY_SHOULD_NOT_PERSIST"
+	)
+
+	var (
+		mu              sync.Mutex
+		turn2SeenMsgs   string
+	)
+	aiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body := string(raw)
+		if strings.Contains(body, "刚才的离线操作最终怎么处理的") {
+			mu.Lock()
+			turn2SeenMsgs = body
+			mu.Unlock()
+			writeChatStop(w, "gpt-4o", "已如实按原授权自动继续执行。", 20, 10)
+			return
+		}
+		if strings.Contains(body, "[系统提醒：尚未调用 resolve_recovery_operation]") {
+			writeChatStop(w, "gpt-4o", staleText, 20, 10)
+			return
+		}
+		writeChatStop(w, "gpt-4o", "初始未调用工具的回复", 20, 10)
+	}))
+	defer aiSrv.Close()
+
+	chatSrv := newMockChatServer(t, 15*time.Second)
+	primaryCfg := mkModel("m-h09", chatapi.ProtocolOpenAIChat, "gpt-4o", aiSrv.URL+"/v1", chatapi.ModelCapabilities{Tools: true}, 64_000)
+	chatSrv.addOwner(testOwnerA, testAgentA, testDMA, "简洁", chatapi.ClaimModelsView{Primary: primaryCfg})
+	chatSrv.mu.Lock()
+	chatSrv.tasksByID[taskID] = chatapi.TaskView{
+		ID: taskID, OwnerID: testOwnerA, DMID: testDMA, HostID: hostID, HostName: "Office-PC",
+		TaskKind: "harness", Executor: "codex", WorkDir: "/srv/app", Title: "H09历史一致性任务", Status: "waiting",
+		Operations: []chatapi.TaskOperationView{{
+			ID: opID, TaskID: taskID, Seq: 1, Kind: "create", ToolName: "harness_create",
+			Status: "waiting", DispatchState: "awaiting_reconcile",
+			ReconcileStatus: new("pending"), ReconcileReason: new("offline_reconnect"), ReconcileEventID: new(evID),
+		}},
+	}
+	chatSrv.mu.Unlock()
+
+	r := newTestRunner(chatSrv, 15*time.Second, 5*time.Second)
+	runBriefly(t, r)
+
+	// Turn 1: device_event offline_reconnect where model refuses to call tool, so fallback replaces reply.
+	chatSrv.enqueueDeviceEvent(testOwnerA, in1ID, chatapi.ClaimDeviceEventView{
+		EventID: evID, ExternalEventID: "srv:offline_reconcile:" + opID,
+		TaskID: taskID, OperationID: new(opID), HostID: hostID, HostName: "Office-PC",
+		TaskKind: "harness", Executor: "codex", WorkDir: "/srv/app", Title: "H09历史一致性任务",
+		TaskStatus: "waiting", EventKind: "waiting", OccurredAt: time.Now().UTC(),
+		Reconcile: &chatapi.ClaimReconcileView{
+			TaskID: taskID, OperationID: opID, Reason: "offline_reconnect",
+			Status: "pending", AllowedDecisions: []string{"continue", "adjust"},
+		},
+	})
+	chatSrv.waitStatus(t, in1ID, "done", 5*time.Second)
+
+	chatSrv.mu.Lock()
+	ownerA := chatSrv.owners[testOwnerA]
+	if len(chatSrv.replies[testOwnerA]) != 1 {
+		chatSrv.mu.Unlock()
+		t.Fatalf("expected 1 reply after turn 1, got %v", chatSrv.replies[testOwnerA])
+	}
+	fallbackReply := chatSrv.replies[testOwnerA][0]
+	historyCopy := slices.Clone(ownerA.history)
+	chatSrv.mu.Unlock()
+
+	if !strings.Contains(fallbackReply, "已按原授权自动继续") {
+		t.Fatalf("expected fallback reply, got %q", fallbackReply)
+	}
+	if len(historyCopy) < 2 {
+		t.Fatalf("expected at least 2 history records, got %d", len(historyCopy))
+	}
+	for i, rec := range historyCopy {
+		if rec.Seq != int64(i+1) {
+			t.Fatalf("expected contiguous seq %d, got %d", i+1, rec.Seq)
+		}
+	}
+	finalMsgRaw := string(historyCopy[len(historyCopy)-1].Message)
+	if !strings.Contains(finalMsgRaw, fallbackReply) {
+		t.Fatalf("persisted final assistant history %s does not match FinishReq.Reply.Content %q", finalMsgRaw, fallbackReply)
+	}
+	if strings.Contains(finalMsgRaw, staleText) {
+		t.Fatalf("persisted final assistant history retained stale pre-fallback text: %s", finalMsgRaw)
+	}
+
+	// Turn 2 on the SAME Runner: must reload authoritative history (including fallbackReply, NOT staleText).
+	chatSrv.enqueueInput(testOwnerA, in2ID, "message", []chatapi.InternalMessageView{
+		mkMsg(msg2ID, testDMA, testOwnerA, 1, "text", "刚才的离线操作最终怎么处理的？", nil),
+	}, 0)
+	chatSrv.waitStatus(t, in2ID, "done", 5*time.Second)
+
+	mu.Lock()
+	seen := turn2SeenMsgs
+	mu.Unlock()
+	if !strings.Contains(seen, fallbackReply) {
+		t.Fatalf("subsequent turn on same Runner did not receive fallbackReply %q in LLM history:\n%s", fallbackReply, seen)
+	}
+	if strings.Contains(seen, staleText) {
+		t.Fatalf("subsequent turn on same Runner still saw stale pre-fallback text %q in SDK session history:\n%s", staleText, seen)
+	}
 }

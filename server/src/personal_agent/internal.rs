@@ -187,9 +187,17 @@ async fn claim_handler(
 
 async fn get_input_handler(
     State(st): State<SharedState>,
+    headers: HeaderMap,
     Path(input_id): Path<Uuid>,
 ) -> AppResult<Json<worker::InputStatusResp>> {
-    Ok(Json(worker::get_input_status(&st, input_id).await?))
+    let lease_token = headers
+        .get(LEASE_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Ok(Json(
+        worker::get_input_status(&st, input_id, lease_token).await?,
+    ))
 }
 
 async fn renew_handler(
