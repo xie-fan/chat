@@ -1756,3 +1756,394 @@ async fn restore_backfills_record_preview_from_pre_0055_backup() {
     assert_eq!(rec.status(), 200);
     assert_eq!(rec.json::<Value>().await.unwrap()["count"], 2);
 }
+
+/// C-01: 恢复进入维护模式时，正在等待无响应宿主的 60s 产物上传 RPC 与 5s 能力查询 RPC 必须立刻唤醒并返回 503 maintenance，
+/// 释放 maintenance_gate 读锁，使 restore 在 <3s 内完成；同时禁止任何跨恢复代次（cross-epoch）的快照落库。
+#[tokio::test]
+async fn c01_restore_unblocks_immediately_while_host_rpcs_hang_and_fences_snapshots() {
+    use crate::personal_agent::{
+        api_req, create_provider_and_model, grant_models, internal_req, open_ws, put_pa,
+        spawn_pa_internal, TEST_SERVICE_TOKEN,
+    };
+    use reqwest::Method;
+    use uuid::Uuid;
+
+    let (_guard, base, st, _files_dir) = spawn_backup_env("c01rpc").await;
+    let internal = spawn_pa_internal(st.clone(), TEST_SERVICE_TOKEN).await;
+    let admin = register(&base, &format!("c01a_{}", uniq())).await;
+    let admin_id = Uuid::parse_str(&admin.id).unwrap();
+
+    // 1. 先打一份干净备份（用于稍后触发真实 restore）
+    let bk_name = create_and_wait_backup(&base, &admin.access).await;
+    let bk_bytes = download_backup(&base, &admin.access, &bk_name).await;
+
+    // 2. 配置模型、PA、配对在线宿主、快照与任务，并领取一个有效的 input lease
+    let (_p, m_id) = create_provider_and_model(
+        &base,
+        &admin.access,
+        "C01P",
+        "openai_chat",
+        "http://127.0.0.1:1/v1",
+        "sk-c01",
+        "gpt-4o",
+        "llm",
+        64_000,
+    )
+    .await;
+    grant_models(&base, &admin.access, &admin.id, &[&m_id]).await;
+    let (c, pa) = put_pa(
+        &base,
+        &admin.access,
+        json!({ "enabled": true, "primary_model_id": &m_id }),
+    )
+    .await;
+    assert_eq!(c, 200, "{pa}");
+    let dm_id = pa["dm_id"].as_str().unwrap().to_string();
+    let dm_uuid = Uuid::parse_str(&dm_id).unwrap();
+
+    let mut ws_user = open_ws(&base, &admin).await;
+    ws_send(
+        &mut ws_user,
+        &dm_id,
+        json!({ "client_msg_id": "c01-msg", "content": "拿产物" }),
+    )
+    .await;
+    let (c, claim) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({ "worker_id": "c01-w", "owner_id": &admin.id })),
+    )
+    .await;
+    assert_eq!(c, 200, "{claim}");
+    let input_id = claim["job"]["lease"]["input_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lease_token = claim["job"]["lease"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let install_id = Uuid::new_v4();
+    let (c, pair) = api_req(
+        &base,
+        Some(&admin.access),
+        Method::POST,
+        "/v1/acp/hosts/pair-local",
+        Some(json!({ "install_id": install_id, "host_name": "HangHost" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{pair}");
+    let host_id = Uuid::parse_str(pair["host_id"].as_str().unwrap()).unwrap();
+    let host_token = pair["host_token"].as_str().unwrap();
+
+    sqlx::query(
+        "INSERT INTO agent_host_snapshots
+             (host_id, user_id, local_tools_enabled, approval_mode, default_harness,
+              harnesses_json, projects_json, capabilities_json, updated_at)
+         VALUES ($1, $2, true, 'auto_read', 'auto', '[]'::jsonb, '[]'::jsonb,
+                 '{\"allowed_roots\":[\"/work\"]}'::jsonb, now())",
+    )
+    .bind(host_id)
+    .bind(admin_id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+
+    // 3. 先连接一个「收到 rpc_call 后故意不回包」的宿主 WS，再插入 running 任务（避免 on_host_connected 额外触发一次 pa_get_capabilities）
+    let (c, tick) = api_req(
+        &base,
+        Some(host_token),
+        Method::POST,
+        "/v1/acp/hosts/ws-ticket",
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{tick}");
+    let hws_url = format!(
+        "{}/v1/ws?ticket={}&role=host",
+        base.replacen("http://", "ws://", 1),
+        tick["ticket"].as_str().unwrap()
+    );
+    let (mut hws, _) = tokio_tungstenite::connect_async(&hws_url).await.unwrap();
+    hws.send(WsMsg::Text(
+        json!({
+            "type": "host_hello",
+            "install_id": install_id,
+            "name": "HangHost",
+            "os": "Linux",
+            "roots": ["/work"],
+            "run_ids": true,
+            "capabilities": ["host_first_v1", "personal_agent_v1"]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    next_of(&mut hws, "host_ready").await;
+
+    let task_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_tasks
+             (id, owner_id, dm_id, host_id, host_name, task_kind, executor, work_dir, title, status)
+         VALUES ($1, $2, $3, $4, 'HangHost', 'harness', 'codex', '/work', 'c01 hang', 'running')",
+    )
+    .bind(task_id)
+    .bind(admin_id)
+    .bind(dm_uuid)
+    .bind(host_id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+
+    // 4. 并发挂起两个持有 maintenance_gate 读锁的长 RPC：60s 产物索取 + 5s 实时能力查询
+    let fetch_url = format!(
+        "{internal}/internal/agent/inputs/{input_id}/tasks/{task_id}/artifacts/fetch"
+    );
+    let refresh_url = format!("{base}/v1/personal-agent/hosts/{host_id}?refresh=1");
+    let fetch_fut = tokio::spawn({
+        let lease_token = lease_token.clone();
+        async move {
+            let r = http()
+                .post(fetch_url)
+                .header("authorization", authz(TEST_SERVICE_TOKEN))
+                .header(chat_server::personal_agent::LEASE_TOKEN_HEADER, lease_token)
+                .json(&json!({ "path": "/work/out.png" }))
+                .send()
+                .await
+                .unwrap();
+            let code = r.status().as_u16();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            (code, body)
+        }
+    });
+    let refresh_fut = tokio::spawn({
+        let tok = admin.access.clone();
+        async move {
+            let r = http()
+                .get(refresh_url)
+                .header("authorization", authz(&tok))
+                .send()
+                .await
+                .unwrap();
+            let code = r.status().as_u16();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            (code, body)
+        }
+    });
+
+    // 等宿主 WS 收到两条 rpc_call，确认两者已进入 InFlightHostRpc::wait
+    let mut seen_methods = std::collections::BTreeSet::new();
+    tokio::time::timeout(Dur::from_secs(3), async {
+        while !(seen_methods.contains("pa_get_capabilities")
+            && seen_methods.contains("pa_upload_artifact"))
+        {
+            if let Some(Ok(WsMsg::Text(txt))) = hws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "rpc_call" {
+                    seen_methods.insert(v["method"].as_str().unwrap().to_string());
+                }
+            }
+        }
+    })
+    .await
+    .expect("host did not receive both rpc_call frames");
+
+    // 5. 发起真实 restore：必须立即打断两条长 RPC 并于 <3s 完成（绝不阻塞 5s/60s）
+    let started = std::time::Instant::now();
+    let restore_resp = restore_upload(&base, &admin.access, bk_bytes, Some("RESTORE")).await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        restore_resp.status().as_u16(),
+        200,
+        "{}",
+        restore_resp.text().await.unwrap()
+    );
+    assert!(
+        elapsed < Dur::from_secs(3),
+        "restore took too long while host RPCs were hanging: {elapsed:?}"
+    );
+
+    let (fetch_code, fetch_body) = tokio::time::timeout(Dur::from_secs(2), fetch_fut)
+        .await
+        .expect("fetch_task_artifact did not unblock promptly")
+        .unwrap();
+    assert_eq!(fetch_code, 503, "{fetch_body}");
+    assert_eq!(fetch_body["code"], "maintenance", "{fetch_body}");
+
+    let (refresh_code, refresh_body) = tokio::time::timeout(Dur::from_secs(2), refresh_fut)
+        .await
+        .expect("refresh host capabilities did not unblock promptly")
+        .unwrap();
+    assert_eq!(refresh_code, 503, "{refresh_body}");
+    assert_eq!(refresh_body["code"], "maintenance", "{refresh_body}");
+    assert!(st.acp_rpc_wait.is_empty(), "acp_rpc_wait must be cleaned up");
+
+    // 6. 跨 epoch 能力快照栅栏 + list_allowed_hosts_for_owner 中止传播：
+    //    在 query_host_capabilities 等待回执期间推进 restore_epoch（即使 maintenance 为 false），
+    //    宿主随后回包也绝不能把旧代次快照写入 agent_host_snapshots。
+    let _ = hws.close(None).await;
+    let admin2 = login_again(&base, &admin.username).await;
+    let admin2_id = Uuid::parse_str(&admin2.id).unwrap();
+    let inst1 = Uuid::new_v4();
+    let (_, p1) = api_req(
+        &base,
+        Some(&admin2.access),
+        Method::POST,
+        "/v1/acp/hosts/pair-local",
+        Some(json!({ "install_id": inst1, "host_name": "EpochHost1" })),
+    )
+    .await;
+    let hid1 = Uuid::parse_str(p1["host_id"].as_str().unwrap()).unwrap();
+    let htok1 = p1["host_token"].as_str().unwrap();
+
+    let inst2 = Uuid::new_v4();
+    let (_, p2) = api_req(
+        &base,
+        Some(&admin2.access),
+        Method::POST,
+        "/v1/acp/hosts/pair-local",
+        Some(json!({ "install_id": inst2, "host_name": "EpochHost2" })),
+    )
+    .await;
+    let hid2 = Uuid::parse_str(p2["host_id"].as_str().unwrap()).unwrap();
+    let htok2 = p2["host_token"].as_str().unwrap();
+
+    let connect_host = |tok: &str, inst: Uuid, name: &str| {
+        let base = base.clone();
+        let name = name.to_string();
+        let tok = tok.to_string();
+        async move {
+            let (_, tk) = api_req(
+                &base,
+                Some(&tok),
+                Method::POST,
+                "/v1/acp/hosts/ws-ticket",
+                None,
+            )
+            .await;
+            let url = format!(
+                "{}/v1/ws?ticket={}&role=host",
+                base.replacen("http://", "ws://", 1),
+                tk["ticket"].as_str().unwrap()
+            );
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            ws.send(WsMsg::Text(
+                json!({
+                    "type": "host_hello",
+                    "install_id": inst,
+                    "name": name,
+                    "os": "Linux",
+                    "roots": [],
+                    "run_ids": true,
+                    "capabilities": ["host_first_v1", "personal_agent_v1"]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            next_of(&mut ws, "host_ready").await;
+            ws
+        }
+    };
+    let mut hws1 = connect_host(htok1, inst1, "EpochHost1").await;
+    let mut hws2 = connect_host(htok2, inst2, "EpochHost2").await;
+
+    // 拍一份含 hid1/hid2 但 agent_host_snapshots 为空的备份
+    let bk2_name = create_and_wait_backup(&base, &admin2.access).await;
+    let bk2_bytes = download_backup(&base, &admin2.access, &bk2_name).await;
+
+    // 验证 list_allowed_hosts_for_owner(refresh_live=true) 遇到 restore 时立刻中止，
+    // 不向第二台宿主发 RPC，且即使旧代次宿主随后回包也绝不写入 agent_host_snapshots
+    let st_l = st.clone();
+    let list_task = tokio::spawn(async move {
+        chat_server::personal_agent::list_allowed_hosts_for_owner(&st_l, admin2_id, true).await
+    });
+    let (got_first, req_id_1) = tokio::time::timeout(Dur::from_secs(2), async {
+        tokio::select! {
+            req = async {
+                loop {
+                    if let Some(Ok(WsMsg::Text(txt))) = hws1.next().await {
+                        let v: Value = serde_json::from_str(&txt).unwrap();
+                        if v["type"] == "rpc_call" {
+                            return v["req_id"].as_str().unwrap().to_string();
+                        }
+                    }
+                }
+            } => (1, req),
+            req = async {
+                loop {
+                    if let Some(Ok(WsMsg::Text(txt))) = hws2.next().await {
+                        let v: Value = serde_json::from_str(&txt).unwrap();
+                        if v["type"] == "rpc_call" {
+                            return v["req_id"].as_str().unwrap().to_string();
+                        }
+                    }
+                }
+            } => (2, req),
+        }
+    })
+    .await
+    .unwrap();
+
+    let restore2 = restore_upload(&base, &admin2.access, bk2_bytes, Some("RESTORE")).await;
+    assert_eq!(restore2.status().as_u16(), 200);
+
+    // 即使旧宿主在恢复后延迟回传旧请求的成功结果，也不得落库
+    let first_ws = if got_first == 1 { &mut hws1 } else { &mut hws2 };
+    let _ = first_ws
+        .send(WsMsg::Text(
+            json!({
+                "type": "rpc_result",
+                "req_id": req_id_1,
+                "ok": true,
+                "data": {
+                    "local_tools_enabled": true,
+                    "approval_mode": "allow_all",
+                    "allowed_roots": ["/stale-epoch"]
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+
+    let list_err = tokio::time::timeout(Dur::from_secs(2), list_task)
+        .await
+        .expect("list_allowed_hosts_for_owner must unblock immediately")
+        .unwrap()
+        .unwrap_err();
+    assert!(format!("{list_err:?}").contains("maintenance"), "{list_err:?}");
+
+    // 另一台宿主绝不应再收到 pa_get_capabilities RPC
+    let other_ws = if got_first == 1 { &mut hws2 } else { &mut hws1 };
+    let extra = tokio::time::timeout(Dur::from_millis(200), async {
+        while let Some(Ok(WsMsg::Text(txt))) = other_ws.next().await {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "rpc_call" {
+                return Some(v);
+            }
+        }
+        None
+    })
+    .await;
+    assert!(
+        extra.is_err() || matches!(extra, Ok(None)),
+        "second host ({hid2}) should not receive RPC after maintenance started: {extra:?}"
+    );
+    let snap_cnt: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_host_snapshots WHERE host_id IN ($1, $2) AND user_id = $3",
+    )
+    .bind(hid1)
+    .bind(hid2)
+    .bind(admin2_id)
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(snap_cnt, 0, "cross-epoch capability snapshot must NOT be written");
+}

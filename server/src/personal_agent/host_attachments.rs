@@ -28,7 +28,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use std::io::Read;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 struct ResolvedArtifactTurnBinding {
@@ -137,26 +139,40 @@ async fn resolve_artifact_turn_binding_in_tx(
     })
 }
 
-async fn hash_stored_file_streaming(path: std::path::PathBuf) -> AppResult<String> {
-    tokio::task::spawn_blocking(move || -> Result<String, std::io::Error> {
+async fn hash_and_measure_stored_file_streaming(
+    path: std::path::PathBuf,
+) -> AppResult<(u64, String)> {
+    tokio::task::spawn_blocking(move || -> Result<(u64, String), std::io::Error> {
         let mut f = std::fs::File::open(&path)?;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
         loop {
             let n = f.read(&mut buf)?;
             if n == 0 {
                 break;
             }
+            total = total.saturating_add(n as u64);
             hasher.update(&buf[..n]);
         }
-        Ok(hex::encode(hasher.finalize()))
+        Ok((total, hex::encode(hasher.finalize())))
     })
     .await
     .map_err(|e| AppError::internal(format!("hash stored artifact worker error: {e}")))?
-    .map_err(|e| AppError::internal(format!("read stored artifact failed: {e}")))
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AppError::coded(
+                StatusCode::NOT_FOUND,
+                "attachment_unavailable",
+                "附件原文件不存在",
+            )
+        } else {
+            AppError::internal(format!("read stored artifact failed: {e}"))
+        }
+    })
 }
 
-const MAX_HOST_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+pub(super) const MAX_HOST_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 const ARTIFACT_UPLOAD_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,7 +336,7 @@ pub(super) async fn download_host_op_attachment(
     }
     devices::require_paired_host_operator_in_tx(&mut tx, owner_id, host_id).await?;
 
-    // 复用与操作登记相同的附件可见性与非撤回校验。
+    // 复用与操作登记相同的附件可见性与非撤回校验（含本任务未发送产物）。
     let att = sqlx::query_as::<_, (String, String, i64, String)>(
         "SELECT a.file_name, a.mime, a.size, a.storage_path
            FROM attachments a
@@ -335,6 +351,12 @@ pub(super) async fn download_host_op_attachment(
                      WHERE msg.attachment_id = a.id
                        AND msg.conversation_id = a.conv_id
                        AND msg.deleted_at IS NULL
+                )
+                OR EXISTS (
+                    SELECT 1 FROM agent_artifacts aa
+                     WHERE aa.attachment_id = a.id
+                       AND aa.owner_id = $2
+                       AND aa.message_id IS NULL
                 )
             )",
     )
@@ -361,14 +383,19 @@ pub(super) async fn download_host_op_attachment(
     }
 
     let disk_path = api::stored_file_path(&st.cfg.files_dir, &storage_path);
-    let bytes = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), std::io::Error> {
-        let data = std::fs::read(&disk_path)?;
-        let sha = hex::encode(Sha256::digest(&data));
-        Ok((data, sha))
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("read attachment worker error: {e}")))?
-    .map_err(|e| {
+    let (actual_size, sha256) = hash_and_measure_stored_file_streaming(disk_path.clone()).await?;
+    if actual_size == 0
+        || actual_size > MAX_HOST_ATTACHMENT_BYTES
+        || actual_size != recorded_size as u64
+    {
+        return Err(AppError::coded(
+            StatusCode::BAD_REQUEST,
+            "attachment_size_invalid",
+            "附件内容为空、大小不匹配或超出上限",
+        ));
+    }
+
+    let file = tokio::fs::File::open(&disk_path).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AppError::coded(
                 StatusCode::NOT_FOUND,
@@ -376,18 +403,10 @@ pub(super) async fn download_host_op_attachment(
                 "附件原文件不存在",
             )
         } else {
-            AppError::internal(format!("read attachment failed: {e}"))
+            AppError::internal(format!("open attachment failed: {e}"))
         }
     })?;
-
-    let (data, sha256) = bytes;
-    if data.is_empty() || data.len() as u64 > MAX_HOST_ATTACHMENT_BYTES {
-        return Err(AppError::coded(
-            StatusCode::BAD_REQUEST,
-            "attachment_size_invalid",
-            "附件内容为空或超出上限",
-        ));
-    }
+    let stream = ReaderStream::new(file);
 
     let mut resp = Response::builder()
         .status(StatusCode::OK)
@@ -396,16 +415,16 @@ pub(super) async fn download_host_op_attachment(
             HeaderValue::from_str(&mime)
                 .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
         )
-        .header(header::CONTENT_LENGTH, data.len().to_string())
+        .header(header::CONTENT_LENGTH, actual_size.to_string())
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-attachment-sha256", sha256)
-        .header("x-attachment-size", data.len().to_string());
+        .header("x-attachment-size", actual_size.to_string());
 
     if let Ok(encoded_name) = HeaderValue::from_str(&api::pct_encode(&file_name)) {
         resp = resp.header("x-attachment-name", encoded_name);
     }
 
-    resp.body(Body::from(data))
+    resp.body(Body::from_stream(stream))
         .map_err(|e| AppError::internal(format!("build attachment response: {e}")))
 }
 
@@ -420,6 +439,7 @@ pub(super) async fn upload_host_task_artifact(
 ) -> AppResult<Json<HostArtifactUploadResp>> {
     let host_ctx = auth::require_host_auth(&st, &headers).await?;
     let host_id = host_ctx.host_id;
+    let start_epoch = st.restore_epoch.load(Ordering::Acquire);
 
     // 1. 预检任务归属与宿主权限，避免未授权宿主消耗磁盘或带宽。
     let pre = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, bool, bool, bool)>(
@@ -459,13 +479,13 @@ pub(super) async fn upload_host_task_artifact(
     }
 
     // 2. 沿用 Chat 统一配额与流式落盘（owner + all bots 共用主人配额）。
-    let (quota_mb, quota_bytes, used_bytes) = api::upload_quota(&st, agent_user_id).await?;
+    let (quota_mb, quota_bytes, used_bytes) = api::upload_quota(&st, owner_id).await?;
     let max_bytes = st
         .cfg
         .upload_max_bytes
         .min(MAX_HOST_ATTACHMENT_BYTES as usize);
-    let rd = api::read_upload(
-        &st.cfg.files_dir,
+    let rd = api::read_upload_for_state(
+        &st,
         &mut mp,
         max_bytes,
         quota_bytes,
@@ -561,12 +581,8 @@ pub(super) async fn upload_host_task_artifact(
         })
         .transpose()?;
 
-    // 必须提供非空文件，并使用服务端流式计算出的真实 SHA-256，绝不信任上传方自报摘要。
-    let Some(actual_sha) = rd.file_sha256.clone().filter(|_| rd.file_size > 0) else {
-        return Err(AppError::bad_request("missing file"));
-    };
-    if let Some(ref expected) = declared_sha {
-        if expected != &actual_sha {
+    if let (Some(ref expected), Some(ref actual)) = (&declared_sha, &rd.file_sha256) {
+        if expected != actual {
             return Err(AppError::bad_request("uploaded artifact sha256 mismatch"));
         }
     }
@@ -574,7 +590,7 @@ pub(super) async fn upload_host_task_artifact(
     let safe_file_name: String = rd.file_name.chars().take(200).collect();
     let safe_mime: String = rd.mime.chars().take(120).collect();
 
-    // 3. 在统一锁序事务内校验幂等、配额、归属与落库（conversations -> personal_agents -> users -> agent_tasks）。
+    // 3. 在统一锁序事务内校验幂等、配额、归属与落库（conversations -> personal_agents -> users(owner_id) -> agent_tasks）。
     let mut tx = st.pool.begin().await?;
     sqlx::query("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE")
         .bind(dm_id)
@@ -600,7 +616,7 @@ pub(super) async fn upload_host_task_artifact(
         ));
     }
     sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-        .bind(agent_user_id)
+        .bind(owner_id)
         .fetch_one(&mut *tx)
         .await?;
     devices::require_paired_host_operator_in_tx(&mut tx, owner_id, host_id).await?;
@@ -746,14 +762,21 @@ pub(super) async fn upload_host_task_artifact(
                 None
             };
 
+            let actual_sha = rd
+                .file_sha256
+                .as_deref()
+                .filter(|_| rd.file_size > 0)
+                .ok_or_else(|| AppError::bad_request("missing file"))?;
+
             let stored_sha = match art_sha256 {
                 Some(s) => s,
                 None => {
-                    hash_stored_file_streaming(api::stored_file_path(
+                    hash_and_measure_stored_file_streaming(api::stored_file_path(
                         &st.cfg.files_dir,
                         &existing_storage_path,
                     ))
                     .await?
+                    .1
                 }
             };
 
@@ -781,6 +804,16 @@ pub(super) async fn upload_host_task_artifact(
                     StatusCode::CONFLICT,
                     "artifact_conflict",
                     "同一 client_upload_id 重放但任务轮次、绑定参数或文件内容不一致",
+                ));
+            }
+
+            if st.maintenance.load(Ordering::Acquire)
+                || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+            {
+                return Err(AppError::coded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "maintenance",
+                    "服务维护中，请稍后",
                 ));
             }
 
@@ -829,16 +862,45 @@ pub(super) async fn upload_host_task_artifact(
         }
     }
 
+    let auth_settings = crate::settings::load(&mut *tx).await?;
+    let auth_quota_bytes =
+        (auth_settings.storage_quota_mb > 0).then(|| auth_settings.storage_quota_mb * 1024 * 1024);
+    let auth_used = match auth_quota_bytes {
+        Some(_) => crate::domain::storage_used_with(&mut *tx, owner_id).await?,
+        None => 0,
+    };
     if rd.over_quota {
-        return Err(AppError::payload_too_large(api::quota_message(
-            used_bytes, quota_mb,
-        )));
+        let msg = match auth_quota_bytes {
+            Some(_) => api::quota_message(auth_used, auth_settings.storage_quota_mb),
+            None => api::quota_message(used_bytes, quota_mb),
+        };
+        return Err(AppError::payload_too_large(msg));
     }
+    if let Some(qb) = auth_quota_bytes {
+        if auth_used.saturating_add(actual_size) > qb {
+            return Err(AppError::payload_too_large(api::quota_message(
+                auth_used,
+                auth_settings.storage_quota_mb,
+            )));
+        }
+    }
+    let Some(actual_sha) = rd.file_sha256.clone().filter(|_| rd.file_size > 0) else {
+        return Err(AppError::bad_request("missing file"));
+    };
     let Some(file) = rd.file.filter(|f| f.size > 0) else {
         return Err(AppError::bad_request("missing file"));
     };
+    if st.maintenance.load(Ordering::Acquire)
+        || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+    {
+        return Err(AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance",
+            "服务维护中，请稍后",
+        ));
+    }
 
-    let att_view = api::store_upload(
+    let (att_view, mut stored_guard) = api::store_upload(
         &st,
         &mut tx,
         agent_user_id,
@@ -890,6 +952,7 @@ pub(super) async fn upload_host_task_artifact(
     }
 
     tx.commit().await?;
+    stored_guard.disarm();
 
     if let Some(p) = newly_posted {
         crate::ws::broadcast_posted(&st, dm_id, &p).await;
@@ -930,6 +993,14 @@ pub(crate) async fn fetch_task_artifact_for_lease(
     req: FetchTaskArtifactReq,
 ) -> AppResult<HostArtifactUploadResp> {
     let ctx = worker::verify_active_lease(st, input_id, lease_token).await?;
+    let start_epoch = st.restore_epoch.load(Ordering::Acquire);
+    if st.maintenance.load(Ordering::Acquire) {
+        return Err(AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance",
+            "服务维护中，请稍后",
+        ));
+    }
 
     let source_kind = sqlx::query_scalar::<_, String>(
         "SELECT source_kind FROM agent_inputs WHERE id = $1 AND owner_id = $2",
@@ -1108,6 +1179,16 @@ pub(crate) async fn fetch_task_artifact_for_lease(
         },
     )
     .await?;
+
+    if st.maintenance.load(Ordering::Acquire)
+        || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+    {
+        return Err(AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance",
+            "服务维护中，请稍后",
+        ));
+    }
 
     serde_json::from_value::<HostArtifactUploadResp>(data)
         .map_err(|e| AppError::internal(format!("invalid host artifact upload response: {e}")))

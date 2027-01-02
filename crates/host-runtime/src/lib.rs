@@ -55,6 +55,21 @@ pub(crate) fn http_client_for_url(raw: &str) -> reqwest::Client {
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
+pub(crate) fn http_client_for_artifact_transfer(
+    raw: &str,
+    timeout: std::time::Duration,
+) -> reqwest::Client {
+    ensure_rustls_provider();
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(timeout);
+    if is_loopback_url(raw) {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
 pub(crate) fn http_client_with_timeout(timeout: std::time::Duration) -> reqwest::Client {
     ensure_rustls_provider();
     reqwest::Client::builder()
@@ -131,4 +146,70 @@ pub fn maybe_run_acp_host_cli() -> bool {
 
 pub fn run_headless_cli() {
     daemon::run_cli();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn artifact_transfer_client_enforces_custom_timeout_and_no_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.contains("/redirect") {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let fast_client =
+            http_client_for_artifact_transfer(&base, std::time::Duration::from_millis(120));
+        let err = fast_client
+            .get(format!("{base}/slow"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout(), "expected timeout error, got {err}");
+
+        let redirect_resp = fast_client
+            .get(format!("{base}/redirect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redirect_resp.status().as_u16(), 302);
+
+        // Longer transfer client succeeds on the same slow endpoint.
+        let patient_client =
+            http_client_for_artifact_transfer(&base, std::time::Duration::from_secs(2));
+        let ok_resp = patient_client
+            .get(format!("{base}/slow"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status().as_u16(), 200);
+
+        srv.abort();
+    }
 }

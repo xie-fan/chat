@@ -1,10 +1,12 @@
 package tasks
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -962,6 +964,157 @@ func TestFetchTaskArtifactToolAndArtifactFormatting(t *testing.T) {
 	for _, want := range []string{"artifacts (1):", "attachment_id=" + attID, "message_id=" + msgID, "release-report.pdf"} {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("formatTaskDetail missing %q in:\n%s", want, detail)
+		}
+	}
+}
+
+func TestFetchTaskArtifactTimeoutTraceabilityAndDeterministicRetry(t *testing.T) {
+	const (
+		svcToken = "service-token-for-artifact-timeout-plugin-test-123456"
+		inputID  = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+		leaseTok = "pat_artifact_timeout_lease"
+		taskID   = "11111111-1111-1111-1111-111111111111"
+		artID    = "22222222-2222-2222-2222-222222222222"
+		attID    = "33333333-3333-3333-3333-333333333333"
+		msgID    = "44444444-4444-4444-4444-444444444444"
+	)
+
+	var (
+		mu        sync.Mutex
+		uploadIDs []string
+		attempts  int
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /internal/agent/inputs/{id}/hosts", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(110 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]chatapi.PersonalAgentHostView{})
+	})
+	mux.HandleFunc("POST /internal/agent/inputs/{id}/tasks/{tid}/artifacts/fetch", func(w http.ResponseWriter, r *http.Request) {
+		var req chatapi.FetchTaskArtifactReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		attempts++
+		cur := attempts
+		uploadIDs = append(uploadIDs, req.ClientUploadID)
+		mu.Unlock()
+
+		switch {
+		case strings.Contains(req.Path, "gateway-timeout"):
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":  "gateway_timeout",
+				"error": "宿主机器响应超时",
+			})
+			return
+		case cur == 1:
+			// Simulate slow RPC exceeding short artifact timeout on first attempt.
+			select {
+			case <-time.After(160 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		default:
+			// Subsequent slow response (100ms) succeeds within artifactHTTPClient timeout (> httpClient 40ms).
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			_ = json.NewEncoder(w).Encode(chatapi.HostArtifactUploadResp{
+				ArtifactID:   artID,
+				AttachmentID: attID,
+				MessageID:    new(msgID),
+				TaskID:       taskID,
+				FileName:     "slow-bundle.zip",
+				MIME:         "application/zip",
+				Size:         8192,
+				Source:       "on_demand",
+				SourcePath:   new(req.Path),
+				Replayed:     cur == 2,
+			})
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	parsedSrv, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	// Normal httpClient uses 40ms timeout while artifactHTTPClient is configured separately.
+	client := chatapi.NewClient(srv.URL, svcToken, 40*time.Millisecond, nil)
+	client.SetArtifactFetchTimeout(35 * time.Millisecond)
+	plugin := NewTaskPlugin(client, nil)
+	byName := make(map[string]int, len(plugin.Tools))
+	for i, tl := range plugin.Tools {
+		byName[tl.Definition().Name] = i
+	}
+	fetchTool := plugin.Tools[byName[ToolFetchTaskArtifact]]
+	discoverTool := plugin.Tools[byName[ToolDiscoverDevices]]
+
+	userCtx := chattools.WithTurnScope(t.Context(), &chattools.TurnScope{
+		InputID:    inputID,
+		LeaseToken: leaseTok,
+		SourceKind: "message",
+	})
+
+	const slowPath = `C:\work\repo\dist\slow-bundle.zip`
+	wantUploadID := DeriveArtifactUploadID(inputID, taskID, slowPath)
+	args := json.RawMessage(`{"task_id":"` + taskID + `","path":"C:\\work\\repo\\dist\\slow-bundle.zip"}`)
+
+	// 1. Timeout returns clear traceable tool output without leaking base URL or tokens.
+	timeoutOut, err := fetchTool.Execute(userCtx, args)
+	if err != nil {
+		t.Fatalf("fetch timeout should return traceable tool message, got err=%v", err)
+	}
+	for _, want := range []string{"提取任务产物超时", taskID, wantUploadID, "artifact fetch timeout"} {
+		if !strings.Contains(timeoutOut.Content, want) {
+			t.Fatalf("timeout output missing %q in:\n%s", want, timeoutOut.Content)
+		}
+	}
+	for _, forbidden := range []string{srv.URL, parsedSrv.Host, svcToken, leaseTok} {
+		if strings.Contains(timeoutOut.Content, forbidden) {
+			t.Fatalf("timeout output leaked %q in:\n%s", forbidden, timeoutOut.Content)
+		}
+	}
+
+	// 2. Retry with artifact timeout > httpTimeout (300ms vs 40ms) succeeds on slow response (100ms)
+	//    and sends identical deterministic client_upload_id so server replays without duplicate delivery.
+	client.SetArtifactFetchTimeout(300 * time.Millisecond)
+	replayOut, err := fetchTool.Execute(userCtx, args)
+	if err != nil || !strings.Contains(replayOut.Content, "幂等重放") || !strings.Contains(replayOut.Content, attID) {
+		t.Fatalf("retry after timeout = (%+v, %v)", replayOut, err)
+	}
+
+	mu.Lock()
+	gotIDs := append([]string(nil), uploadIDs...)
+	mu.Unlock()
+	if len(gotIDs) != 2 || gotIDs[0] != wantUploadID || gotIDs[1] != wantUploadID {
+		t.Fatalf("deterministic client_upload_id mismatch across timeout retry: %v (want %s)", gotIDs, wantUploadID)
+	}
+
+	// Normal discover_devices still uses the 40ms httpClient timeout and fails on 110ms response.
+	if _, err := discoverTool.Execute(userCtx, json.RawMessage(`{}`)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("discover_devices should still use 40ms httpClient timeout, got %v", err)
+	}
+
+	// 3. Server 504 gateway_timeout surfaces traceable error with task_id and deterministic upload id.
+	gwOut, err := fetchTool.Execute(userCtx, json.RawMessage(`{"task_id":"`+taskID+`","path":"C:\\work\\repo\\gateway-timeout.bin"}`))
+	if err != nil {
+		t.Fatalf("gateway_timeout should return traceable tool message, got err=%v", err)
+	}
+	wantGWUploadID := DeriveArtifactUploadID(inputID, taskID, `C:\work\repo\gateway-timeout.bin`)
+	for _, want := range []string{"gateway_timeout", "504", taskID, wantGWUploadID, "宿主机器响应超时"} {
+		if !strings.Contains(gwOut.Content, want) {
+			t.Fatalf("gateway_timeout output missing %q in:\n%s", want, gwOut.Content)
 		}
 	}
 }

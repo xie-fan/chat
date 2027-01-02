@@ -230,6 +230,13 @@ pub(super) async fn finish_edit(
 /// bot 上传的算在主人名下：传主人或他的任一个 bot，都按「主人 + 他全部 bot」合计，
 /// 共用主人那一份配额（不然每建一个 bot 就多一份配额）。
 pub async fn storage_used(pool: &PgPool, uid: Uuid) -> Result<i64, sqlx::Error> {
+    storage_used_with(pool, uid).await
+}
+
+pub async fn storage_used_with<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    uid: Uuid,
+) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
         "SELECT (
             COALESCE((SELECT SUM(size)::bigint
@@ -251,7 +258,7 @@ pub async fn storage_used(pool: &PgPool, uid: Uuid) -> Result<i64, sqlx::Error> 
         )::bigint",
     )
     .bind(uid)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
 }
 

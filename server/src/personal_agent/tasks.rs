@@ -594,6 +594,12 @@ async fn validate_attachments_in_tx(
                        AND msg.conversation_id = a.conv_id
                        AND msg.deleted_at IS NULL
                 )
+                OR EXISTS (
+                    SELECT 1 FROM agent_artifacts aa
+                     WHERE aa.attachment_id = a.id
+                       AND aa.owner_id = $2
+                       AND aa.message_id IS NULL
+                )
             )",
     )
     .bind(attachment_ids)
@@ -609,7 +615,10 @@ async fn validate_attachments_in_tx(
         ));
     }
 
-    let max_single = (st.cfg.upload_max_bytes as i64).max(25 * 1024 * 1024);
+    let max_single = (st.cfg.upload_max_bytes as i64).clamp(
+        25 * 1024 * 1024,
+        super::host_attachments::MAX_HOST_ATTACHMENT_BYTES as i64,
+    );
     let mut total_size: i64 = 0;
     let mut has_image = false;
     for (_, size, mime) in rows {

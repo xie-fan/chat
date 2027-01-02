@@ -5,11 +5,15 @@ use crate::pa_executor::{
     is_terminal_pa_status, now_rfc3339, PaCancelOutcome, PaCancelScopeFilter, PaOperationRow,
     PaOutboxEvent, PaSubmitOutcome, RevocationCancelReport,
 };
-use crate::personal_agent::{normalize_server_url, PersonalAgentScope};
+use crate::personal_agent::{
+    normalized_dir_key, normalize_server_url, PersonalAgentLocalSettings, PersonalAgentScope,
+};
 use crate::store::HostStore;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::json;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const OP_SELECT_COLS: &str = "\
@@ -914,6 +918,158 @@ impl HostStore {
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         Ok(iter.filter_map(Result::ok).collect())
+    }
+
+    pub fn pa_list_active_staged_op_ids(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT operation_id
+                   FROM pa_operations
+                  WHERE status IN ('accepted', 'running')",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        Ok(iter.filter_map(Result::ok).collect())
+    }
+
+    pub fn pa_list_staged_tmp_roots(&self) -> Result<Vec<PathBuf>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT staging_dir FROM pa_staged_attachments")
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in iter.flatten() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(parent) = Path::new(trimmed).parent() {
+                let clean = crate::dirs::clean_path_str(parent);
+                let key = normalized_dir_key(&clean);
+                if !key.is_empty() && seen.insert(key) {
+                    out.push(PathBuf::from(clean));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn pa_list_known_staging_base_roots(&self) -> Result<Vec<PathBuf>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_candidate = |path: PathBuf| {
+            if path.as_os_str().is_empty() {
+                return;
+            }
+            let resolved = path.canonicalize().unwrap_or(path);
+            if crate::dirs::is_sensitive_path(&resolved) {
+                return;
+            }
+            let clean = crate::dirs::clean_path_str(&resolved);
+            let key = normalized_dir_key(&clean);
+            if !key.is_empty() && seen.insert(key) {
+                out.push(PathBuf::from(clean));
+            }
+        };
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT settings_json FROM personal_agent_settings")
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for raw in iter.flatten() {
+                if let Ok(mut settings) = serde_json::from_str::<PersonalAgentLocalSettings>(&raw) {
+                    settings.ensure_canonical();
+                    for root in settings.authorized_roots() {
+                        push_candidate(root);
+                    }
+                    for raw_root in settings
+                        .allowed_roots
+                        .iter()
+                        .chain(settings.projects.iter().flat_map(|p| p.directories.iter()))
+                    {
+                        let p = crate::pa_attachments::resolve_harness_work_dir(raw_root);
+                        push_candidate(p);
+                    }
+                }
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT candidate_json FROM pa_discovered_projects")
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for raw in iter.flatten() {
+                if let Ok(proj) =
+                    serde_json::from_str::<crate::pa_discovery::StoredDiscoveredProject>(&raw)
+                {
+                    for dir in proj.directories {
+                        let p = crate::pa_attachments::resolve_harness_work_dir(&dir);
+                        push_candidate(p);
+                    }
+                }
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT staging_dir FROM pa_staged_attachments")
+                .map_err(|e| e.to_string())?;
+            let iter = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for raw in iter.flatten() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(base) = Path::new(trimmed).parent().and_then(|p| p.parent()) {
+                    push_candidate(base.to_path_buf());
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub fn pa_prune_staged_dir(&self, op_dir_name: &str, op_dir_path: &str) -> Result<usize, String> {
+        let raw_name = op_dir_name.trim();
+        let raw_path = op_dir_path.trim();
+        let clean_path = crate::dirs::clean_path_str(Path::new(raw_path));
+        let conn = self.conn.lock().unwrap();
+        let deleted = if let Ok(uuid) = Uuid::parse_str(raw_name) {
+            let hyphenated = uuid.hyphenated().to_string();
+            let simple = uuid.simple().to_string();
+            conn.execute(
+                "DELETE FROM pa_staged_attachments
+                  WHERE operation_id IN (?1, ?2, ?3)
+                     OR staging_dir IN (?4, ?5)",
+                params![hyphenated, simple, raw_name, raw_path, clean_path],
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            conn.execute(
+                "DELETE FROM pa_staged_attachments
+                  WHERE operation_id = ?1
+                     OR staging_dir IN (?2, ?3)",
+                params![raw_name, raw_path, clean_path],
+            )
+            .map_err(|e| e.to_string())?
+        };
+        Ok(deleted)
     }
 
     pub fn pa_list_active_operation_users(

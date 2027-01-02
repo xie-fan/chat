@@ -611,6 +611,56 @@ async fn create_provider(
     Ok((StatusCode::CREATED, Json(AdminProviderView::from(row))))
 }
 
+async fn collect_affected_users_for_provider_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    provider_id: Uuid,
+) -> AppResult<Vec<Uuid>> {
+    let uids = sqlx::query_scalar::<_, Uuid>(
+        "SELECT DISTINCT uid
+           FROM (
+               SELECT g.user_id AS uid
+                 FROM agent_user_model_grants g
+                 JOIN agent_models m ON m.id = g.model_id
+                WHERE m.provider_id = $1
+               UNION
+               SELECT pa.owner_id AS uid
+                 FROM personal_agents pa
+                 JOIN agent_models m
+                   ON m.id IN (pa.primary_model_id, pa.summary_model_id, pa.stt_model_id)
+                WHERE m.provider_id = $1
+           ) t",
+    )
+    .bind(provider_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(uids)
+}
+
+async fn collect_affected_users_for_model_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    model_id: Uuid,
+) -> AppResult<Vec<Uuid>> {
+    let uids = sqlx::query_scalar::<_, Uuid>(
+        "SELECT DISTINCT uid
+           FROM (
+               SELECT g.user_id AS uid
+                 FROM agent_user_model_grants g
+                 JOIN agent_models m ON m.id = g.model_id
+                WHERE m.id = $1
+               UNION
+               SELECT pa.owner_id AS uid
+                 FROM personal_agents pa
+                 JOIN agent_models m
+                   ON m.id IN (pa.primary_model_id, pa.summary_model_id, pa.stt_model_id)
+                WHERE m.id = $1
+           ) t",
+    )
+    .bind(model_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(uids)
+}
+
 async fn update_provider(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -703,7 +753,11 @@ async fn update_provider(
     .bind(&extra_config)
     .fetch_one(&mut *tx)
     .await?;
+    let affected_users = collect_affected_users_for_provider_in_tx(&mut tx, id).await?;
     tx.commit().await?;
+    if !affected_users.is_empty() {
+        api::notify(&st, &affected_users, "personal_agent");
+    }
     Ok(Json(AdminProviderView::from(updated)))
 }
 
@@ -713,12 +767,24 @@ async fn delete_provider(
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     auth::require_admin(&st, &headers).await?;
-    let res = sqlx::query("DELETE FROM agent_providers WHERE id = $1")
-        .bind(id)
-        .execute(&st.pool)
-        .await?;
-    if res.rows_affected() == 0 {
+    let mut tx = st.pool.begin().await?;
+    let exists = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM agent_providers WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if exists.is_none() {
         return Err(AppError::not_found("provider not found"));
+    }
+    let affected_users = collect_affected_users_for_provider_in_tx(&mut tx, id).await?;
+    sqlx::query("DELETE FROM agent_providers WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    if !affected_users.is_empty() {
+        api::notify(&st, &affected_users, "personal_agent");
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -906,7 +972,11 @@ async fn update_model(
     })?;
 
     let view = fetch_admin_model(&mut *tx, id).await?;
+    let affected_users = collect_affected_users_for_model_in_tx(&mut tx, id).await?;
     tx.commit().await?;
+    if !affected_users.is_empty() {
+        api::notify(&st, &affected_users, "personal_agent");
+    }
     Ok(Json(view))
 }
 
@@ -916,12 +986,24 @@ async fn delete_model(
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     auth::require_admin(&st, &headers).await?;
-    let res = sqlx::query("DELETE FROM agent_models WHERE id = $1")
-        .bind(id)
-        .execute(&st.pool)
-        .await?;
-    if res.rows_affected() == 0 {
+    let mut tx = st.pool.begin().await?;
+    let exists = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM agent_models WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if exists.is_none() {
         return Err(AppError::not_found("model not found"));
+    }
+    let affected_users = collect_affected_users_for_model_in_tx(&mut tx, id).await?;
+    sqlx::query("DELETE FROM agent_models WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    if !affected_users.is_empty() {
+        api::notify(&st, &affected_users, "personal_agent");
     }
     Ok(StatusCode::NO_CONTENT)
 }

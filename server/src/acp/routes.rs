@@ -8,8 +8,8 @@ use super::{
     AcpSettingsView,
 };
 use crate::api::{
-    inline_safe, pct_encode, quota_message, read_upload, serve_stored, stored_file_path,
-    upload_quota,
+    inline_safe, pct_encode, quota_message, read_upload_for_state, serve_stored, stored_file_path,
+    upload_quota, StoredFileGuard,
 };
 use crate::auth;
 use crate::error::{AppError, AppResult};
@@ -2131,10 +2131,18 @@ async fn upload_acp_file(
     headers: HeaderMap,
     mut mp: Multipart,
 ) -> AppResult<Json<AcpAttachmentView>> {
+    use std::sync::atomic::Ordering;
+
     let uid = uid_of(&headers, &st).await?;
+    let start_epoch = st.restore_epoch.load(Ordering::Acquire);
+    let quota_owner_id: Uuid =
+        sqlx::query_scalar("SELECT COALESCE(bot_owner_id, id) FROM users WHERE id = $1")
+            .bind(uid)
+            .fetch_one(&st.pool)
+            .await?;
     let (quota_mb, quota_bytes, used_bytes) = upload_quota(&st, uid).await?;
-    let rd = read_upload(
-        &st.cfg.files_dir,
+    let rd = read_upload_for_state(
+        &st,
         &mut mp,
         st.cfg.upload_max_bytes,
         quota_bytes,
@@ -2142,12 +2150,7 @@ async fn upload_acp_file(
         &["session_id"],
     )
     .await?;
-    if rd.over_quota {
-        return Err(AppError::payload_too_large(quota_message(
-            used_bytes, quota_mb,
-        )));
-    }
-    if !rd.has_file() {
+    if !rd.over_quota && !rd.has_file() {
         return Err(AppError::bad_request("missing file"));
     }
 
@@ -2161,21 +2164,77 @@ async fn upload_acp_file(
         _ => None,
     };
 
-    store_acp_upload(&st, uid, sess_id, Uuid::new_v4(), &rd)
-        .await
-        .map(Json)
+    store_acp_upload(
+        &st,
+        uid,
+        quota_owner_id,
+        start_epoch,
+        quota_mb,
+        used_bytes,
+        sess_id,
+        Uuid::new_v4(),
+        &rd,
+    )
+    .await
+    .map(Json)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn store_acp_upload(
     st: &SharedState,
     uid: Uuid,
+    quota_owner_id: Uuid,
+    start_epoch: u64,
+    quota_mb: i64,
+    used_bytes: i64,
     sess_id: Option<Uuid>,
     id: Uuid,
     rd: &crate::api::UploadRead,
 ) -> AppResult<AcpAttachmentView> {
+    use std::sync::atomic::Ordering;
+
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(quota_owner_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    let auth_settings = crate::settings::load(&mut *tx).await?;
+    let auth_quota_bytes =
+        (auth_settings.storage_quota_mb > 0).then(|| auth_settings.storage_quota_mb * 1024 * 1024);
+    let auth_used = match auth_quota_bytes {
+        Some(_) => crate::domain::storage_used_with(&mut *tx, quota_owner_id).await?,
+        None => 0,
+    };
+    if rd.over_quota {
+        let msg = match auth_quota_bytes {
+            Some(_) => quota_message(auth_used, auth_settings.storage_quota_mb),
+            None => quota_message(used_bytes, quota_mb),
+        };
+        return Err(AppError::payload_too_large(msg));
+    }
     let Some(file) = rd.file.as_ref().filter(|_| rd.has_file()) else {
         return Err(AppError::bad_request("missing file"));
     };
+    let size = file.size as i64;
+    if let Some(qb) = auth_quota_bytes {
+        if auth_used.saturating_add(size) > qb {
+            return Err(AppError::payload_too_large(quota_message(
+                auth_used,
+                auth_settings.storage_quota_mb,
+            )));
+        }
+    }
+    if st.maintenance.load(Ordering::Acquire)
+        || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+    {
+        return Err(AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance",
+            "服务维护中，请稍后",
+        ));
+    }
+
     // A retry may supply the same attachment ID. Give its file a unique
     // pathname so a rejected insert cannot overwrite the previous upload.
     let stored = format!("acp-{}", Uuid::new_v4());
@@ -2183,9 +2242,9 @@ async fn store_acp_upload(
     tokio::fs::rename(&file.path, &dest)
         .await
         .map_err(|e| AppError::internal(format!("store acp file: {e}")))?;
+    let mut stored_guard = StoredFileGuard::new(vec![dest]);
 
-    let size = file.size as i64;
-    if let Err(e) = sqlx::query(
+    sqlx::query(
         "INSERT INTO acp_attachments (id, user_id, acp_session_id, file_name, mime, size, storage_path)
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
@@ -2196,12 +2255,11 @@ async fn store_acp_upload(
     .bind(&rd.mime)
     .bind(size)
     .bind(&stored)
-    .execute(&st.pool)
-    .await
-    {
-        let _ = tokio::fs::remove_file(&dest).await;
-        return Err(e.into());
-    }
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    stored_guard.disarm();
 
     Ok(AcpAttachmentView {
         id,

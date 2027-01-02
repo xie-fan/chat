@@ -1280,9 +1280,15 @@ pub(super) async fn upload_file(
     mut mp: Multipart,
 ) -> AppResult<Json<HarnessAttachmentView>> {
     let client = require_client(&st, &headers).await?;
+    let start_epoch = st.restore_epoch.load(Ordering::Acquire);
+    let quota_owner_id: Uuid =
+        sqlx::query_scalar("SELECT COALESCE(bot_owner_id, id) FROM users WHERE id = $1")
+            .bind(client.user_id)
+            .fetch_one(&st.pool)
+            .await?;
     let (quota_mb, quota_bytes, used_bytes) = upload_quota(&st, client.user_id).await?;
-    let rd = read_upload(
-        &st.cfg.files_dir,
+    let rd = read_upload_for_state(
+        &st,
         &mut mp,
         st.cfg.upload_max_bytes,
         quota_bytes,
@@ -1290,17 +1296,47 @@ pub(super) async fn upload_file(
         &[],
     )
     .await?;
+    let _guard = st.lock_harness(client.user_id).await;
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(quota_owner_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    let auth_settings = settings::load(&mut *tx).await?;
+    let auth_quota_bytes =
+        (auth_settings.storage_quota_mb > 0).then(|| auth_settings.storage_quota_mb * 1024 * 1024);
+    let auth_used = match auth_quota_bytes {
+        Some(_) => domain::storage_used_with(&mut *tx, quota_owner_id).await?,
+        None => 0,
+    };
     if rd.over_quota {
-        return Err(AppError::payload_too_large(quota_message(
-            used_bytes, quota_mb,
-        )));
+        let msg = match auth_quota_bytes {
+            Some(_) => quota_message(auth_used, auth_settings.storage_quota_mb),
+            None => quota_message(used_bytes, quota_mb),
+        };
+        return Err(AppError::payload_too_large(msg));
+    }
+    if let Some(qb) = auth_quota_bytes {
+        if auth_used.saturating_add(rd.file_size as i64) > qb {
+            return Err(AppError::payload_too_large(quota_message(
+                auth_used,
+                auth_settings.storage_quota_mb,
+            )));
+        }
     }
     let tmp = rd
         .file
         .filter(|f| f.size > 0)
         .ok_or_else(|| AppError::bad_request("文件不能为空"))?;
-    let _guard = st.lock_harness(client.user_id).await;
-    let mut tx = st.pool.begin().await?;
+    if st.maintenance.load(Ordering::Acquire)
+        || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+    {
+        return Err(AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance",
+            "服务维护中，请稍后",
+        ));
+    }
     let state = client.state(&mut tx).await?;
     let (channel, _) = client.channel(&mut tx, &state.name).await?;
     let storage = format!("harn-{}", Uuid::new_v4().simple());
@@ -1320,10 +1356,9 @@ pub(super) async fn upload_file(
     tokio::fs::rename(&tmp.path, &dest)
         .await
         .map_err(AppError::internal)?;
-    if let Err(e) = tx.commit().await {
-        remove_files(&st.cfg.files_dir, vec![storage]).await;
-        return Err(e.into());
-    }
+    let mut stored_guard = StoredFileGuard::new(vec![dest]);
+    tx.commit().await?;
+    stored_guard.disarm();
     Ok(Json(view))
 }
 

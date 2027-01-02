@@ -354,6 +354,7 @@ mod rpc {
     use crate::state::{ConnMsg, PendingHostRpc, SharedState};
     use axum::http::StatusCode;
     use serde_json::{json, Value};
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use tokio::sync::oneshot;
     use uuid::Uuid;
@@ -399,6 +400,7 @@ mod rpc {
     pub(crate) struct InFlightHostRpc {
         st: SharedState,
         req_id: Uuid,
+        start_epoch: u64,
         rx: Option<oneshot::Receiver<Result<Value, String>>>,
     }
 
@@ -413,14 +415,33 @@ mod rpc {
             let Some(rx) = self.rx.take() else {
                 return Err(AppError::internal("in-flight rpc missing receiver"));
             };
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(outcome)) => Ok(outcome),
-                Ok(Err(_)) => Err(AppError::coded(
+            let maintenance_err = || {
+                AppError::coded(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "host_offline",
-                    "机器节点已断开连接",
-                )),
-                Err(_) => Err(AppError::bad_gateway("宿主机器响应超时")),
+                    "maintenance",
+                    "服务维护中，请稍后",
+                )
+            };
+            let restoring = self.st.maintenance_started.notified();
+            tokio::pin!(restoring);
+            restoring.as_mut().enable();
+            if self.st.maintenance.load(Ordering::Acquire)
+                || self.st.restore_epoch.load(Ordering::Acquire) != self.start_epoch
+            {
+                return Err(maintenance_err());
+            }
+            tokio::select! {
+                biased;
+                _ = &mut restoring => Err(maintenance_err()),
+                res = tokio::time::timeout(timeout, rx) => match res {
+                    Ok(Ok(outcome)) => Ok(outcome),
+                    Ok(Err(_)) => Err(AppError::coded(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "host_offline",
+                        "机器节点已断开连接",
+                    )),
+                    Err(_) => Err(AppError::bad_gateway("宿主机器响应超时")),
+                }
             }
         }
     }
@@ -433,6 +454,14 @@ mod rpc {
         params: Value,
         require_personal_agent_v1: bool,
     ) -> AppResult<InFlightHostRpc> {
+        let start_epoch = st.restore_epoch.load(Ordering::Acquire);
+        if st.maintenance.load(Ordering::Acquire) {
+            return Err(AppError::coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "maintenance",
+                "服务维护中，请稍后",
+            ));
+        }
         let (method, params) = validate_rpc_call(method, params)?;
         let req_id = Uuid::new_v4();
         let (wait_tx, wait_rx) = oneshot::channel();
@@ -490,6 +519,7 @@ mod rpc {
         Ok(InFlightHostRpc {
             st: st.clone(),
             req_id,
+            start_epoch,
             rx: Some(wait_rx),
         })
     }
@@ -665,6 +695,64 @@ mod rpc {
             let _ = rx2.recv().await.unwrap();
             t_drop.abort();
             let _ = t_drop.await;
+            assert!(st.acp_rpc_wait.is_empty());
+
+            // 维护模式开始时，长超时在途 RPC 立即唤醒并返回 503 maintenance 并清理 acp_rpc_wait
+            let st_maint = st.clone();
+            let t_maint = tokio::spawn(async move {
+                send_host_rpc(
+                    &st_maint,
+                    host_id,
+                    "host_status",
+                    json!({}),
+                    Duration::from_secs(60),
+                )
+                .await
+            });
+            let _ = rx2.recv().await.unwrap();
+            st.maintenance.store(true, Ordering::SeqCst);
+            st.restore_epoch.fetch_add(1, Ordering::AcqRel);
+            st.maintenance_started.notify_waiters();
+            let maint_res = tokio::time::timeout(Duration::from_secs(1), t_maint)
+                .await
+                .expect("wait should unblock immediately on maintenance_started")
+                .unwrap();
+            assert!(matches!(
+                maint_res,
+                Err(AppError::Coded {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "maintenance",
+                    ..
+                })
+            ));
+            assert!(st.acp_rpc_wait.is_empty());
+
+            // epoch 已推进（即使 maintenance 复位），在途 RPC 进入 wait 前已跨越恢复边界也必须拒绝
+            let inflight_stale =
+                start_host_rpc_raw(&st, host_id, Some(conn2), "host_status", json!({}), false);
+            assert!(matches!(
+                inflight_stale,
+                Err(AppError::Coded {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "maintenance",
+                    ..
+                })
+            ));
+            st.maintenance.store(false, Ordering::SeqCst);
+            let inflight_epoch =
+                start_host_rpc_raw(&st, host_id, Some(conn2), "host_status", json!({}), false)
+                    .unwrap();
+            let _ = rx2.recv().await.unwrap();
+            st.restore_epoch.fetch_add(1, Ordering::AcqRel);
+            let epoch_res = inflight_epoch.wait(Duration::from_secs(10)).await;
+            assert!(matches!(
+                epoch_res,
+                Err(AppError::Coded {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: "maintenance",
+                    ..
+                })
+            ));
             assert!(st.acp_rpc_wait.is_empty());
         }
     }

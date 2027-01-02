@@ -38,6 +38,38 @@ mod stored_path_tests {
         );
         assert_eq!(stored_file_path("/data/files", ".."), d.to_path_buf());
     }
+
+    #[test]
+    fn stored_file_guard_cleans_up_unless_disarmed() {
+        let dir = std::env::temp_dir().join(format!("chat-guard-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("file1");
+        let t1 = dir.join("file1.thumb.jpg");
+        std::fs::write(&f1, b"data").unwrap();
+        std::fs::write(&t1, b"thumb").unwrap();
+
+        {
+            let mut g = super::StoredFileGuard::new(vec![f1.clone()]);
+            g.push(t1.clone());
+            // armed drop removes both
+        }
+        assert!(!f1.exists(), "armed guard must remove renamed file on drop");
+        assert!(!t1.exists(), "armed guard must remove thumbnail on drop");
+
+        let f2 = dir.join("file2");
+        let t2 = dir.join("file2.thumb.jpg");
+        std::fs::write(&f2, b"data2").unwrap();
+        std::fs::write(&t2, b"thumb2").unwrap();
+        {
+            let mut g = super::StoredFileGuard::new(vec![f2.clone()]);
+            g.push(t2.clone());
+            g.disarm();
+        }
+        assert!(f2.exists(), "disarmed guard must preserve file");
+        assert!(t2.exists(), "disarmed guard must preserve thumbnail");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 pub(crate) fn pct_encode(s: &str) -> String {
@@ -87,6 +119,37 @@ impl Drop for TempUpload {
     }
 }
 
+/// 已落盘（已重命名为正式附件/缩略图）但数据库事务尚未提交的文件守卫。
+/// 仅在 `tx.commit().await?` 成功后调用 `disarm()`；若中途出错或被 cancel，Drop 时立即清理磁盘文件。
+pub(crate) struct StoredFileGuard {
+    paths: Vec<std::path::PathBuf>,
+    armed: bool,
+}
+
+impl StoredFileGuard {
+    pub(crate) fn new(paths: Vec<std::path::PathBuf>) -> Self {
+        Self { paths, armed: true }
+    }
+
+    pub(crate) fn push(&mut self, path: std::path::PathBuf) {
+        self.paths.push(path);
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StoredFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            for p in &self.paths {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
 /// multipart 读取结果：file 字段边收边写临时文件（超限/超配额排空打标，同步流式计算 SHA-256），
 /// text_fields 白名单里的普通文本字段收进 fields。
 pub(crate) struct UploadRead {
@@ -106,7 +169,18 @@ impl UploadRead {
     }
 }
 
+async fn wait_restore_signal(
+    mut slot: std::pin::Pin<&mut Option<tokio::sync::futures::Notified<'_>>>,
+) {
+    if let Some(mut n) = slot.as_mut().as_pin_mut() {
+        std::future::poll_fn(|cx| std::future::Future::poll(n.as_mut(), cx)).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// 流式读 multipart：文件本体直接落盘（不进内存），卡 upload_max_bytes 与配额，错误响应仍能送达。
+#[allow(dead_code)]
 pub(crate) async fn read_upload(
     files_dir: &str,
     mp: &mut Multipart,
@@ -115,8 +189,68 @@ pub(crate) async fn read_upload(
     used_bytes: i64,
     text_fields: &[&'static str],
 ) -> AppResult<UploadRead> {
+    read_upload_inner(
+        None,
+        files_dir,
+        mp,
+        max_bytes,
+        quota_bytes,
+        used_bytes,
+        text_fields,
+    )
+    .await
+}
+
+/// 可在维护/恢复开始时立即中断的流式 multipart 读取（`C-01`）。
+pub(crate) async fn read_upload_for_state(
+    st: &SharedState,
+    mp: &mut Multipart,
+    max_bytes: usize,
+    quota_bytes: Option<i64>,
+    used_bytes: i64,
+    text_fields: &[&'static str],
+) -> AppResult<UploadRead> {
+    read_upload_inner(
+        Some(st),
+        &st.cfg.files_dir,
+        mp,
+        max_bytes,
+        quota_bytes,
+        used_bytes,
+        text_fields,
+    )
+    .await
+}
+
+async fn read_upload_inner(
+    st: Option<&SharedState>,
+    files_dir: &str,
+    mp: &mut Multipart,
+    max_bytes: usize,
+    quota_bytes: Option<i64>,
+    used_bytes: i64,
+    text_fields: &[&'static str],
+) -> AppResult<UploadRead> {
     use sha2::{Digest, Sha256};
+    use std::sync::atomic::Ordering;
     use tokio::io::AsyncWriteExt;
+
+    let maintenance_err = || {
+        AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance",
+            "服务维护中，请稍后",
+        )
+    };
+    let restoring_slot = st.map(|s| s.maintenance_started.notified());
+    tokio::pin!(restoring_slot);
+    if let Some(mut r) = restoring_slot.as_mut().as_pin_mut() {
+        r.as_mut().enable();
+    }
+    if st.is_some_and(|s| s.maintenance.load(Ordering::Acquire)) {
+        return Err(maintenance_err());
+    }
+
     let size_error = || {
         AppError::payload_too_large(format!(
             "文件大小不能超过 {} MB",
@@ -141,11 +275,15 @@ pub(crate) async fn read_upload(
         file_sha256: None,
         over_quota: false,
     };
-    while let Some(mut field) = mp
-        .next_field()
-        .await
-        .map_err(multipart_error)?
-    {
+    loop {
+        let next_field = tokio::select! {
+            biased;
+            _ = wait_restore_signal(restoring_slot.as_mut()) => return Err(maintenance_err()),
+            res = mp.next_field() => res.map_err(multipart_error)?,
+        };
+        let Some(mut field) = next_field else {
+            break;
+        };
         let name = field.name().unwrap_or_default().to_string();
         if name == "file" && !saw_file {
             saw_file = true;
@@ -155,7 +293,7 @@ pub(crate) async fn read_upload(
             if let Some(ct) = field.content_type() {
                 rd.mime = ct.to_string();
             }
-            // 守卫先建：中途断开 / 读失败 / 写失败都不留临时文件
+            // 守卫先建：中途断开 / 读失败 / 写失败 / 恢复中断都不留临时文件
             let mut tmp = TempUpload {
                 path: std::path::Path::new(files_dir)
                     .join(format!(".upload-{}.part", Uuid::new_v4().simple())),
@@ -165,11 +303,15 @@ pub(crate) async fn read_upload(
                 .await
                 .map_err(|e| AppError::internal(format!("store file: {e}")))?;
             let mut hasher = Sha256::new();
-            while let Some(chunk) = field
-                .chunk()
-                .await
-                .map_err(multipart_error)?
-            {
+            loop {
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = wait_restore_signal(restoring_slot.as_mut()) => return Err(maintenance_err()),
+                    res = field.chunk() => res.map_err(multipart_error)?,
+                };
+                let Some(chunk) = next_chunk else {
+                    break;
+                };
                 if too_large {
                     continue; // 排空剩余 body，保证错误响应能送达
                 }
@@ -200,10 +342,11 @@ pub(crate) async fn read_upload(
                 rd.file = Some(tmp);
             }
         } else if text_fields.contains(&name.as_str()) {
-            let v = field
-                .text()
-                .await
-                .map_err(multipart_error)?;
+            let v = tokio::select! {
+                biased;
+                _ = wait_restore_signal(restoring_slot.as_mut()) => return Err(maintenance_err()),
+                res = field.text() => res.map_err(multipart_error)?,
+            };
             rd.fields.insert(name, v);
         }
     }
@@ -213,7 +356,7 @@ pub(crate) async fn read_upload(
     Ok(rd)
 }
 
-/// 写盘 + 图片尺寸/缩略图 + attachments 行。
+/// 写盘 + 图片尺寸/缩略图 + attachments 行。返回受 `StoredFileGuard` 保护的视图，调用方必须在 `tx.commit().await?` 成功后才 `disarm()`。
 pub(crate) async fn store_upload(
     st: &SharedState,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -224,7 +367,7 @@ pub(crate) async fn store_upload(
     file: TempUpload,
     duration_ms: Option<i32>,
     client_upload_id: Option<Uuid>,
-) -> AppResult<AttachmentView> {
+) -> AppResult<(AttachmentView, StoredFileGuard)> {
     let id = Uuid::new_v4();
     // 只存文件名，文件固定在 FILES_DIR 里
     let stored = id.to_string();
@@ -232,6 +375,7 @@ pub(crate) async fn store_upload(
     tokio::fs::rename(&file.path, &path)
         .await
         .map_err(|e| AppError::internal(format!("store file: {e}")))?;
+    let mut guard = StoredFileGuard::new(vec![path.clone()]);
     let size = file.size as i64;
 
     // 图片解码/缩略图（V2 P2-1）：只有图片才读回内存；CPU 密集放 blocking 池；解码失败只记日志、照常入库
@@ -263,8 +407,12 @@ pub(crate) async fn store_upload(
     let mut thumb_path = None;
     if let Some(jpg) = meta.as_ref().and_then(|m| m.thumb_jpeg.as_ref()) {
         let tp = format!("{stored}.thumb.jpg");
-        match tokio::fs::write(stored_file_path(&st.cfg.files_dir, &tp), jpg).await {
-            Ok(()) => thumb_path = Some(tp),
+        let thumb_abs_path = stored_file_path(&st.cfg.files_dir, &tp);
+        match tokio::fs::write(&thumb_abs_path, jpg).await {
+            Ok(()) => {
+                guard.push(thumb_abs_path);
+                thumb_path = Some(tp);
+            }
             Err(e) => tracing::warn!(error = %e, "write thumb failed"),
         }
     }
@@ -288,16 +436,19 @@ pub(crate) async fn store_upload(
     .bind(client_upload_id)
     .execute(&mut **tx)
     .await?;
-    Ok(AttachmentView {
-        id,
-        file_name,
-        mime,
-        size,
-        width,
-        height,
-        has_thumb: thumb_path.is_some(),
-        duration_ms,
-    })
+    Ok((
+        AttachmentView {
+            id,
+            file_name,
+            mime,
+            size,
+            width,
+            height,
+            has_thumb: thumb_path.is_some(),
+            duration_ms,
+        },
+        guard,
+    ))
 }
 
 /// multipart: conversation_id 字段 + file 字段。上传者必须是会话成员。
@@ -316,9 +467,16 @@ pub(crate) async fn upload_file_for_user(
     uid: Uuid,
     mut mp: Multipart,
 ) -> AppResult<Json<AttachmentView>> {
+    use std::sync::atomic::Ordering;
+    let start_epoch = st.restore_epoch.load(Ordering::Acquire);
+    let quota_owner_id: Uuid =
+        sqlx::query_scalar("SELECT COALESCE(bot_owner_id, id) FROM users WHERE id = $1")
+            .bind(uid)
+            .fetch_one(&st.pool)
+            .await?;
     let (quota_mb, quota_bytes, used_bytes) = upload_quota(st, uid).await?;
-    let rd = read_upload(
-        &st.cfg.files_dir,
+    let rd = read_upload_for_state(
+        st,
         &mut mp,
         st.cfg.upload_max_bytes,
         quota_bytes,
@@ -337,8 +495,18 @@ pub(crate) async fn upload_file_for_user(
         .map(|raw| Uuid::parse_str(raw.trim()).map_err(|_| AppError::bad_request("bad client_upload_id")))
         .transpose()?;
     let mut tx = st.pool.begin().await?;
+    // 统一锁序：先锁会话行，再锁配额主体用户行，避免与 personal_agent 产物上传（conversations -> users）
+    // 在 INSERT INTO attachments 获取 conversations FOR KEY SHARE 时发生死锁。
+    if sqlx::query("SELECT 1 FROM conversations WHERE id = $1 FOR UPDATE")
+        .bind(conv)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::forbidden("not a member of this conversation"));
+    }
     sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-        .bind(uid)
+        .bind(quota_owner_id)
         .fetch_one(&mut *tx)
         .await?;
     if let Some(key) = upload_key {
@@ -358,8 +526,27 @@ pub(crate) async fn upload_file_for_user(
             return Ok(Json(existing));
         }
     }
+    let auth_settings = settings::load(&mut *tx).await?;
+    let auth_quota_bytes =
+        (auth_settings.storage_quota_mb > 0).then(|| auth_settings.storage_quota_mb * 1024 * 1024);
+    let auth_used = match auth_quota_bytes {
+        Some(_) => domain::storage_used_with(&mut *tx, quota_owner_id).await?,
+        None => 0,
+    };
     if rd.over_quota {
-        return Err(AppError::payload_too_large(quota_message(used_bytes, quota_mb)));
+        let msg = match auth_quota_bytes {
+            Some(_) => quota_message(auth_used, auth_settings.storage_quota_mb),
+            None => quota_message(used_bytes, quota_mb),
+        };
+        return Err(AppError::payload_too_large(msg));
+    }
+    if let Some(qb) = auth_quota_bytes {
+        if auth_used.saturating_add(rd.file_size as i64) > qb {
+            return Err(AppError::payload_too_large(quota_message(
+                auth_used,
+                auth_settings.storage_quota_mb,
+            )));
+        }
     }
     if !rd.has_file() {
         return Err(AppError::bad_request("missing file"));
@@ -376,7 +563,16 @@ pub(crate) async fn upload_file_for_user(
         }
         None => None,
     };
-    let attachment = store_upload(
+    if st.maintenance.load(Ordering::Acquire)
+        || st.restore_epoch.load(Ordering::Acquire) != start_epoch
+    {
+        return Err(AppError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance",
+            "服务维护中，请稍后",
+        ));
+    }
+    let (attachment, mut stored_guard) = store_upload(
             st,
             &mut tx,
             uid,
@@ -389,6 +585,7 @@ pub(crate) async fn upload_file_for_user(
         )
         .await?;
     tx.commit().await?;
+    stored_guard.disarm();
     Ok(Json(attachment))
 }
 
@@ -400,9 +597,14 @@ pub(super) async fn delete_unattached_file(
 ) -> AppResult<StatusCode> {
     let uid = uid_of(&headers, &st).await?;
     let mut tx = st.pool.begin().await?;
-    // Serialize deletion with uploads from this account before taking the attachment lock.
+    // Serialize deletion with uploads from the same canonical quota owner before taking the attachment lock.
+    let quota_owner_id: Uuid =
+        sqlx::query_scalar("SELECT COALESCE(bot_owner_id, id) FROM users WHERE id = $1")
+            .bind(uid)
+            .fetch_one(&mut *tx)
+            .await?;
     sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
-        .bind(uid)
+        .bind(quota_owner_id)
         .fetch_one(&mut *tx)
         .await?;
     let row = sqlx::query_as::<_, (String, Option<String>)>(

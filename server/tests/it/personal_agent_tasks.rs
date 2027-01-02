@@ -7082,4 +7082,517 @@ async fn personal_agent_m12_managed_op_isolation_and_host_online_account_scoping
     host_unscoped.disconnect(&fx.st, host_id).await;
 }
 
+#[tokio::test]
+async fn m2_h07_host_artifact_shares_owner_quota_atomically_replay_and_mid_upload_disable() {
+    let fx = TaskFixture::new("m2_h07_art").await;
+    let (host_id, host_token, _) = fx.pair_host_with_creds(&fx.alice, "QuotaArtBox").await;
+    let alice_id = Uuid::parse_str(&fx.alice.id).unwrap();
+
+    fx.put_snapshot(
+        host_id,
+        &fx.alice.id,
+        json!({
+            "local_tools_enabled": true,
+            "approval_mode": "auto_read",
+            "default_harness": "codex",
+            "allowed_roots": ["/srv/work"],
+            "harnesses": [{ "id": "codex", "enabled": true, "installed": true, "available": true }],
+            "projects": []
+        }),
+    )
+    .await;
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let _ = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "配额测试" }),
+    )
+    .await;
+    drop(ws);
+    let job = fx.claim_for(&fx.alice).await;
+    let in_id = job["lease"]["input_id"].as_str().unwrap();
+    let tok = job["lease"]["token"].as_str().unwrap();
+    let task_id = Uuid::new_v4();
+    let op_id = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_id,
+            "op_id": op_id,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": "quota test"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+
+    // Alice is admin (first user); set 1 MiB hard quota.
+    assert_eq!(
+        admin_put_settings(&fx.base, &fx.alice, json!({ "storage_quota_mb": 1 }))
+            .await
+            .status(),
+        200
+    );
+
+    // Launch 4 concurrent 400 KiB uploads: 2 via /v1/files + 2 via host-ops/{task_id}/artifacts.
+    let chunk = vec![0x7Au8; 400 * 1024];
+    let mut art_keys = Vec::new();
+    let mut futs = Vec::new();
+    for i in 0..4 {
+        let base = fx.base.clone();
+        let dm = fx.alice_dm.clone();
+        let access = fx.alice.access.clone();
+        let htok = host_token.clone();
+        let body = chunk.clone();
+        let art_key = Uuid::new_v4();
+        if i % 2 == 1 {
+            art_keys.push(art_key);
+        }
+        futs.push(async move {
+            if i % 2 == 0 {
+                let (s, v) = upload_att(
+                    &base,
+                    &dm,
+                    &access,
+                    "human.bin",
+                    "application/octet-stream",
+                    body,
+                )
+                .await;
+                (i, s, v)
+            } else {
+                let form = reqwest::multipart::Form::new()
+                    .text("client_upload_id", art_key.to_string())
+                    .text("operation_id", op_id.to_string())
+                    .text("deliver_message", "false")
+                    .part(
+                        "file",
+                        reqwest::multipart::Part::bytes(body)
+                            .file_name("art.bin")
+                            .mime_str("application/octet-stream")
+                            .unwrap(),
+                    );
+                let r = http()
+                    .post(format!("{base}/v1/personal-agent/host-ops/{task_id}/artifacts"))
+                    .header("authorization", authz(&htok))
+                    .multipart(form)
+                    .send()
+                    .await
+                    .unwrap();
+                let s = r.status().as_u16();
+                let v: Value = r.json().await.unwrap_or(Value::Null);
+                (i, s, v)
+            }
+        });
+    }
+    let results = futures_util::future::join_all(futs).await;
+    assert_eq!(
+        results.iter().filter(|(_, s, _)| *s == 200).count(),
+        2,
+        "expected exactly 2 x 400 KiB uploads to succeed across files + artifacts: {results:?}"
+    );
+    assert_eq!(
+        results.iter().filter(|(_, s, _)| *s == 413).count(),
+        2,
+        "{results:?}"
+    );
+    assert_eq!(
+        chat_server::domain::storage_used(&fx.st.pool, alice_id)
+            .await
+            .unwrap(),
+        2 * 400 * 1024
+    );
+
+    // If an artifact upload succeeded, its client_upload_id replay (including deliver_message=true upgrade) must still succeed when remaining quota < 400 KiB.
+    if let Some((_, _, ok_art)) = results.iter().find(|(i, s, _)| *i % 2 == 1 && *s == 200) {
+        let key_idx = results
+            .iter()
+            .filter(|(i, _, _)| *i % 2 == 1)
+            .position(|(_, s, _)| *s == 200)
+            .unwrap();
+        let replay_key = art_keys[key_idx];
+        let form = reqwest::multipart::Form::new()
+            .text("client_upload_id", replay_key.to_string())
+            .text("operation_id", op_id.to_string())
+            .text("deliver_message", "true")
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(chunk.clone())
+                    .file_name("art.bin")
+                    .mime_str("application/octet-stream")
+                    .unwrap(),
+            );
+        let r = http()
+            .post(format!("{}/v1/personal-agent/host-ops/{task_id}/artifacts", fx.base))
+            .header("authorization", authz(&host_token))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let rv: Value = r.json().await.unwrap();
+        assert_eq!(rv["replayed"], true);
+        assert_eq!(rv["artifact_id"], ok_art["artifact_id"]);
+        assert!(rv["message_id"].is_string());
+    }
+
+    // Over-quota artifact upload returns 413 even if admin disables quota mid-upload.
+    let boundary = "----M2ArtOverQuota";
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let up_fut = tokio::spawn({
+        let base = fx.base.clone();
+        let htok = host_token.clone();
+        let boundary = boundary.to_string();
+        async move {
+            let r = http()
+                .post(format!("{base}/v1/personal-agent/host-ops/{task_id}/artifacts"))
+                .header("authorization", authz(&htok))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(reqwest::Body::wrap_stream(stream))
+                .send()
+                .await
+                .unwrap();
+            let s = r.status().as_u16();
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            (s, v)
+        }
+    });
+    let mut head = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"operation_id\"\r\n\r\n{op_id}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    head.extend(std::iter::repeat_n(0x55u8, 600 * 1024));
+    tx.send(Ok(head)).await.unwrap();
+    tokio::time::sleep(Dur::from_millis(120)).await;
+    assert_eq!(
+        admin_put_settings(&fx.base, &fx.alice, json!({ "storage_quota_mb": 0 }))
+            .await
+            .status(),
+        200
+    );
+    tx.send(Ok(format!("\r\n--{boundary}--\r\n").into_bytes()))
+        .await
+        .unwrap();
+    drop(tx);
+    let (s, body) = up_fut.await.unwrap();
+    assert_eq!(s, 413, "over_quota artifact upload must return 413 even after quota disabled mid-upload: {body}");
+}
+
+#[tokio::test]
+async fn m2_l02_l04_undelivered_artifact_reattach_streaming_download_and_50mib_limit() {
+    use sha2::{Digest, Sha256};
+
+    let fx = TaskFixture::new("m2_l02_l04").await;
+    let (host_id, host_token, _) = fx.pair_host_with_creds(&fx.alice, "StreamBox").await;
+    fx.put_snapshot(
+        host_id,
+        &fx.alice.id,
+        json!({
+            "local_tools_enabled": true,
+            "approval_mode": "auto_read",
+            "default_harness": "codex",
+            "allowed_roots": ["/srv/work"],
+            "harnesses": [{ "id": "codex", "enabled": true, "installed": true, "available": true }],
+            "projects": []
+        }),
+    )
+    .await;
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let _ = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "生成未发送产物再引用" }),
+    )
+    .await;
+    drop(ws);
+    let j1 = fx.claim_for(&fx.alice).await;
+    let in1 = j1["lease"]["input_id"].as_str().unwrap();
+    let tok1 = j1["lease"]["token"].as_str().unwrap();
+
+    let t1 = Uuid::new_v4();
+    let op1 = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok1),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in1}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": t1,
+            "op_id": op1,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": "make undelivered artifact"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200);
+
+    // Upload artifact with deliver_message = false (agent_artifacts.message_id IS NULL).
+    let payload_bytes: Vec<u8> = (0..=255u8).cycle().take(128 * 1024).collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload_bytes));
+    let form = reqwest::multipart::Form::new()
+        .text("client_upload_id", Uuid::new_v4().to_string())
+        .text("operation_id", op1.to_string())
+        .text("deliver_message", "false")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(payload_bytes.clone())
+                .file_name("report-undelivered.bin")
+                .mime_str("application/octet-stream")
+                .unwrap(),
+        );
+    let up = http()
+        .post(format!("{}/v1/personal-agent/host-ops/{t1}/artifacts", fx.base))
+        .header("authorization", authz(&host_token))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up.status(), 200);
+    let up_val: Value = up.json().await.unwrap();
+    assert!(up_val.get("message_id").is_none());
+    let undelivered_att_id = Uuid::parse_str(up_val["attachment_id"].as_str().unwrap()).unwrap();
+
+    // L-04: Re-attach undelivered artifact in a new task operation -> must be visible!
+    let t2 = Uuid::new_v4();
+    let op2 = Uuid::new_v4();
+    let (c, op2_resp) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok1),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in1}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": t2,
+            "op_id": op2,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": "inspect undelivered artifact",
+            "attachment_ids": [undelivered_att_id]
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "undelivered owner artifact must be attachable: {op2_resp}");
+    assert_eq!(op2_resp["operation"]["attachments"][0]["available"], true);
+
+    // Mark op2 dispatched and verify host streaming download works with exact SHA-256 and Content-Length.
+    sqlx::query("UPDATE agent_operations SET dispatch_state = 'accepted' WHERE id = $1")
+        .bind(op2)
+        .execute(&fx.st.pool)
+        .await
+        .unwrap();
+    let dl = http()
+        .get(format!(
+            "{}/v1/personal-agent/host-ops/{t2}/{op2}/attachments/{undelivered_att_id}",
+            fx.base
+        ))
+        .header("authorization", authz(&host_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), 200);
+    assert_eq!(
+        dl.headers()["content-length"].to_str().unwrap(),
+        payload_bytes.len().to_string()
+    );
+    assert_eq!(dl.headers()["x-attachment-sha256"].to_str().unwrap(), expected_sha);
+    assert_eq!(
+        dl.headers()["x-attachment-size"].to_str().unwrap(),
+        payload_bytes.len().to_string()
+    );
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), payload_bytes.as_slice());
+
+    // L-02: Single attachment > 50 MiB must be rejected by tasks/operate even if upload_max_bytes is larger.
+    let oversized_att_id = Uuid::new_v4();
+    let alice_id = Uuid::parse_str(&fx.alice.id).unwrap();
+    let dm_id = Uuid::parse_str(&fx.alice_dm).unwrap();
+    sqlx::query(
+        "INSERT INTO attachments (id, uploader_id, conv_id, file_name, mime, size, storage_path)
+         VALUES ($1, $2, $3, 'huge.bin', 'application/octet-stream', $4, $5)",
+    )
+    .bind(oversized_att_id)
+    .bind(alice_id)
+    .bind(dm_id)
+    .bind(50_i64 * 1024 * 1024 + 1)
+    .bind(oversized_att_id.to_string())
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    let (c, huge_err) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok1),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in1}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": Uuid::new_v4(),
+            "op_id": Uuid::new_v4(),
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": "reject >50MiB",
+            "attachment_ids": [oversized_att_id]
+        })),
+    )
+    .await;
+    assert_eq!(c, 400, "attachments > 50 MiB must be rejected: {huge_err}");
+}
+
+#[tokio::test]
+async fn m2_c01_host_artifact_slow_upload_aborts_immediately_on_restore() {
+    let (_db, base, st, files_dir) = spawn_backup_env("m2_c01_pa").await;
+    let _internal = spawn_pa_internal(st.clone(), TEST_SERVICE_TOKEN).await;
+    let admin = register(&base, &format!("c01pa_{}", uniq())).await;
+    let admin_id = Uuid::parse_str(&admin.id).unwrap();
+
+    let (_, model_id) = create_provider_and_model(
+        &base,
+        &admin.access,
+        "OpenAI",
+        "openai_chat",
+        "http://127.0.0.1:1/v1",
+        "sk-c01",
+        "gpt-4o",
+        "llm",
+        64_000,
+    )
+    .await;
+    grant_models(&base, &admin.access, &admin.id, &[&model_id]).await;
+    let (c, pa) = put_pa(
+        &base,
+        &admin.access,
+        json!({ "enabled": true, "primary_model_id": &model_id }),
+    )
+    .await;
+    assert_eq!(c, 200, "{pa}");
+    let dm_id = Uuid::parse_str(pa["dm_id"].as_str().unwrap()).unwrap();
+
+    let install_id = Uuid::new_v4();
+    let (c, pair) = api_req(
+        &base,
+        Some(&admin.access),
+        Method::POST,
+        "/v1/acp/hosts/pair-local",
+        Some(json!({ "install_id": install_id, "host_name": "C01ArtHost" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{pair}");
+    let host_id = Uuid::parse_str(pair["host_id"].as_str().unwrap()).unwrap();
+    let host_token = pair["host_token"].as_str().unwrap().to_string();
+
+    let task_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_tasks
+             (id, owner_id, dm_id, host_id, host_name, task_kind, executor, work_dir, title, status)
+         VALUES ($1, $2, $3, $4, 'C01ArtHost', 'harness', 'codex', '/work', 'c01 upload', 'running')",
+    )
+    .bind(task_id)
+    .bind(admin_id)
+    .bind(dm_id)
+    .bind(host_id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+
+    let bk_name = create_and_wait_backup(&base, &admin.access).await;
+    let bk_bytes = download_backup(&base, &admin.access, &bk_name).await;
+
+    let boundary = "----M2PaArtifactC01";
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let upload_fut = tokio::spawn({
+        let base = base.clone();
+        let htok = host_token.clone();
+        let boundary = boundary.to_string();
+        async move {
+            let r = http()
+                .post(format!("{base}/v1/personal-agent/host-ops/{task_id}/artifacts"))
+                .header("authorization", authz(&htok))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(reqwest::Body::wrap_stream(stream))
+                .send()
+                .await
+                .unwrap();
+            let s = r.status().as_u16();
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            (s, v)
+        }
+    });
+
+    let mut partial = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"slow-art.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    )
+    .into_bytes();
+    partial.extend(std::iter::repeat_n(0x66u8, 64 * 1024));
+    tx.send(Ok(partial)).await.unwrap();
+
+    tokio::time::timeout(Dur::from_secs(3), async {
+        loop {
+            let has_part = std::fs::read_dir(&files_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with(".upload-"));
+            if has_part {
+                break;
+            }
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("host artifact slow upload did not create .upload-*.part");
+
+    let started = std::time::Instant::now();
+    let restore_resp = restore_upload(&base, &admin.access, bk_bytes, Some("RESTORE")).await;
+    assert_eq!(restore_resp.status().as_u16(), 200);
+    assert!(started.elapsed() < Dur::from_secs(3));
+
+    let (up_status, up_body) = tokio::time::timeout(Dur::from_secs(2), upload_fut)
+        .await
+        .expect("host artifact slow upload must abort immediately on restore")
+        .unwrap();
+    assert_eq!(up_status, 503, "{up_body}");
+    assert_eq!(up_body["code"], "maintenance", "{up_body}");
+    drop(tx);
+
+    let leftover_parts: Vec<_> = std::fs::read_dir(&files_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".upload-"))
+        .collect();
+    assert!(leftover_parts.is_empty(), "temp upload files leaked: {leftover_parts:?}");
+}
+
 

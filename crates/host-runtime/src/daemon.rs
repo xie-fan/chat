@@ -140,6 +140,12 @@ impl HostRuntime {
         let store = Arc::new(HostStore::open(&data_dir)?);
         let _ = store.pa_recover_interrupted_operations();
         crate::pa_attachments::cleanup_terminal_staged_attachments(&store);
+        let base_roots = store.pa_list_known_staging_base_roots().unwrap_or_default();
+        crate::pa_attachments::cleanup_stale_staged_attachments(
+            &store,
+            &base_roots,
+            Duration::from_secs(24 * 3600),
+        );
         let engine = SupervisorEngine::new(store.clone());
         let sidecar_bridge = Arc::new(AntigravitySidecarBridge::new(data_dir.clone()));
         let desktop_account_scoped = options.desktop_account_scoped;
@@ -572,7 +578,38 @@ impl HostRuntime {
             return;
         }
         let (tx, rx) = watch::channel(false);
-        self.engine.spawn_background_loop(rx);
+        self.engine.spawn_background_loop(rx.clone());
+        let store = self.store.clone();
+        let mut stop_rx = rx;
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + Duration::from_secs(3600);
+            let mut ticker = tokio::time::interval_at(start, Duration::from_secs(3600));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        let st = store.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::pa_attachments::cleanup_terminal_staged_attachments(&st);
+                            let base_roots = st.pa_list_known_staging_base_roots().unwrap_or_default();
+                            crate::pa_attachments::cleanup_stale_staged_attachments(
+                                &st,
+                                &base_roots,
+                                Duration::from_secs(24 * 3600),
+                            );
+                        })
+                        .await;
+                    }
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         *guard = Some(tx);
     }
 
@@ -5961,5 +5998,52 @@ mod tests {
 
         srv.abort();
         rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn l12_startup_and_background_loop_clean_staged_attachments() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("host-data");
+        let work_dir = dir.path().join("workspace");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let op_done = uuid::Uuid::new_v4().hyphenated().to_string();
+        let staged_done = work_dir
+            .join(crate::pa_attachments::STAGING_ROOT_DIR_NAME)
+            .join(uuid::Uuid::parse_str(&op_done).unwrap().simple().to_string());
+        std::fs::create_dir_all(&staged_done).unwrap();
+        std::fs::write(staged_done.join("old.png"), b"old").unwrap();
+
+        {
+            let store = HostStore::open(&data_dir).unwrap();
+            let scope =
+                PersonalAgentScope::new("https://chat.example.com", "host-l12", "user-l12")
+                    .unwrap();
+            store
+                .update_personal_agent_settings(
+                    &scope,
+                    PersonalAgentLocalSettingsPatch {
+                        allowed_roots: Some(vec![work_dir.to_string_lossy().into_owned()]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            store
+                .pa_record_staged_dir(&op_done, &crate::dirs::clean_path_str(&staged_done))
+                .unwrap();
+        }
+
+        // Startup cleanup in HostRuntime::with_data_dir removes terminal/orphan staged attachments.
+        let rt = HostRuntime::with_data_dir(data_dir, Default::default()).unwrap();
+        assert!(!staged_done.exists());
+        assert!(!work_dir
+            .join(crate::pa_attachments::STAGING_ROOT_DIR_NAME)
+            .exists());
+
+        // Background loop starts (spawning schedule + hourly cleanup tasks) and exits cleanly on shutdown.
+        rt.ensure_background_loop();
+        assert!(rt.bg_started.lock().unwrap().is_some());
+        rt.shutdown_all().await;
+        assert!(rt.bg_started.lock().unwrap().is_none());
     }
 }
