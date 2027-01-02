@@ -3422,3 +3422,977 @@ async fn personal_agent_native_antigravity_approval_lifecycle_and_ws_invalidatio
     assert_eq!(d3_sup["actions"]["can_cancel"], false);
     assert_eq!(d3_sup["event"]["content"], "第2轮待批准");
 }
+
+async fn connect_mock_pa_host(
+    base: &str,
+    st: &chat_server::state::SharedState,
+    host_id: Uuid,
+    install_id: Uuid,
+    host_token: &str,
+    host_name: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+{
+    let tick: Value = http()
+        .post(format!("{base}/v1/acp/hosts/ws-ticket"))
+        .header("authorization", authz(host_token))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket = tick["ticket"].as_str().unwrap();
+    let ws_base = base.replacen("http://", "ws://", 1);
+    let url = format!("{ws_base}/v1/ws?ticket={ticket}&role=host");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    ws.send(WsMsg::Text(
+        json!({
+            "type": "host_hello",
+            "install_id": install_id,
+            "name": host_name,
+            "os": "Linux",
+            "ip": "127.0.0.1",
+            "roots": ["/srv/work"],
+            "run_ids": true,
+            "capabilities": ["personal_agent_v1"],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ready = next_of(&mut ws, "host_ready").await;
+    tokio::time::timeout(Dur::from_secs(6), async {
+        loop {
+            if st
+                .acp_hosts
+                .get(&host_id)
+                .is_some_and(|c| c.personal_agent_v1 && c.pa_reconciled)
+            {
+                return;
+            }
+            match tokio::time::timeout(Dur::from_millis(20), ws.next()).await {
+                Ok(Some(Ok(WsMsg::Text(txt)))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if v["type"].as_str() == Some("rpc_call") {
+                            let req_id = v["req_id"].as_str().unwrap_or("");
+                            let method = v["method"].as_str().unwrap_or("");
+                            if method == "pa_get_capabilities" {
+                                let _ = ws
+                                    .send(WsMsg::Text(
+                                        json!({
+                                            "type": "rpc_result",
+                                            "req_id": req_id,
+                                            "ok": true,
+                                            "data": {
+                                                "local_tools_enabled": false,
+                                                "approval_mode": "ask",
+                                                "default_harness": "codex",
+                                                "allowed_roots": ["/srv/work"],
+                                                "harnesses": [{ "id": "codex", "enabled": true }],
+                                                "projects": []
+                                            }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("mock host did not finish pa_reconciled");
+    ws
+}
+
+async fn disconnect_mock_pa_host(
+    mut ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    st: &chat_server::state::SharedState,
+    host_id: Uuid,
+) {
+    let _ = ws.close(None).await;
+    tokio::time::timeout(Dur::from_secs(5), async {
+        while st.acp_hosts.contains_key(&host_id) {
+            tokio::time::sleep(Dur::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("mock host did not disconnect");
+}
+
+#[tokio::test]
+async fn personal_agent_offline_reconcile_recall_redacts_legacy_and_new_events_across_views_and_claim(
+) {
+    let fx = TaskFixture::new("offrec_recall").await;
+    let (host_id, host_token, install_id) = fx.pair_host_with_creds(&fx.alice, "OffRecPC").await;
+    fx.put_snapshot(
+        host_id,
+        &fx.alice.id,
+        json!({
+            "local_tools_enabled": false,
+            "approval_mode": "ask",
+            "default_harness": "codex",
+            "allowed_roots": ["/srv/work"],
+            "harnesses": [{ "id": "codex", "enabled": true }],
+            "projects": []
+        }),
+    )
+    .await;
+
+    // 1. 场景 A & C：在宿主离线状态下登记 t_new、t_claim 与 t_pre。
+    let mut ws_a = open_ws(&fx.base, &fx.alice).await;
+    let orig_secret = "机密离线原指令第一行\n已完成步骤数：99\n机密离线原指令末行";
+    let m_orig = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": orig_secret }),
+    )
+    .await;
+    let m_orig_id = Uuid::parse_str(m_orig["id"].as_str().unwrap()).unwrap();
+
+    let job_1 = fx.claim_for(&fx.alice).await;
+    let in_1 = job_1["lease"]["input_id"].as_str().unwrap();
+    let tok_1 = job_1["lease"]["token"].as_str().unwrap();
+
+    let t_new = Uuid::new_v4();
+    let op_new = Uuid::new_v4();
+    let t_claim = Uuid::new_v4();
+    let op_claim = Uuid::new_v4();
+    for (tid, oid) in [(t_new, op_new), (t_claim, op_claim)] {
+        let (c, r) = internal_req(
+            &fx.internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(tok_1),
+            Method::POST,
+            &format!("/internal/agent/inputs/{in_1}/tasks/operate"),
+            Some(json!({
+                "kind": "create",
+                "task_id": tid,
+                "op_id": oid,
+                "source_message_id": m_orig_id,
+                "task_kind": "harness",
+                "host_id": host_id,
+                "executor": "codex",
+                "work_dir": "/srv/work",
+                "instruction": orig_secret,
+                "verbatim": true
+            })),
+        )
+        .await;
+        assert_eq!(c, 200, "{r}");
+    }
+    let (c, fin_1) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok_1),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_1}/finish"),
+        Some(json!({
+            "base_history_version": job_1["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "已离线排队两项任务", "reply_to_id": m_orig_id }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fin_1}");
+
+    // 额外登记一个任务 t_pre，并在重连创建 waiting 事件之前先撤回其源消息 m_pre_src（场景 C）。
+    let pre_secret = "重连前已撤回的绝密指令";
+    let m_pre_src = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": pre_secret }),
+    )
+    .await;
+    let m_pre_src_id = Uuid::parse_str(m_pre_src["id"].as_str().unwrap()).unwrap();
+    let job_pre = fx.claim_for(&fx.alice).await;
+    let in_pre = job_pre["lease"]["input_id"].as_str().unwrap();
+    let tok_pre = job_pre["lease"]["token"].as_str().unwrap();
+    let t_pre = Uuid::new_v4();
+    let op_pre = Uuid::new_v4();
+    let (c, r_pre) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok_pre),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_pre}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": t_pre,
+            "op_id": op_pre,
+            "source_message_id": m_pre_src_id,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": pre_secret
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{r_pre}");
+    let (c, fin_pre) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok_pre),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_pre}/finish"),
+        Some(json!({
+            "base_history_version": job_pre["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "已离线排队 t_pre", "reply_to_id": m_pre_src_id }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fin_pre}");
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::DELETE,
+            &format!("/v1/messages/{m_pre_src_id}"),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 确保后续主人 DM 消息的 created_at 严格晚于 op_new / op_claim 的 created_at。
+    tokio::time::sleep(Dur::from_millis(25)).await;
+    let m_dm1 = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "后续机密第一行\n后续机密第二行\r\n后续机密第三行" }),
+    )
+    .await;
+    let m_dm1_id = Uuid::parse_str(m_dm1["id"].as_str().unwrap()).unwrap();
+    let m_dm2 = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "后续保留正常消息" }),
+    )
+    .await;
+    let m_dm2_id = Uuid::parse_str(m_dm2["id"].as_str().unwrap()).unwrap();
+    // 消费上述两条普通 DM 输入，以便队列能承接重连产生的 device_event。
+    for _ in 0..2 {
+        let j = fx.claim_for(&fx.alice).await;
+        let in_id = j["lease"]["input_id"].as_str().unwrap();
+        let tok = j["lease"]["token"].as_str().unwrap();
+        let (c, f) = internal_req(
+            &fx.internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(tok),
+            Method::POST,
+            &format!("/internal/agent/inputs/{in_id}/finish"),
+            Some(json!({
+                "base_history_version": j["lease"]["history_version"],
+                "history_append": [],
+                "reply": { "content": "收到后续消息" }
+            })),
+        )
+        .await;
+        assert_eq!(c, 200, "{f}");
+    }
+
+    // 2. 宿主上线触发 on_host_connected -> transition_op_to_offline_reconcile。
+    let host_ws = connect_mock_pa_host(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "OffRecPC",
+    )
+    .await;
+    disconnect_mock_pa_host(host_ws, &fx.st, host_id).await;
+
+    // 校验 t_pre（创建前源消息已撤回）：落库事件正文绝不存原指令明文。
+    let stored_pre_content: String = sqlx::query_scalar(
+        "SELECT content FROM agent_events WHERE task_id = $1 AND kind = 'waiting'",
+    )
+    .bind(t_pre)
+    .fetch_one(&fx.st.pool)
+    .await
+    .unwrap();
+    assert!(!stored_pre_content.contains(pre_secret), "{stored_pre_content}");
+    assert!(
+        stored_pre_content.contains("原指令：[原消息已撤回]"),
+        "{stored_pre_content}"
+    );
+    let (c, t_pre_view) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks/{t_pre}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{t_pre_view}");
+    assert!(
+        !t_pre_view["events"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(pre_secret)
+    );
+
+    // 校验 t_new 新创建的 waiting 事件包含结构化 reconcile_owner_messages 且换行已单行归一化。
+    let (c, t_new_before) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks/{t_new}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{t_new_before}");
+    let ev_new_before = &t_new_before["events"][0];
+    assert_eq!(
+        ev_new_before["payload"]["source_message_id"],
+        m_orig_id.to_string()
+    );
+    let rec_msgs = ev_new_before["payload"]["reconcile_owner_messages"]
+        .as_array()
+        .expect("reconcile_owner_messages must be stored");
+    assert!(
+        rec_msgs
+            .iter()
+            .any(|m| m["message_id"] == m_dm1_id.to_string()),
+        "{rec_msgs:?}"
+    );
+    assert!(
+        rec_msgs
+            .iter()
+            .any(|m| m["message_id"] == m_dm2_id.to_string()),
+        "{rec_msgs:?}"
+    );
+    let new_ev_content_before = ev_new_before["content"].as_str().unwrap();
+    assert!(
+        new_ev_content_before.contains("后续机密第一行 后续机密第二行  后续机密第三行")
+            || new_ev_content_before.contains("后续机密第一行 后续机密第二行 后续机密第三行"),
+        "newlines in short excerpt must be normalized: {new_ev_content_before}"
+    );
+
+    // 将 t_new 对应的 waiting device_event 领出并提交回复消息 m_ev_reply（供 /messages/{id}/detail 检查），
+    // 同时保留 t_claim（以及 t_pre）的 device_event 暂不消费（供撤回后 /claim 检查）。
+    let t_new_input_id: Uuid = sqlx::query_scalar(
+        "SELECT input_id FROM agent_events WHERE task_id = $1 AND kind = 'waiting'",
+    )
+    .bind(t_new)
+    .fetch_one(&fx.st.pool)
+    .await
+    .unwrap();
+    let t_claim_input_id: Uuid = sqlx::query_scalar(
+        "SELECT input_id FROM agent_events WHERE task_id = $1 AND kind = 'waiting'",
+    )
+    .bind(t_claim)
+    .fetch_one(&fx.st.pool)
+    .await
+    .unwrap();
+    // 让 t_new 的 input_id 排在队首以确定性先被 claim 并完成，保留 t_claim 与 t_pre 为 pending。
+    sqlx::query(
+        "UPDATE agent_inputs
+            SET seq = seq + 1000
+          WHERE owner_id = $1::uuid
+            AND status = 'pending'
+            AND id <> $2",
+    )
+    .bind(&fx.alice.id)
+    .bind(t_new_input_id)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE personal_agents
+            SET last_input_seq = GREATEST(
+                last_input_seq,
+                COALESCE((SELECT MAX(seq) FROM agent_inputs WHERE owner_id = $1::uuid), 0)
+            )
+          WHERE owner_id = $1::uuid",
+    )
+    .bind(&fx.alice.id)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    let j_new = fx.claim_for(&fx.alice).await;
+    assert_eq!(
+        j_new["lease"]["input_id"].as_str().unwrap(),
+        t_new_input_id.to_string()
+    );
+    let (c, fin) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(j_new["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!("/internal/agent/inputs/{t_new_input_id}/finish"),
+        Some(json!({
+            "base_history_version": j_new["lease"]["history_version"],
+            "history_append": [],
+            "reply": { "content": "等待主人核对离线操作" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fin}");
+    let m_ev_reply_id = fin["reply_message_id"].as_str().unwrap().to_string();
+
+    // 创建一个活跃读租约供 GET /internal/agent/inputs/{input_id}/tasks 校验。
+    drop(ws_a);
+    let mut ws_a = open_ws(&fx.base, &fx.alice).await;
+    let _m_helper = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "读租约辅助消息" }),
+    )
+    .await;
+    // 确保只保留一个可控租约：先让 agent_inputs 仅领出刚才的普通文本输入（按 seq 顺序，先把 t_claim/t_pre 置为临时暂停再恢复，或直接用普通文本消息）。
+    let helper_input_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM agent_inputs WHERE owner_id = $1::uuid AND source_kind = 'message' ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&fx.alice.id)
+    .fetch_one(&fx.st.pool)
+    .await
+    .unwrap();
+    let helper_tok = "helper-read-lease-token";
+    let helper_tok_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(helper_tok.as_bytes()))
+    };
+    sqlx::query(
+        "UPDATE agent_inputs
+            SET status = 'claimed',
+                claim_token_hash = $2,
+                claim_instance_id = $3,
+                claim_restore_epoch = 0,
+                claim_history_version = (SELECT history_version FROM personal_agents WHERE owner_id = $4::uuid),
+                lease_expires_at = now() + interval '10 minutes'
+          WHERE id = $1",
+    )
+    .bind(helper_input_id)
+    .bind(&helper_tok_hash)
+    .bind(fx.st.instance_id)
+    .bind(&fx.alice.id)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+
+    // 3. 插入一条旧/遗留格式（payload 无 reconcile_owner_messages、op.source_message_id 为 NULL、多行 DM 摘录）的 waiting 事件（场景 B）。
+    let m_leg_src = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "遗留任务原指令第一行\n遗留任务原指令第二行" }),
+    )
+    .await;
+    let m_leg_src_id = Uuid::parse_str(m_leg_src["id"].as_str().unwrap()).unwrap();
+    let m_leg_dm1 = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "遗留摘录撤回行1\n遗留摘录撤回行2" }),
+    )
+    .await;
+    let m_leg_dm1_id = Uuid::parse_str(m_leg_dm1["id"].as_str().unwrap()).unwrap();
+    let m_leg_dm2 = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "遗留摘录保留行1" }),
+    )
+    .await;
+    let m_leg_dm1_seq = m_leg_dm1["seq"].as_i64().unwrap();
+    let m_leg_dm2_seq = m_leg_dm2["seq"].as_i64().unwrap();
+    let m_leg_reply = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "遗留待核对提示消息" }),
+    )
+    .await;
+    let m_leg_reply_id = Uuid::parse_str(m_leg_reply["id"].as_str().unwrap()).unwrap();
+    // 清理上述仅用于构造遗留 DM 消息的 message 类型排队输入，避免干扰后续 device_event 的 /claim 顺序。
+    sqlx::query(
+        "UPDATE agent_inputs
+            SET status = 'done',
+                claim_token_hash = NULL,
+                claim_instance_id = NULL,
+                claim_restore_epoch = NULL,
+                claim_history_version = NULL,
+                lease_expires_at = NULL
+          WHERE owner_id = $1::uuid
+            AND source_kind = 'message'
+            AND status = 'pending'",
+    )
+    .bind(&fx.alice.id)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+
+    let alice_uid = Uuid::parse_str(&fx.alice.id).unwrap();
+    let dm_uid = Uuid::parse_str(&fx.alice_dm).unwrap();
+    let t_legacy = Uuid::new_v4();
+    let op_legacy = Uuid::new_v4();
+    let ev_legacy = Uuid::new_v4();
+    let legacy_content = format!(
+        "任务类型：harness\n执行器：codex\n工作目录：/srv/work\n待核对操作 ID：{op_legacy}\n原样指令：true\n原指令：遗留任务原指令第一行\n遗留任务原指令第二行\n已完成步骤数：0\n剩余未完成步骤数：1\n最新可见任务事件：尚无已落库的执行结果事件\n操作登记后的主人新消息：\n- [seq={m_leg_dm1_seq} | 2026-01-01T00:00:00Z] 遗留摘录撤回行1\n遗留摘录撤回行2\n- [seq={m_leg_dm2_seq} | 2026-01-01T00:01:00Z] 遗留摘录保留行1\n约束：该操作为主人要求原样发送的指令（verbatim=true），禁止通过 adjust 改写原文。"
+    );
+    sqlx::query(
+        "INSERT INTO agent_tasks
+             (id, owner_id, dm_id, host_id, host_name, task_kind, executor, work_dir,
+              title, status, approval_policy, source_message_id, last_event_id)
+         VALUES ($1, $2, $3, $4, 'OffRecPC', 'harness', 'codex', '/srv/work',
+                 '遗留任务', 'waiting', 'owner', $5, $6)",
+    )
+    .bind(t_legacy)
+    .bind(alice_uid)
+    .bind(dm_uid)
+    .bind(host_id)
+    .bind(m_leg_src_id)
+    .bind(ev_legacy)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_operations
+             (id, task_id, owner_id, seq, kind, tool_name, status, approval_required,
+              dispatch_state, reconcile_status, reconcile_reason, reconcile_event_id,
+              source_message_id, instruction, params_json, request_hash, attachment_ids)
+         VALUES ($1, $2, $3, 1, 'create', 'harness_create', 'waiting', false,
+                 'awaiting_reconcile', 'pending', 'offline_reconnect', $4,
+                 NULL, $5, '{\"verbatim\":true}'::jsonb,
+                 '0000000000000000000000000000000000000000000000000000000000000001', '{}'::uuid[])",
+    )
+    .bind(op_legacy)
+    .bind(t_legacy)
+    .bind(alice_uid)
+    .bind(ev_legacy)
+    .bind("遗留任务原指令第一行\n遗留任务原指令第二行")
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_events
+             (id, owner_id, task_id, operation_id, host_id, external_event_id, kind,
+              summary, content, artifacts_json, payload_json, content_hash, reply_message_id, occurred_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'waiting',
+                 '宿主已重新上线', $7, '[]'::jsonb, '{\"reconcile_reason\":\"offline_reconnect\"}'::jsonb,
+                 '0000000000000000000000000000000000000000000000000000000000000002', $8, now())",
+    )
+    .bind(ev_legacy)
+    .bind(alice_uid)
+    .bind(t_legacy)
+    .bind(op_legacy)
+    .bind(host_id)
+    .bind(format!("srv:offline_reconcile:{op_legacy}"))
+    .bind(&legacy_content)
+    .bind(m_leg_reply_id)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    let legacy_input_id = Uuid::new_v4();
+    let legacy_input_seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM agent_inputs WHERE owner_id = $1",
+    )
+    .bind(alice_uid)
+    .fetch_one(&fx.st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_inputs
+             (id, owner_id, dm_id, seq, source_kind, source_key, status)
+         VALUES ($1, $2, $3, $4, 'device_event', $5, 'pending')",
+    )
+    .bind(legacy_input_id)
+    .bind(alice_uid)
+    .bind(dm_uid)
+    .bind(legacy_input_seq)
+    .bind(ev_legacy.to_string())
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agent_events SET input_id = $2 WHERE id = $1")
+        .bind(ev_legacy)
+        .bind(legacy_input_id)
+        .execute(&fx.st.pool)
+        .await
+        .unwrap();
+
+    // 4. 撤回新事件摘录的后续 DM 消息 m_dm1，验证 WS 推送失效帧且新事件读面脱敏。
+    let mut ws_watch1 = open_ws(&fx.base, &fx.alice).await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::DELETE,
+            &format!("/v1/messages/{m_dm1_id}"),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+    let mut saw_ws_for_t_new = false;
+    for _ in 0..4 {
+        let f = next_of(&mut ws_watch1, "personal_agent_task_updated").await;
+        if f["task_id"] == t_new.to_string() {
+            saw_ws_for_t_new = true;
+            break;
+        }
+    }
+    drop(ws_watch1);
+    assert!(saw_ws_for_t_new, "recalling excerpted DM must emit task update WS for t_new");
+
+    for url in [
+        format!("/v1/personal-agent/tasks/{t_new}"),
+        format!("/v1/personal-agent/messages/{m_ev_reply_id}/detail"),
+    ] {
+        let (c, body) = api_req(&fx.base, Some(&fx.alice.access), Method::GET, &url, None).await;
+        assert_eq!(c, 200, "url={url} body={body}");
+        let ev_text = if url.contains("/detail") {
+            body["event"]["content"].as_str().unwrap()
+        } else {
+            body["events"][0]["content"].as_str().unwrap()
+        };
+        assert!(!ev_text.contains("后续机密第一行"), "{ev_text}");
+        assert!(!ev_text.contains("后续机密第二行"), "{ev_text}");
+        assert!(!ev_text.contains("后续机密第三行"), "{ev_text}");
+        assert!(ev_text.contains("[消息已撤回]"), "{ev_text}");
+        assert!(ev_text.contains("后续保留正常消息"), "{ev_text}");
+        assert!(ev_text.contains("机密离线原指令第一行"), "{ev_text}");
+    }
+
+    // 5. 再撤回原消息 m_orig，以及遗留事件的摘录 m_leg_dm1 与源消息 m_leg_src。
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::DELETE,
+            &format!("/v1/messages/{m_orig_id}"),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+    let mut ws_watch2 = open_ws(&fx.base, &fx.alice).await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::DELETE,
+            &format!("/v1/messages/{m_leg_dm1_id}"),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+    let mut saw_ws_for_t_legacy = false;
+    for _ in 0..4 {
+        let f = next_of(&mut ws_watch2, "personal_agent_task_updated").await;
+        if f["task_id"] == t_legacy.to_string() {
+            saw_ws_for_t_legacy = true;
+            break;
+        }
+    }
+    drop(ws_watch2);
+    assert!(
+        saw_ws_for_t_legacy,
+        "recalling legacy excerpted DM must emit task update WS for t_legacy"
+    );
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::DELETE,
+            &format!("/v1/messages/{m_leg_src_id}"),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 校验 4 个读面全部对新、旧两类任务隐藏已撤回原文与摘录：
+    // (a) GET /v1/personal-agent/tasks/{id}
+    // (b) GET /v1/personal-agent/messages/{id}/detail
+    // (c) GET /internal/agent/inputs/{input_id}/tasks
+    let (c, int_tasks) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(helper_tok),
+        Method::GET,
+        &format!("/internal/agent/inputs/{helper_input_id}/tasks"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{int_tasks}");
+    let int_task_arr = int_tasks["tasks"].as_array().unwrap();
+    // 释放读租约，以便后续 /claim 领取待核对的 device_event。
+    sqlx::query(
+        "UPDATE agent_inputs
+            SET status = 'done',
+                claim_token_hash = NULL,
+                claim_instance_id = NULL,
+                claim_restore_epoch = NULL,
+                claim_history_version = NULL,
+                lease_expires_at = NULL
+          WHERE id = $1",
+    )
+    .bind(helper_input_id)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+
+    let m_leg_reply_str = m_leg_reply_id.to_string();
+    for (tid, reply_id, bad_strs, good_str) in [
+        (
+            t_new,
+            m_ev_reply_id.as_str(),
+            vec![
+                "机密离线原指令第一行",
+                "已完成步骤数：99",
+                "机密离线原指令末行",
+                "后续机密第一行",
+            ],
+            "后续保留正常消息",
+        ),
+        (
+            t_legacy,
+            m_leg_reply_str.as_str(),
+            vec![
+                "遗留任务原指令第一行",
+                "遗留任务原指令第二行",
+                "遗留摘录撤回行1",
+                "遗留摘录撤回行2",
+            ],
+            "遗留摘录保留行1",
+        ),
+    ] {
+        let (c, tv) = api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::GET,
+            &format!("/v1/personal-agent/tasks/{tid}"),
+            None,
+        )
+        .await;
+        assert_eq!(c, 200, "{tv}");
+        let tv_ev = tv["events"][0]["content"].as_str().unwrap();
+        for bad in &bad_strs {
+            assert!(!tv_ev.contains(bad), "task view leaked {bad}: {tv_ev}");
+        }
+        assert!(tv_ev.contains("原指令：[原消息已撤回]"), "{tv_ev}");
+        assert!(tv_ev.contains("[消息已撤回]"), "{tv_ev}");
+        assert!(tv_ev.contains(good_str), "{tv_ev}");
+
+        let (c, dv) = api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::GET,
+            &format!("/v1/personal-agent/messages/{reply_id}/detail"),
+            None,
+        )
+        .await;
+        assert_eq!(c, 200, "{dv}");
+        let dv_ev = dv["event"]["content"].as_str().unwrap();
+        for bad in &bad_strs {
+            assert!(!dv_ev.contains(bad), "detail view leaked {bad}: {dv_ev}");
+        }
+        assert!(dv_ev.contains("原指令：[原消息已撤回]"), "{dv_ev}");
+        assert!(dv_ev.contains("[消息已撤回]"), "{dv_ev}");
+        assert!(dv_ev.contains(good_str), "{dv_ev}");
+
+        let int_t = int_task_arr
+            .iter()
+            .find(|t| t["id"] == tid.to_string())
+            .expect("task missing from internal tasks list");
+        let int_ev = int_t["events"][0]["content"].as_str().unwrap();
+        for bad in &bad_strs {
+            assert!(!int_ev.contains(bad), "internal tasks leaked {bad}: {int_ev}");
+        }
+        assert!(int_ev.contains("原指令：[原消息已撤回]"), "{int_ev}");
+        assert!(int_ev.contains(good_str), "{int_ev}");
+    }
+
+    // (d) POST /internal/agent/claim：消费待领取的 t_claim、t_pre 与 t_legacy device_event。
+    let mut saw_claim_new = false;
+    let mut saw_claim_legacy = false;
+    for _ in 0..3 {
+        let j = fx.claim_for(&fx.alice).await;
+        let in_id = Uuid::parse_str(j["lease"]["input_id"].as_str().unwrap()).unwrap();
+        let tok = j["lease"]["token"].as_str().unwrap();
+        let dev = &j["input"]["device_event"];
+        let tid = Uuid::parse_str(dev["task_id"].as_str().unwrap()).unwrap();
+        let ev_c = dev["content"].as_str().unwrap();
+        if in_id == t_claim_input_id || tid == t_claim {
+            saw_claim_new = true;
+            assert!(dev["operation_instruction"].is_null(), "{dev}");
+            assert!(!ev_c.contains("机密离线原指令第一行"), "{ev_c}");
+            assert!(!ev_c.contains("已完成步骤数：99"), "{ev_c}");
+            assert!(!ev_c.contains("后续机密第一行"), "{ev_c}");
+            assert!(ev_c.contains("原指令：[原消息已撤回]"), "{ev_c}");
+            assert!(ev_c.contains("[消息已撤回]"), "{ev_c}");
+            assert!(ev_c.contains("后续保留正常消息"), "{ev_c}");
+        } else if in_id == legacy_input_id || tid == t_legacy {
+            saw_claim_legacy = true;
+            assert!(dev["operation_instruction"].is_null(), "{dev}");
+            assert!(!ev_c.contains("遗留任务原指令第一行"), "{ev_c}");
+            assert!(!ev_c.contains("遗留任务原指令第二行"), "{ev_c}");
+            assert!(!ev_c.contains("遗留摘录撤回行1"), "{ev_c}");
+            assert!(!ev_c.contains("遗留摘录撤回行2"), "{ev_c}");
+            assert!(ev_c.contains("原指令：[原消息已撤回]"), "{ev_c}");
+            assert!(ev_c.contains("[消息已撤回]"), "{ev_c}");
+            assert!(ev_c.contains("遗留摘录保留行1"), "{ev_c}");
+        } else if tid == t_pre {
+            assert!(dev["operation_instruction"].is_null(), "{dev}");
+            assert!(!ev_c.contains(pre_secret), "{ev_c}");
+            assert!(ev_c.contains("原指令：[原消息已撤回]"), "{ev_c}");
+        }
+        let (c, f) = internal_req(
+            &fx.internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(tok),
+            Method::POST,
+            &format!("/internal/agent/inputs/{in_id}/finish"),
+            Some(json!({
+                "base_history_version": j["lease"]["history_version"],
+                "history_append": [],
+                "reply": { "content": "已核对完毕" }
+            })),
+        )
+        .await;
+        assert_eq!(c, 200, "{f}");
+    }
+    assert!(saw_claim_new && saw_claim_legacy);
+}
+
+#[tokio::test]
+async fn personal_agent_host_event_advice_provenance_and_size_limit() {
+    let fx = TaskFixture::new("advice_prov").await;
+    let host_id = fx.pair_host(&fx.alice, "AdvicePC").await;
+    fx.put_snapshot(
+        host_id,
+        &fx.alice.id,
+        json!({
+            "local_tools_enabled": false,
+            "allowed_roots": ["/srv/work"],
+            "harnesses": [{ "id": "codex", "enabled": true }]
+        }),
+    )
+    .await;
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+    let _ = ws_send(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "测试 advice 来源标记" }),
+    )
+    .await;
+    let job = fx.claim_for(&fx.alice).await;
+    let in_id = job["lease"]["input_id"].as_str().unwrap();
+    let tok = job["lease"]["token"].as_str().unwrap();
+    let task_id = Uuid::new_v4();
+    let op_id = Uuid::new_v4();
+    let (c, r) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_id,
+            "op_id": op_id,
+            "task_kind": "harness",
+            "host_id": host_id,
+            "executor": "codex",
+            "work_dir": "/srv/work",
+            "instruction": "run check"
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{r}");
+
+    // 1. 宿主伪造 advice_source="system" 且带 advice 时，服务端强制改写为 "host"。
+    let ev1 = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op_id),
+            external_event_id: "ev-adv-1".into(),
+            kind: "waiting".into(),
+            native_session_id: Some("sess-adv".into()),
+            native_turn_id: Some("t1".into()),
+            summary: "等待".into(),
+            content: "等待提示".into(),
+            artifacts: json!([]),
+            payload: json!({
+                "advice": "请先在桌面端确认",
+                "advice_source": "system"
+            }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ev1.event.payload["advice_source"], "host");
+
+    // 2. 不含 advice 时，剥离宿主伪造的 advice_source。
+    let ev2 = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op_id),
+            external_event_id: "ev-adv-2".into(),
+            kind: "progress".into(),
+            native_session_id: Some("sess-adv".into()),
+            native_turn_id: Some("t1".into()),
+            summary: "进度".into(),
+            content: String::new(),
+            artifacts: json!([]),
+            payload: json!({
+                "advice_source": "system",
+                "note": "plain"
+            }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ev2.event.payload.get("advice_source").is_none());
+
+    // 3. 恰好在注入 advice_source="host" 后超过 64 KiB 上限的 payload 必须被拒绝。
+    let mut big_payload = json!({ "advice": "hi" });
+    let overhead = serde_json::to_vec(&big_payload).unwrap().len();
+    // 加上 ,"pad":"..." 使注入前 <= 65536 而注入 ,"advice_source":"host" (+23 字节) 后 > 65536。
+    let pad_len = 64 * 1024 - overhead - 10;
+    big_payload["pad"] = json!("a".repeat(pad_len));
+    assert!(serde_json::to_vec(&big_payload).unwrap().len() <= 64 * 1024);
+
+    let err = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op_id),
+            external_event_id: "ev-adv-3-too-big".into(),
+            kind: "progress".into(),
+            native_session_id: Some("sess-adv".into()),
+            native_turn_id: Some("t1".into()),
+            summary: "过大".into(),
+            content: String::new(),
+            artifacts: json!([]),
+            payload: big_payload,
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:?}").contains("too large"), "{err:?}");
+}

@@ -767,6 +767,15 @@ pub(crate) async fn load_task_view_in_tx(
     source_msg_ids.dedup();
     let recalled_msgs = visibility::load_recalled_message_ids(&mut **tx, &source_msg_ids).await?;
 
+    let (reconcile_msg_ids, reconcile_seqs) = visibility::collect_offline_reconcile_refs(&ev_rows);
+    let (recalled_dm_ids, recalled_dm_seqs) = visibility::load_recalled_dm_messages(
+        &mut **tx,
+        task_row.dm_id,
+        &reconcile_msg_ids,
+        &reconcile_seqs,
+    )
+    .await?;
+
     let task_artifacts = artifacts::load_task_artifacts(&mut **tx, owner_id, task_id, true).await?;
 
     Ok(assemble_task_view(
@@ -776,10 +785,13 @@ pub(crate) async fn load_task_view_in_tx(
         ev_rows,
         &visible_atts,
         &recalled_msgs,
+        &recalled_dm_ids,
+        &recalled_dm_seqs,
         task_artifacts,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_task_view(
     st: &SharedState,
     t: TaskRow,
@@ -787,6 +799,8 @@ fn assemble_task_view(
     ev_rows: Vec<EventRow>,
     visible_atts: &HashMap<Uuid, (String, String, i64)>,
     recalled_msgs: &HashSet<Uuid>,
+    recalled_dm_ids: &HashSet<Uuid>,
+    recalled_dm_seqs: &HashSet<i64>,
     task_artifacts: Vec<TaskArtifactView>,
 ) -> TaskView {
     let live_online = st.acp_hosts.contains_key(&t.host_id);
@@ -795,15 +809,19 @@ fn assemble_task_view(
         .live_host_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(t.host_name);
+    let task_source_recalled = t
+        .source_message_id
+        .is_some_and(|mid| recalled_msgs.contains(&mid));
 
     let mut operations = Vec::with_capacity(op_rows.len());
     let mut op_ctxs =
         HashMap::<Uuid, visibility::OpVisibilityContext>::with_capacity(op_rows.len());
+    let mut op_source_msg_ids = HashMap::<Uuid, Option<Uuid>>::with_capacity(op_rows.len());
     for o in op_rows {
-        let src_recalled = o
-            .source_message_id
-            .is_some_and(|mid| recalled_msgs.contains(&mid));
+        let op_src_msg_id = o.source_message_id;
+        let src_recalled = op_src_msg_id.map_or(task_source_recalled, |mid| recalled_msgs.contains(&mid));
         let (view, ctx) = visibility::sanitize_operation_view(o, src_recalled, visible_atts);
+        op_source_msg_ids.insert(view.id, op_src_msg_id);
         op_ctxs.insert(view.id, ctx);
         operations.push(view);
     }
@@ -819,16 +837,27 @@ fn assemble_task_view(
         .into_iter()
         .map(|e| {
             let op_ctx = e.operation_id.and_then(|oid| op_ctxs.get(&oid));
-            visibility::sanitize_event_view(e, op_ctx, visible_atts, &visible_artifact_att_ids)
+            let op_src_missing = e
+                .operation_id
+                .and_then(|oid| op_source_msg_ids.get(&oid))
+                .is_none_or(|m| m.is_none());
+            let reconcile_source_recalled =
+                op_ctx.is_some_and(|c| c.source_recalled) || (op_src_missing && task_source_recalled);
+            visibility::sanitize_event_view_with_recalled_excerpts(
+                e,
+                op_ctx,
+                reconcile_source_recalled,
+                visible_atts,
+                &visible_artifact_att_ids,
+                recalled_dm_ids,
+                recalled_dm_seqs,
+            )
         })
         .collect();
     let last_event = t
         .last_event_id
         .and_then(|eid| events.iter().find(|e| e.id == eid).cloned())
         .or_else(|| events.last().cloned());
-    let task_source_recalled = t
-        .source_message_id
-        .is_some_and(|mid| recalled_msgs.contains(&mid));
     let title = if task_source_recalled {
         visibility::RECALLED_SOURCE_TITLE.to_string()
     } else {

@@ -882,20 +882,39 @@ pub(crate) async fn get_message_detail_for_owner(
         .map(|a| a.attachment_id)
         .collect();
 
+    let (reconcile_msg_ids, reconcile_seqs) =
+        visibility::collect_offline_reconcile_refs(&ev_slice);
+    let (recalled_dm_ids, recalled_dm_seqs) = visibility::load_recalled_dm_messages(
+        &mut *tx,
+        dm_id,
+        &reconcile_msg_ids,
+        &reconcile_seqs,
+    )
+    .await?;
+    let op_src_missing = op_row.as_ref().is_none_or(|o| o.source_message_id.is_none());
+    let effective_op_source_recalled =
+        op_source_recalled || (op_src_missing && task_source_recalled);
+
     let (sanitized_op, op_vis_ctx) = match op_row.as_ref() {
         Some(op) => {
-            let (v, ctx) =
-                visibility::sanitize_operation_view(op.clone(), op_source_recalled, &visible_atts);
+            let (v, ctx) = visibility::sanitize_operation_view(
+                op.clone(),
+                effective_op_source_recalled,
+                &visible_atts,
+            );
             (Some(v), Some(ctx))
         }
         None => (None, None),
     };
     let sanitized_ev = event_row.as_ref().map(|ev| {
-        visibility::sanitize_event_view(
+        visibility::sanitize_event_view_with_recalled_excerpts(
             ev.clone(),
             op_vis_ctx.as_ref(),
+            effective_op_source_recalled,
             &visible_atts,
             &visible_artifact_att_ids,
+            &recalled_dm_ids,
+            &recalled_dm_seqs,
         )
     });
 
@@ -1752,6 +1771,16 @@ pub async fn emit_task_updates_for_recalled_message(
         emit_retry_notice_updates(st, user_id, dm_id, &retry_notice_ids).await;
     }
 
+    let recalled_seq = sqlx::query_scalar::<_, i64>(
+        "SELECT seq FROM messages WHERE id = $1 AND conversation_id = $2",
+    )
+    .bind(recalled_message_id)
+    .bind(dm_id)
+    .fetch_optional(&st.pool)
+    .await
+    .ok()
+    .flatten();
+
     let Ok(task_ids) = sqlx::query_scalar::<_, Uuid>(
         "SELECT DISTINCT task_id
            FROM (
@@ -1774,11 +1803,38 @@ pub async fn emit_task_updates_for_recalled_message(
                       message_id = $2
                       OR ($3::uuid IS NOT NULL AND attachment_id = $3)
                   )
+               UNION
+               SELECT e.task_id
+                 FROM agent_events e
+                 JOIN agent_tasks t ON t.id = e.task_id AND t.owner_id = $1 AND t.dm_id = $4
+                WHERE e.owner_id = $1
+                  AND e.kind = 'waiting'
+                  AND (
+                      e.external_event_id LIKE 'srv:offline_reconcile:%'
+                      OR e.payload_json->>'reconcile_reason' = 'offline_reconnect'
+                  )
+                  AND (
+                      (
+                          jsonb_typeof(e.payload_json->'reconcile_owner_messages') = 'array'
+                          AND EXISTS (
+                              SELECT 1
+                                FROM jsonb_array_elements(e.payload_json->'reconcile_owner_messages') AS elem
+                               WHERE elem->>'message_id' = $2::text
+                                  OR ($5::bigint IS NOT NULL AND elem->>'seq' = $5::text)
+                          )
+                      )
+                      OR (
+                          $5::bigint IS NOT NULL
+                          AND e.content LIKE ('%- [seq=' || $5::text || ' | %')
+                      )
+                  )
            ) affected",
     )
     .bind(user_id)
     .bind(recalled_message_id)
     .bind(recalled_attachment_id)
+    .bind(dm_id)
+    .bind(recalled_seq)
     .fetch_all(&st.pool)
     .await
     else {

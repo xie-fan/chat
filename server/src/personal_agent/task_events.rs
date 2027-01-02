@@ -655,6 +655,13 @@ pub(crate) async fn ingest_host_task_event_in_tx(
     } else {
         return Err(AppError::bad_request("event payload must be a JSON object"));
     };
+    if let Some(obj) = payload.as_object_mut() {
+        if obj.get("advice").is_some_and(|v| !v.is_null()) {
+            obj.insert("advice_source".into(), json!("host"));
+        } else {
+            obj.remove("advice_source");
+        }
+    }
     if serde_json::to_vec(&raw_artifacts)
         .map(|v| v.len())
         .unwrap_or(usize::MAX)
@@ -1499,6 +1506,7 @@ struct ClaimDeviceEventRow {
     event_id: Uuid,
     external_event_id: String,
     task_id: Uuid,
+    dm_id: Uuid,
     operation_id: Option<Uuid>,
     host_id: Uuid,
     host_name: String,
@@ -1539,7 +1547,7 @@ pub(crate) async fn load_device_event_for_input_in_tx(
     input_id: Uuid,
 ) -> AppResult<Option<ClaimDeviceEventView>> {
     let row = sqlx::query_as::<_, ClaimDeviceEventRow>(
-        "SELECT e.id AS event_id, e.external_event_id, e.task_id, e.operation_id,
+        "SELECT e.id AS event_id, e.external_event_id, e.task_id, t.dm_id, e.operation_id,
                 e.host_id, COALESCE(NULLIF(h.name, ''), t.host_name) AS host_name,
                 t.task_kind, t.executor, t.project_id, t.project_name, t.native_project_id, t.work_dir,
                 COALESCE(e.native_session_id, t.native_session_id) AS native_session_id,
@@ -1599,6 +1607,28 @@ pub(crate) async fn load_device_event_for_input_in_tx(
     let task_source_recalled = r
         .task_source_message_id
         .is_some_and(|m| recalled_msgs.contains(&m));
+    let effective_source_recalled =
+        op_source_recalled || (r.op_source_message_id.is_none() && task_source_recalled);
+
+    let mut rec_msg_ids = std::collections::HashSet::new();
+    let mut rec_seqs = std::collections::HashSet::new();
+    visibility::collect_offline_reconcile_refs_from_event(
+        &r.event_kind,
+        &r.payload_json,
+        &r.external_event_id,
+        &r.content,
+        &mut rec_msg_ids,
+        &mut rec_seqs,
+    );
+    let rec_msg_vec: Vec<Uuid> = rec_msg_ids.into_iter().collect();
+    let rec_seq_vec: Vec<i64> = rec_seqs.into_iter().collect();
+    let (recalled_dm_ids, recalled_dm_seqs) = visibility::load_recalled_dm_messages(
+        &mut **tx,
+        r.dm_id,
+        &rec_msg_vec,
+        &rec_seq_vec,
+    )
+    .await?;
 
     let task_artifacts =
         artifacts::load_task_artifacts(&mut **tx, owner_id, r.task_id, true).await?;
@@ -1625,13 +1655,23 @@ pub(crate) async fn load_device_event_for_input_in_tx(
     let visible_atts = load_visible_attachments_map(&mut **tx, owner_id, &att_vec).await?;
 
     let dispatch = visibility::is_dispatch_event(&r.event_kind, &r.payload_json);
+    let offline_reconcile = visibility::is_offline_reconcile_event(
+        &r.event_kind,
+        &r.payload_json,
+        &r.external_event_id,
+    );
     let clean_artifacts = visibility::filter_event_artifacts_for_visibility(
         r.artifacts_json,
         &visible_artifact_att_ids,
     );
     let (clean_payload, ev_hidden, ev_visible, payload_mod) =
-        visibility::sanitize_event_payload(r.payload_json, op_source_recalled, &[], &visible_atts);
-    let (clean_summary, clean_content) = if dispatch && op_source_recalled {
+        visibility::sanitize_event_payload(
+            r.payload_json,
+            effective_source_recalled,
+            &[],
+            &visible_atts,
+        );
+    let (clean_summary, clean_content) = if dispatch && effective_source_recalled {
         (
             if r.summary.is_empty() {
                 String::new()
@@ -1645,6 +1685,17 @@ pub(crate) async fn load_device_event_for_input_in_tx(
             r.summary,
             visibility::sanitize_delivered_instruction_text(&r.content, &ev_hidden, &ev_visible).0,
         )
+    } else if offline_reconcile {
+        (
+            r.summary,
+            visibility::sanitize_offline_reconcile_content(
+                &r.content,
+                &clean_payload,
+                effective_source_recalled,
+                &recalled_dm_ids,
+                &recalled_dm_seqs,
+            ),
+        )
     } else {
         (r.summary, r.content)
     };
@@ -1653,7 +1704,7 @@ pub(crate) async fn load_device_event_for_input_in_tx(
     } else {
         r.title
     };
-    let clean_op_instruction = if op_source_recalled {
+    let clean_op_instruction = if effective_source_recalled {
         None
     } else {
         r.operation_instruction

@@ -968,8 +968,8 @@ async fn transition_op_to_offline_reconcile(
         return;
     };
 
-    let task_meta = sqlx::query_as::<_, (String, String, String, Option<String>)>(
-        "SELECT task_kind, executor, work_dir, native_session_id
+    let task_meta = sqlx::query_as::<_, (String, String, String, Option<String>, Option<Uuid>)>(
+        "SELECT task_kind, executor, work_dir, native_session_id, source_message_id
            FROM agent_tasks
           WHERE id = $1 AND owner_id = $2
           FOR UPDATE",
@@ -980,7 +980,8 @@ async fn transition_op_to_offline_reconcile(
     .await
     .ok()
     .flatten();
-    let Some((task_kind, executor, work_dir, native_session_id)) = task_meta else {
+    let Some((task_kind, executor, work_dir, native_session_id, task_source_message_id)) = task_meta
+    else {
         return;
     };
 
@@ -1065,8 +1066,8 @@ async fn transition_op_to_offline_reconcile(
     .await
     .unwrap_or_default();
 
-    let recent_owner_msgs = sqlx::query_as::<_, (i64, String, DateTime<Utc>)>(
-        "SELECT seq, content, created_at
+    let recent_owner_msgs = sqlx::query_as::<_, (Uuid, i64, String, DateTime<Utc>)>(
+        "SELECT id, seq, content, created_at
            FROM messages
           WHERE conversation_id = $1
             AND sender_id = $2
@@ -1082,6 +1083,19 @@ async fn transition_op_to_offline_reconcile(
     .await
     .unwrap_or_default();
 
+    let effective_source_message_id = ops[idx].source_message_id.or(task_source_message_id);
+    let source_recalled_at_creation = if let Some(src_mid) = effective_source_message_id {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = $1 AND deleted_at IS NOT NULL)",
+        )
+        .bind(src_mid)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
+
     let completed_count = ops
         .iter()
         .filter(|o| is_work_op_kind(&o.kind) && o.status == "completed")
@@ -1096,16 +1110,25 @@ async fn transition_op_to_offline_reconcile(
         "宿主已重新上线，离线排队的操作（{executor}，seq={}）待核对后再决定是否继续（已完成 {completed_count} 步，剩余 {remaining_count} 步）",
         ops[idx].seq
     );
+    let display_instruction = if source_recalled_at_creation {
+        "[原消息已撤回]"
+    } else {
+        ops[idx].instruction.as_str()
+    };
     let mut content = format!(
-        "任务类型：{task_kind}\n执行器：{executor}\n工作目录：{work_dir}\n待核对操作 ID：{op_id}\n原样指令：{is_verbatim}\n原指令：{}\n已完成步骤数：{completed_count}\n剩余未完成步骤数：{remaining_count}",
-        ops[idx].instruction
+        "任务类型：{task_kind}\n执行器：{executor}\n工作目录：{work_dir}\n待核对操作 ID：{op_id}\n原样指令：{is_verbatim}\n原指令：{display_instruction}\n已完成步骤数：{completed_count}\n剩余未完成步骤数：{remaining_count}"
     );
     if recent_events.is_empty() {
         content.push_str("\n最新可见任务事件：尚无已落库的执行结果事件");
     } else {
         content.push_str("\n最新可见任务事件：");
         for (ev_kind, ev_sum, ev_at) in recent_events.iter().rev() {
-            let short: String = ev_sum.trim().chars().take(200).collect();
+            let short: String = ev_sum
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .chars()
+                .take(200)
+                .collect();
             content.push_str(&format!(
                 "\n- [{} | {}] {}",
                 ev_at.format("%Y-%m-%dT%H:%M:%SZ"),
@@ -1114,18 +1137,28 @@ async fn transition_op_to_offline_reconcile(
             ));
         }
     }
+    let mut reconcile_owner_messages = Vec::with_capacity(recent_owner_msgs.len());
     if recent_owner_msgs.is_empty() {
         content.push_str("\n操作登记后的主人新消息：无");
     } else {
         content.push_str("\n操作登记后的主人新消息：");
-        for (m_seq, m_text, m_at) in recent_owner_msgs.iter().rev() {
-            let short: String = m_text.trim().chars().take(200).collect();
+        for (m_id, m_seq, m_text, m_at) in recent_owner_msgs.iter().rev() {
+            let short: String = m_text
+                .replace(['\r', '\n'], " ")
+                .trim()
+                .chars()
+                .take(200)
+                .collect();
             content.push_str(&format!(
                 "\n- [seq={} | {}] {}",
                 m_seq,
                 m_at.format("%Y-%m-%dT%H:%M:%SZ"),
                 short
             ));
+            reconcile_owner_messages.push(json!({
+                "message_id": m_id,
+                "seq": m_seq,
+            }));
         }
     }
     if is_verbatim {
@@ -1134,19 +1167,29 @@ async fn transition_op_to_offline_reconcile(
         );
     }
 
-    let payload = json!({
-        "reconcile_required": true,
-        "reconcile_reason": "offline_reconnect",
-        "task_id": task_id,
-        "operation_id": op_id,
-        "task_kind": task_kind,
-        "executor": executor,
-        "verbatim": is_verbatim,
-        "completed_work_ops": completed_count,
-        "remaining_work_ops": remaining_count,
-        "has_newer_owner_messages": !recent_owner_msgs.is_empty(),
-        "recent_event_count": recent_events.len(),
-    });
+    let mut payload_map = serde_json::Map::new();
+    payload_map.insert("reconcile_required".into(), json!(true));
+    payload_map.insert("reconcile_reason".into(), json!("offline_reconnect"));
+    payload_map.insert("task_id".into(), json!(task_id));
+    payload_map.insert("operation_id".into(), json!(op_id));
+    payload_map.insert("task_kind".into(), json!(task_kind));
+    payload_map.insert("executor".into(), json!(executor));
+    payload_map.insert("verbatim".into(), json!(is_verbatim));
+    payload_map.insert("completed_work_ops".into(), json!(completed_count));
+    payload_map.insert("remaining_work_ops".into(), json!(remaining_count));
+    payload_map.insert(
+        "has_newer_owner_messages".into(),
+        json!(!recent_owner_msgs.is_empty()),
+    );
+    payload_map.insert("recent_event_count".into(), json!(recent_events.len()));
+    payload_map.insert(
+        "reconcile_owner_messages".into(),
+        Value::Array(reconcile_owner_messages),
+    );
+    if let Some(src_mid) = effective_source_message_id {
+        payload_map.insert("source_message_id".into(), json!(src_mid));
+    }
+    let payload = Value::Object(payload_map);
     let ext_id = if prior_reconcile_count == 0 {
         format!("srv:offline_reconcile:{op_id}")
     } else {

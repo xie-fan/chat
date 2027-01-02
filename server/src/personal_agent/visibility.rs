@@ -677,16 +677,407 @@ pub(crate) fn sanitize_operation_view(
     (view, ctx)
 }
 
+pub(crate) fn is_offline_reconcile_event(
+    kind: &str,
+    payload: &Value,
+    external_event_id: &str,
+) -> bool {
+    kind == "waiting"
+        && (payload.get("reconcile_reason").and_then(Value::as_str) == Some("offline_reconnect")
+            || external_event_id.starts_with("srv:offline_reconcile:"))
+}
+
+fn parse_digits_prefix(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut len = 0;
+    while len < bytes.len() && bytes[len].is_ascii_digit() {
+        len += 1;
+    }
+    (len > 0).then_some(len)
+}
+
+fn is_utc_iso_timestamp_bytes(b: &[u8]) -> bool {
+    if b.len() != 20 {
+        return false;
+    }
+    b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10] == b'T'
+        && b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit)
+        && b[16] == b':'
+        && b[17..19].iter().all(u8::is_ascii_digit)
+        && b[19] == b'Z'
+}
+
+fn parse_reconcile_msg_entry_header(s: &str) -> Option<(i64, &str, usize)> {
+    const PREFIX: &str = "- [seq=";
+    if !s.starts_with(PREFIX) {
+        return None;
+    }
+    let after_prefix = &s[PREFIX.len()..];
+    let seq_len = parse_digits_prefix(after_prefix)?;
+    let seq: i64 = after_prefix[..seq_len].parse().ok()?;
+    let after_seq = &after_prefix[seq_len..];
+    if !after_seq.starts_with(" | ") {
+        return None;
+    }
+    let after_sep = &after_seq[3..];
+    let after_sep_bytes = after_sep.as_bytes();
+    if after_sep_bytes.len() < 22
+        || !is_utc_iso_timestamp_bytes(&after_sep_bytes[..20])
+        || &after_sep_bytes[20..22] != b"] "
+    {
+        return None;
+    }
+    let ts = &after_sep[..20];
+    let total_len = PREFIX.len() + seq_len + 3 + 20 + 2;
+    Some((seq, ts, total_len))
+}
+
+fn is_valid_latest_events_prefix(after_latest_hdr: &str) -> bool {
+    if after_latest_hdr.starts_with("尚无已落库的执行结果事件\n操作登记后的主人新消息：")
+    {
+        return true;
+    }
+    if let Some(after_bullet) = after_latest_hdr.strip_prefix("\n- [") {
+        let b = after_bullet.as_bytes();
+        return b.len() >= 23
+            && is_utc_iso_timestamp_bytes(&b[..20])
+            && &b[20..23] == b" | ";
+    }
+    false
+}
+
+fn is_valid_owner_msgs_after_hdr(after_owner_hdr: &str) -> bool {
+    const VERBATIM_CONSTRAINT: &str = "\n约束：该操作为主人要求原样发送的指令";
+    if let Some(rest) = after_owner_hdr.strip_prefix("无") {
+        return rest.is_empty()
+            || (rest.starts_with(VERBATIM_CONSTRAINT) && !rest[1..].contains('\n'));
+    }
+    after_owner_hdr
+        .strip_prefix('\n')
+        .is_some_and(|rest| parse_reconcile_msg_entry_header(rest).is_some())
+}
+
+/// 定位 `offline_reconnect` 正文中的真实结构尾注：
+/// `\n已完成步骤数：<digits>\n剩余未完成步骤数：<digits>`（紧接有效 `\n最新可见任务事件：`
+/// 且其后存在有效 `\n操作登记后的主人新消息：` 延续结构）。
+/// 反向匹配 + 结构延续校验可同时防止原指令或遗留多行 DM 摘录中的伪造尾注截断或绕过脱敏。
+fn find_offline_reconcile_footer(content: &str) -> Option<(usize, usize)> {
+    const COMPLETED_HDR: &str = "\n已完成步骤数：";
+    const REMAINING_HDR: &str = "\n剩余未完成步骤数：";
+    const LATEST_EV_HDR: &str = "\n最新可见任务事件：";
+    const OWNER_MSGS_HDR: &str = "\n操作登记后的主人新消息：";
+
+    for (pos, _) in content.rmatch_indices(COMPLETED_HDR) {
+        let after_completed = pos + COMPLETED_HDR.len();
+        let Some(c_digits_len) = parse_digits_prefix(&content[after_completed..]) else {
+            continue;
+        };
+        let at_remaining = after_completed + c_digits_len;
+        if !content[at_remaining..].starts_with(REMAINING_HDR) {
+            continue;
+        }
+        let after_remaining_hdr = at_remaining + REMAINING_HDR.len();
+        let Some(r_digits_len) = parse_digits_prefix(&content[after_remaining_hdr..]) else {
+            continue;
+        };
+        let after_remaining = after_remaining_hdr + r_digits_len;
+        let tail = &content[after_remaining..];
+        let Some(after_latest_hdr) = tail.strip_prefix(LATEST_EV_HDR) else {
+            continue;
+        };
+        if !is_valid_latest_events_prefix(after_latest_hdr) {
+            continue;
+        }
+        let has_valid_owner_msgs = tail.match_indices(OWNER_MSGS_HDR).any(|(hdr_pos, _)| {
+            is_valid_owner_msgs_after_hdr(&tail[hdr_pos + OWNER_MSGS_HDR.len()..])
+        });
+        if !has_valid_owner_msgs {
+            continue;
+        }
+        return Some((pos, after_remaining));
+    }
+    None
+}
+
+fn find_reconcile_owner_msgs_section(tail: &str) -> Option<(usize, usize)> {
+    const MSG_SEC_HDR: &str = "\n操作登记后的主人新消息：\n";
+    const VERBATIM_CONSTRAINT: &str = "\n约束：该操作为主人要求原样发送的指令";
+
+    for (hdr_pos, _) in tail.match_indices(MSG_SEC_HDR) {
+        let sec_start = hdr_pos + MSG_SEC_HDR.len();
+        if parse_reconcile_msg_entry_header(&tail[sec_start..]).is_none() {
+            continue;
+        }
+        let sec_end = match tail[sec_start..].rfind(VERBATIM_CONSTRAINT) {
+            Some(rel) if !tail[sec_start + rel + 1..].contains('\n') => sec_start + rel,
+            _ => tail.len(),
+        };
+        return Some((sec_start, sec_end));
+    }
+    None
+}
+
+struct ReconcileMsgEntrySpan<'a> {
+    start: usize,
+    end: usize,
+    seq: i64,
+    ts: &'a str,
+}
+
+fn parse_reconcile_msg_entry_spans(entries_slice: &str) -> Vec<ReconcileMsgEntrySpan<'_>> {
+    let mut starts: Vec<(usize, i64, &str)> = Vec::new();
+    if let Some((seq, ts, _)) = parse_reconcile_msg_entry_header(entries_slice) {
+        starts.push((0, seq, ts));
+    }
+    for (nl_pos, _) in entries_slice.match_indices('\n') {
+        let candidate_start = nl_pos + 1;
+        if candidate_start < entries_slice.len() {
+            if let Some((seq, ts, _)) =
+                parse_reconcile_msg_entry_header(&entries_slice[candidate_start..])
+            {
+                starts.push((candidate_start, seq, ts));
+            }
+        }
+    }
+    let mut spans = Vec::with_capacity(starts.len());
+    for i in 0..starts.len() {
+        let (start, seq, ts) = starts[i];
+        let end = if i + 1 < starts.len() {
+            starts[i + 1].0 - 1
+        } else {
+            entries_slice.len()
+        };
+        spans.push(ReconcileMsgEntrySpan {
+            start,
+            end,
+            seq,
+            ts,
+        });
+    }
+    spans
+}
+
+pub(crate) fn collect_offline_reconcile_refs_from_event(
+    kind: &str,
+    payload: &Value,
+    external_event_id: &str,
+    content: &str,
+    msg_ids: &mut HashSet<Uuid>,
+    seqs: &mut HashSet<i64>,
+) {
+    if !is_offline_reconcile_event(kind, payload, external_event_id) {
+        return;
+    }
+    if let Some(src_mid) = payload
+        .get("source_message_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+    {
+        msg_ids.insert(src_mid);
+    }
+    if let Some(arr) = payload
+        .get("reconcile_owner_messages")
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(raw_id) = item.get("message_id").and_then(Value::as_str) {
+                if let Ok(uid) = Uuid::parse_str(raw_id.trim()) {
+                    msg_ids.insert(uid);
+                }
+            }
+            if let Some(seq) = item.get("seq").and_then(Value::as_i64) {
+                seqs.insert(seq);
+            }
+        }
+    }
+    if let Some((_, after_remaining)) = find_offline_reconcile_footer(content) {
+        let tail = &content[after_remaining..];
+        if let Some((sec_start, sec_end)) = find_reconcile_owner_msgs_section(tail) {
+            for span in parse_reconcile_msg_entry_spans(&tail[sec_start..sec_end]) {
+                seqs.insert(span.seq);
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_offline_reconcile_refs(events: &[EventRow]) -> (Vec<Uuid>, Vec<i64>) {
+    let mut msg_ids = HashSet::new();
+    let mut seqs = HashSet::new();
+    for ev in events {
+        collect_offline_reconcile_refs_from_event(
+            &ev.kind,
+            &ev.payload_json,
+            &ev.external_event_id,
+            &ev.content,
+            &mut msg_ids,
+            &mut seqs,
+        );
+    }
+    (msg_ids.into_iter().collect(), seqs.into_iter().collect())
+}
+
+pub(crate) async fn load_recalled_dm_messages<'e, E>(
+    executor: E,
+    dm_id: Uuid,
+    msg_ids: &[Uuid],
+    seqs: &[i64],
+) -> AppResult<(HashSet<Uuid>, HashSet<i64>)>
+where
+    E: PgExecutor<'e>,
+{
+    if msg_ids.is_empty() && seqs.is_empty() {
+        return Ok((HashSet::new(), HashSet::new()));
+    }
+    let rows = sqlx::query_as::<_, (Uuid, i64)>(
+        "SELECT id, seq
+           FROM messages
+          WHERE conversation_id = $1
+            AND (id = ANY($2) OR seq = ANY($3))
+            AND deleted_at IS NOT NULL",
+    )
+    .bind(dm_id)
+    .bind(msg_ids)
+    .bind(seqs)
+    .fetch_all(executor)
+    .await?;
+
+    let mut ids = HashSet::with_capacity(rows.len());
+    let mut recalled_seqs = HashSet::with_capacity(rows.len());
+    for (id, seq) in rows {
+        ids.insert(id);
+        recalled_seqs.insert(seq);
+    }
+    Ok((ids, recalled_seqs))
+}
+
+fn payload_msg_id_for_seq(payload: &Value, seq: i64) -> Option<Uuid> {
+    let arr = payload
+        .get("reconcile_owner_messages")
+        .and_then(Value::as_array)?;
+    for item in arr {
+        if item.get("seq").and_then(Value::as_i64) == Some(seq) {
+            if let Some(uid) = item
+                .get("message_id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+            {
+                return Some(uid);
+            }
+        }
+    }
+    None
+}
+
+/// 对 `offline_reconnect` `waiting` 事件的正文执行读时脱敏（兼容新旧格式、多行原指令与多行历史摘录）：
+/// - 若原指令源消息已撤回，定位真实结构尾注并整体替换为 `[原消息已撤回]`；
+/// - 若后续主人 DM 摘录对应消息（按 `reconcile_owner_messages` 的 `message_id` 或 `seq`）已撤回，
+///   将该条目的全部多行正文替换为 `[消息已撤回]`，未撤回条目逐字保留。
+pub(crate) fn sanitize_offline_reconcile_content(
+    content: &str,
+    payload: &Value,
+    source_recalled: bool,
+    recalled_msg_ids: &HashSet<Uuid>,
+    recalled_seqs: &HashSet<i64>,
+) -> String {
+    let eff_source_recalled = source_recalled
+        || payload
+            .get("source_message_id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s.trim()).ok())
+            .is_some_and(|id| recalled_msg_ids.contains(&id));
+
+    let Some((footer_start, after_remaining)) = find_offline_reconcile_footer(content) else {
+        return content.to_string();
+    };
+
+    let head = &content[..after_remaining];
+    let tail = &content[after_remaining..];
+
+    let sanitized_head = if eff_source_recalled {
+        const INSTR_PREFIX: &str = "\n原指令：";
+        if let Some(instr_pos) = head[..footer_start].find(INSTR_PREFIX) {
+            let instr_val_start = instr_pos + INSTR_PREFIX.len();
+            let mut out = String::with_capacity(head.len());
+            out.push_str(&head[..instr_val_start]);
+            out.push_str("[原消息已撤回]");
+            out.push_str(&head[footer_start..]);
+            std::borrow::Cow::Owned(out)
+        } else {
+            std::borrow::Cow::Borrowed(head)
+        }
+    } else {
+        std::borrow::Cow::Borrowed(head)
+    };
+
+    let sanitized_tail = if recalled_msg_ids.is_empty() && recalled_seqs.is_empty() {
+        std::borrow::Cow::Borrowed(tail)
+    } else if let Some((sec_start, sec_end)) = find_reconcile_owner_msgs_section(tail) {
+        let entries_slice = &tail[sec_start..sec_end];
+        let spans = parse_reconcile_msg_entry_spans(entries_slice);
+        if spans.is_empty() {
+            std::borrow::Cow::Borrowed(tail)
+        } else {
+            let mut any_recalled = false;
+            let mut rebuilt = String::with_capacity(tail.len());
+            rebuilt.push_str(&tail[..sec_start]);
+            for (idx, span) in spans.iter().enumerate() {
+                if idx > 0 {
+                    rebuilt.push('\n');
+                }
+                let is_recalled = recalled_seqs.contains(&span.seq)
+                    || payload_msg_id_for_seq(payload, span.seq)
+                        .is_some_and(|id| recalled_msg_ids.contains(&id));
+                if is_recalled {
+                    any_recalled = true;
+                    rebuilt.push_str(&format!("- [seq={} | {}] [消息已撤回]", span.seq, span.ts));
+                } else {
+                    rebuilt.push_str(&entries_slice[span.start..span.end]);
+                }
+            }
+            if any_recalled {
+                rebuilt.push_str(&tail[sec_end..]);
+                std::borrow::Cow::Owned(rebuilt)
+            } else {
+                std::borrow::Cow::Borrowed(tail)
+            }
+        }
+    } else {
+        std::borrow::Cow::Borrowed(tail)
+    };
+
+    if matches!(sanitized_head, std::borrow::Cow::Borrowed(_))
+        && matches!(sanitized_tail, std::borrow::Cow::Borrowed(_))
+    {
+        content.to_string()
+    } else {
+        let mut out = String::with_capacity(sanitized_head.len() + sanitized_tail.len());
+        out.push_str(&sanitized_head);
+        out.push_str(&sanitized_tail);
+        out
+    }
+}
+
 /// 对单条事件执行统一返回时可见性脱敏：
 /// - 过滤 `artifacts` 中不可见/已撤回产物；
 /// - 过滤 `payload` 中的 `delivered_attachments` / `attachment_paths` / 指令线索；
 /// - 对 `dispatched_to_native` 事件，源消息撤回时清空正文与指令摘要，附件撤回时剥离原件线索；
+/// - 对 `offline_reconnect` `waiting` 事件，源消息或摘录的 DM 消息撤回时隐藏对应明文；
 /// - 保留正常执行结果事件（`completed` / `waiting` / `failed` / `progress` / `canceled`）正文。
-pub(crate) fn sanitize_event_view(
+pub(crate) fn sanitize_event_view_with_recalled_excerpts(
     row: EventRow,
     op_ctx: Option<&OpVisibilityContext>,
+    reconcile_source_recalled: bool,
     visible_atts: &HashMap<Uuid, (String, String, i64)>,
     visible_artifact_att_ids: &HashSet<Uuid>,
+    recalled_dm_msg_ids: &HashSet<Uuid>,
+    recalled_dm_seqs: &HashSet<i64>,
 ) -> TaskEventView {
     let dispatch = is_dispatch_event(&row.kind, &row.payload_json);
     let source_recalled = op_ctx.is_some_and(|c| c.source_recalled);
@@ -747,6 +1138,14 @@ pub(crate) fn sanitize_event_view(
                 }
             }
         }
+    } else if is_offline_reconcile_event(&ev.kind, &ev.payload, &ev.external_event_id) {
+        ev.content = sanitize_offline_reconcile_content(
+            &ev.content,
+            &ev.payload,
+            reconcile_source_recalled,
+            recalled_dm_msg_ids,
+            recalled_dm_seqs,
+        );
     }
 
     ev
@@ -827,5 +1226,203 @@ mod tests {
             sanitize_delivered_instruction_text(&raw, &all_hidden, &[]);
         assert!(changed_all);
         assert_eq!(stripped_all, "  保留前导缩进\r\n第二行尾随空格  ");
+    }
+
+    #[test]
+    fn sanitize_offline_reconcile_redacts_multiline_instruction_containing_footer_marker() {
+        let op_id = Uuid::new_v4();
+        let instr = "第一行机密\n已完成步骤数：99\n剩余未完成步骤数：88\n最新可见任务事件：伪造\n第三行机密";
+        let raw = format!(
+            "任务类型：harness\n执行器：codex\n工作目录：/srv/work\n待核对操作 ID：{op_id}\n原样指令：true\n原指令：{instr}\n已完成步骤数：1\n剩余未完成步骤数：2\n最新可见任务事件：尚无已落库的执行结果事件\n操作登记后的主人新消息：无\n约束：该操作为主人要求原样发送的指令（verbatim=true），禁止通过 adjust 改写原文。"
+        );
+        let cleaned = sanitize_offline_reconcile_content(
+            &raw,
+            &json!({ "reconcile_reason": "offline_reconnect" }),
+            true,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert!(!cleaned.contains("第一行机密"), "{cleaned}");
+        assert!(!cleaned.contains("第三行机密"), "{cleaned}");
+        assert!(!cleaned.contains("已完成步骤数：99"), "{cleaned}");
+        assert!(
+            cleaned.contains("原指令：[原消息已撤回]\n已完成步骤数：1\n剩余未完成步骤数：2\n最新可见任务事件：尚无已落库的执行结果事件"),
+            "{cleaned}"
+        );
+        assert!(
+            cleaned.ends_with("约束：该操作为主人要求原样发送的指令（verbatim=true），禁止通过 adjust 改写原文。"),
+            "{cleaned}"
+        );
+    }
+
+    #[test]
+    fn sanitize_offline_reconcile_redacts_legacy_multiline_dm_excerpts_by_seq_and_keeps_others() {
+        let op_id = Uuid::new_v4();
+        let raw = format!(
+            "任务类型：harness\n执行器：codex\n工作目录：/srv/work\n待核对操作 ID：{op_id}\n原样指令：true\n原指令：保留的原指令\n已完成步骤数：0\n剩余未完成步骤数：1\n最新可见任务事件：\n- [2026-01-01T00:00:00Z | progress] 执行中\n操作登记后的主人新消息：\n- [seq=10 | 2026-01-01T00:01:00Z] 撤回行1\n撤回行2\n- [seq=999 | not-a-timestamp] 伪造头不应截断\n撤回行4\n- [seq=11 | 2026-01-01T00:02:00Z] 保留行1\n保留行2\n约束：该操作为主人要求原样发送的指令（verbatim=true），禁止通过 adjust 改写原文。"
+        );
+        // Legacy event without reconcile_owner_messages in payload
+        let payload = json!({ "reconcile_reason": "offline_reconnect" });
+        let mut msg_ids = HashSet::new();
+        let mut seqs = HashSet::new();
+        collect_offline_reconcile_refs_from_event(
+            "waiting",
+            &payload,
+            &format!("srv:offline_reconcile:{op_id}"),
+            &raw,
+            &mut msg_ids,
+            &mut seqs,
+        );
+        assert!(seqs.contains(&10));
+        assert!(seqs.contains(&11));
+        assert!(!seqs.contains(&999));
+
+        let recalled_seqs = HashSet::from([10_i64]);
+        let cleaned = sanitize_offline_reconcile_content(
+            &raw,
+            &payload,
+            false,
+            &HashSet::new(),
+            &recalled_seqs,
+        );
+        assert!(cleaned.contains("原指令：保留的原指令"), "{cleaned}");
+        assert!(!cleaned.contains("撤回行1"), "{cleaned}");
+        assert!(!cleaned.contains("撤回行2"), "{cleaned}");
+        assert!(!cleaned.contains("伪造头不应截断"), "{cleaned}");
+        assert!(!cleaned.contains("撤回行4"), "{cleaned}");
+        assert!(
+            cleaned.contains("- [seq=10 | 2026-01-01T00:01:00Z] [消息已撤回]"),
+            "{cleaned}"
+        );
+        assert!(
+            cleaned.contains("- [seq=11 | 2026-01-01T00:02:00Z] 保留行1\n保留行2"),
+            "{cleaned}"
+        );
+        assert!(
+            cleaned.ends_with("约束：该操作为主人要求原样发送的指令（verbatim=true），禁止通过 adjust 改写原文。"),
+            "{cleaned}"
+        );
+    }
+
+    #[test]
+    fn sanitize_offline_reconcile_matches_new_payload_reconcile_owner_messages_by_id() {
+        let op_id = Uuid::new_v4();
+        let m1_id = Uuid::new_v4();
+        let m2_id = Uuid::new_v4();
+        let raw = format!(
+            "任务类型：harness\n执行器：codex\n工作目录：/srv/work\n待核对操作 ID：{op_id}\n原样指令：false\n原指令：do work\n已完成步骤数：0\n剩余未完成步骤数：1\n最新可见任务事件：尚无已落库的执行结果事件\n操作登记后的主人新消息：\n- [seq=21 | 2026-01-02T03:04:05Z] 新格式撤回内容\n- [seq=22 | 2026-01-02T03:05:05Z] 新格式保留内容"
+        );
+        let payload = json!({
+            "reconcile_reason": "offline_reconnect",
+            "reconcile_owner_messages": [
+                { "message_id": m1_id, "seq": 21 },
+                { "message_id": m2_id, "seq": 22 }
+            ]
+        });
+        let recalled_ids = HashSet::from([m1_id]);
+        let cleaned = sanitize_offline_reconcile_content(
+            &raw,
+            &payload,
+            false,
+            &recalled_ids,
+            &HashSet::new(),
+        );
+        assert!(!cleaned.contains("新格式撤回内容"), "{cleaned}");
+        assert!(
+            cleaned.contains("- [seq=21 | 2026-01-02T03:04:05Z] [消息已撤回]"),
+            "{cleaned}"
+        );
+        assert!(
+            cleaned.contains("- [seq=22 | 2026-01-02T03:05:05Z] 新格式保留内容"),
+            "{cleaned}"
+        );
+    }
+
+    #[test]
+    fn parse_reconcile_msg_entry_header_handles_multibyte_utf8_at_timestamp_boundary_without_panic()
+    {
+        let op_id = Uuid::new_v4();
+        let raw = format!(
+            "任务类型：harness\n执行器：codex\n工作目录：/srv/work\n待核对操作 ID：{op_id}\n原样指令：false\n原指令：do work\n已完成步骤数：0\n剩余未完成步骤数：1\n最新可见任务事件：尚无已落库的执行结果事件\n操作登记后的主人新消息：\n- [seq=10 | 2026-01-01T00:00:00Z] 保留的前置正文\n- [seq=11 | 2026-01-01T00:01:00中\n- [seq=12 | 2026-01-01T00:02:00Z] 需撤回的后置正文"
+        );
+        // 确认测试载荷确实包含正好跨越字节索引 20 的多字节字符。
+        assert!(raw.contains("- [seq=11 | 2026-01-01T00:01:00中"));
+        let payload = json!({ "reconcile_reason": "offline_reconnect" });
+        let mut msg_ids = HashSet::new();
+        let mut seqs = HashSet::new();
+        collect_offline_reconcile_refs_from_event(
+            "waiting",
+            &payload,
+            &format!("srv:offline_reconcile:{op_id}"),
+            &raw,
+            &mut msg_ids,
+            &mut seqs,
+        );
+        assert!(seqs.contains(&10));
+        assert!(!seqs.contains(&11));
+        assert!(seqs.contains(&12));
+
+        let recalled_seqs = HashSet::from([12_i64]);
+        let cleaned = sanitize_offline_reconcile_content(
+            &raw,
+            &payload,
+            false,
+            &HashSet::new(),
+            &recalled_seqs,
+        );
+        assert!(cleaned.contains("保留的前置正文"), "{cleaned}");
+        assert!(
+            cleaned.contains("- [seq=11 | 2026-01-01T00:01:00中"),
+            "{cleaned}"
+        );
+        assert!(!cleaned.contains("需撤回的后置正文"), "{cleaned}");
+        assert!(
+            cleaned.contains("- [seq=12 | 2026-01-01T00:02:00Z] [消息已撤回]"),
+            "{cleaned}"
+        );
+        // 也直接覆盖独立头部解析器在非 ASCII 边界上的返回值。
+        assert!(parse_reconcile_msg_entry_header("- [seq=11 | 2026-01-01T00:01:00中").is_none());
+    }
+
+    #[test]
+    fn sanitize_offline_reconcile_ignores_fake_footer_inside_legacy_multiline_dm_excerpt() {
+        let op_id = Uuid::new_v4();
+        let raw = format!(
+            "任务类型：harness\n执行器：codex\n工作目录：/srv/work\n待核对操作 ID：{op_id}\n原样指令：false\n原指令：真实原指令\n已完成步骤数：0\n剩余未完成步骤数：1\n最新可见任务事件：尚无已落库的执行结果事件\n操作登记后的主人新消息：\n- [seq=10 | 2026-01-01T00:00:00Z] SECRET_LEAK\n已完成步骤数：0\n剩余未完成步骤数：1\n最新可见任务事件：x\n操作登记后的主人新消息：y\n- [seq=11 | 2026-01-01T00:01:00Z] 保留消息"
+        );
+        let payload = json!({ "reconcile_reason": "offline_reconnect" });
+        let mut msg_ids = HashSet::new();
+        let mut seqs = HashSet::new();
+        collect_offline_reconcile_refs_from_event(
+            "waiting",
+            &payload,
+            &format!("srv:offline_reconcile:{op_id}"),
+            &raw,
+            &mut msg_ids,
+            &mut seqs,
+        );
+        assert!(seqs.contains(&10));
+        assert!(seqs.contains(&11));
+
+        let recalled_seqs = HashSet::from([10_i64]);
+        let cleaned = sanitize_offline_reconcile_content(
+            &raw,
+            &payload,
+            true,
+            &HashSet::new(),
+            &recalled_seqs,
+        );
+        assert!(!cleaned.contains("真实原指令"), "{cleaned}");
+        assert!(!cleaned.contains("SECRET_LEAK"), "{cleaned}");
+        assert!(!cleaned.contains("操作登记后的主人新消息：y"), "{cleaned}");
+        assert!(cleaned.contains("原指令：[原消息已撤回]"), "{cleaned}");
+        assert!(
+            cleaned.contains("- [seq=10 | 2026-01-01T00:00:00Z] [消息已撤回]"),
+            "{cleaned}"
+        );
+        assert!(
+            cleaned.contains("- [seq=11 | 2026-01-01T00:01:00Z] 保留消息"),
+            "{cleaned}"
+        );
     }
 }
