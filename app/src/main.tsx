@@ -41,7 +41,11 @@ const mount = () => {
 
 // 等待非阻塞入口样式就绪后再替换 #startup，避免慢网下首屏闪现未样式化的控件；超时或失败时提供可重试状态
 async function startDesktop() {
-  await prepareNativeSession();
+  try {
+    await prepareNativeSession();
+  } catch (err) {
+    console.error(err);
+  }
   await installNativeSleep(() => {
     const { me, activeConv, activeHarnessMachineId, tab, editingMessage } = getState();
     if (editingMessage || hasPendingWebviewWork() || document.querySelector('[role="dialog"], dialog[open]')) return null;
@@ -52,7 +56,7 @@ async function startDesktop() {
   }, () => ({ notify: notifyEnabled(), preview: notifyPreview() }));
 }
 
-if (nativeDesktop) {
+if (__IS_DESKTOP_TARGET__ && nativeDesktop) {
   void startDesktop().catch(console.error).finally(() => mountWithAsyncStyles(mount));
 } else {
   void mountWithAsyncStyles(mount);

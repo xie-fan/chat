@@ -14,7 +14,10 @@ use host_runtime::store::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
@@ -70,6 +73,10 @@ pub struct AcpHostState {
     runtime: OnceLock<HostRuntime>,
     callbacks_installed: Mutex<bool>,
     account_switch_state: Mutex<AccountSwitchState>,
+    embedded_started: AtomicBool,
+    stopped_explicitly: AtomicBool,
+    was_embedded_before_update: AtomicBool,
+    was_sidecar_before_update: AtomicBool,
 }
 
 impl AcpHostState {
@@ -78,6 +85,10 @@ impl AcpHostState {
             runtime: OnceLock::new(),
             callbacks_installed: Mutex::new(false),
             account_switch_state: Mutex::new(AccountSwitchState::default()),
+            embedded_started: AtomicBool::new(false),
+            stopped_explicitly: AtomicBool::new(false),
+            was_embedded_before_update: AtomicBool::new(false),
+            was_sidecar_before_update: AtomicBool::new(false),
         }
     }
 
@@ -145,6 +156,85 @@ impl AcpHostState {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn shutdown_for_update(&self) {
+        let Some(rt) = self.runtime.get() else {
+            self.was_embedded_before_update.store(false, Ordering::SeqCst);
+            self.was_sidecar_before_update.store(false, Ordering::SeqCst);
+            return;
+        };
+        let st = rt.status();
+        let sidecar_running = rt.sidecar_bridge().runtime_snapshot().bridge_running;
+        let was_embedded = self.embedded_started.load(Ordering::SeqCst)
+            || (!self.stopped_explicitly.load(Ordering::SeqCst)
+                && (st.online || st.paired || sidecar_running));
+        self.was_embedded_before_update
+            .store(was_embedded, Ordering::SeqCst);
+        self.was_sidecar_before_update
+            .store(sidecar_running, Ordering::SeqCst);
+
+        rt.stop_ws_only();
+        rt.cancel_active_pa_ops(
+            host_runtime::pa_executor::PaCancelScopeFilter::All,
+            "应用正在更新",
+        );
+        rt.sidecar_bridge().stop();
+    }
+
+    #[allow(dead_code)]
+    pub fn recover_after_failed_update(&self, app: &AppHandle) {
+        let should_recover = self.was_embedded_before_update.swap(false, Ordering::SeqCst);
+        let should_recover_sidecar = self.was_sidecar_before_update.swap(false, Ordering::SeqCst);
+        if !should_recover && !should_recover_sidecar {
+            return;
+        }
+        if self.runtime.get().is_none() {
+            return;
+        }
+        let rt = self.bind_app(app).clone();
+        self.recover_runtime(rt, should_recover, should_recover_sidecar);
+    }
+
+    #[allow(dead_code)]
+    fn recover_runtime(
+        &self,
+        rt: HostRuntime,
+        should_recover: bool,
+        should_recover_sidecar: bool,
+    ) {
+        if should_recover {
+            self.stopped_explicitly.store(false, Ordering::SeqCst);
+            self.embedded_started.store(true, Ordering::SeqCst);
+            let start = || {
+                if rt.current_auth().is_some() {
+                    let _ = rt.start_embedded();
+                } else {
+                    rt.ensure_background_loop();
+                }
+            };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                start();
+            } else {
+                let tauri::async_runtime::RuntimeHandle::Tokio(handle) =
+                    tauri::async_runtime::handle();
+                let _guard = handle.enter();
+                start();
+            }
+        }
+        if should_recover_sidecar {
+            let rt_sidecar = rt.clone();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::spawn(async move {
+                    let _ = rt_sidecar.ensure_sidecar_bridge().await;
+                });
+            } else {
+                tauri::async_runtime::spawn(async move {
+                    let _ = rt_sidecar.ensure_sidecar_bridge().await;
+                });
+            }
+        }
+    }
+
     pub async fn set_active_account_verified(
         &self,
         app: &AppHandle,
@@ -169,9 +259,18 @@ impl AcpHostState {
         if !self.is_account_switch_current(my_seq, &scope) {
             return Err("当前账号已切换".into());
         }
-        self.bind_app(app)
-            .set_active_account_verified(scope, resolved_token.as_deref())
-            .await
+        let status = self
+            .bind_app(app)
+            .set_active_account_verified(scope.clone(), resolved_token.as_deref())
+            .await?;
+        if scope.is_none() {
+            self.embedded_started.store(false, Ordering::SeqCst);
+            self.stopped_explicitly.store(false, Ordering::SeqCst);
+        } else if status.paired {
+            self.stopped_explicitly.store(false, Ordering::SeqCst);
+            self.embedded_started.store(true, Ordering::SeqCst);
+        }
+        Ok(status)
     }
 
     pub(crate) fn runtime_if_initialized(&self) -> Option<HostRuntime> {
@@ -180,6 +279,8 @@ impl AcpHostState {
 
     pub fn clear_active_account(&self) {
         self.begin_account_switch(None);
+        self.embedded_started.store(false, Ordering::SeqCst);
+        self.stopped_explicitly.store(false, Ordering::SeqCst);
         if let Some(rt) = self.runtime.get() {
             let _ = rt.set_active_account(None);
         }
@@ -370,13 +471,16 @@ pub async fn acp_host_pair_local(
     account_user_id: Option<String>,
 ) -> Result<PairStatus, String> {
     let _ = access_token;
-    state.bind_app(&app).pair_local_for_account(
+    let status = state.bind_app(&app).pair_local_for_account(
         &server_url,
         &host_id,
         &host_token,
         host_name.as_deref(),
         account_user_id.as_deref(),
-    )
+    )?;
+    state.stopped_explicitly.store(false, Ordering::SeqCst);
+    state.embedded_started.store(true, Ordering::SeqCst);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -392,6 +496,8 @@ pub async fn acp_host_unpair_local(
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok());
     rt.unpair()?;
+    state.embedded_started.store(false, Ordering::SeqCst);
+    state.stopped_explicitly.store(false, Ordering::SeqCst);
     if let Some(mcp) = app.try_state::<crate::local_mcp::McpService>() {
         let _ = mcp.clear_host_id_for_active(old_host_id);
     }
@@ -643,6 +749,8 @@ pub async fn acp_host_start_embedded(
     let rt = state.bind_app(&app);
     rt.verify_desktop_session_access()?;
     rt.start_embedded()?;
+    state.stopped_explicitly.store(false, Ordering::SeqCst);
+    state.embedded_started.store(true, Ordering::SeqCst);
     Ok(rt.pair_status())
 }
 
@@ -651,6 +759,8 @@ pub async fn acp_host_stop(
     state: State<'_, AcpHostState>,
     keep_paired: Option<bool>,
 ) -> Result<(), String> {
+    state.embedded_started.store(false, Ordering::SeqCst);
+    state.stopped_explicitly.store(true, Ordering::SeqCst);
     if let Some(rt) = state.runtime.get() {
         rt.stop(keep_paired.unwrap_or(true));
     }
@@ -697,6 +807,12 @@ pub async fn acp_host_set_cloud_control(
         return Err("当前未登录账号，本机宿主命令已受限".into());
     }
     let p = rt.set_cloud_control(enabled)?;
+    if enabled && rt.status().paired {
+        state.stopped_explicitly.store(false, Ordering::SeqCst);
+        state.embedded_started.store(true, Ordering::SeqCst);
+    } else if !enabled {
+        state.embedded_started.store(false, Ordering::SeqCst);
+    }
     Ok(LocalPolicyView::from_policy(p))
 }
 
@@ -1645,6 +1761,80 @@ mod tests {
         state.clear_active_account();
         assert!(!state.is_account_switch_current(seq_a, &Some(scope_a)));
         assert!(rt.active_account().is_none());
+
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_for_update_and_recover_roundtrip_inside_tokio_runtime() {
+        // 1. Uninitialized state: shutdown_for_update is a safe no-op and never initializes runtime.
+        let uninit = AcpHostState::new();
+        uninit.shutdown_for_update();
+        assert!(uninit.runtime.get().is_none());
+        assert!(!uninit.was_embedded_before_update.load(Ordering::SeqCst));
+        assert!(!uninit.was_sidecar_before_update.load(Ordering::SeqCst));
+
+        // 2. Paired runtime with cloud_control_enabled = false + running sidecar bridge:
+        //    shutdown_for_update must synchronously stop bridge without block_on panic,
+        //    record was_embedded_before_update / was_sidecar_before_update, and recover cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.path().join("host"),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt.set_cloud_control(false).unwrap();
+        let user_id = Uuid::new_v4().to_string();
+        let host_id = Uuid::new_v4().to_string();
+        rt.pair_local_for_account(
+            "http://127.0.0.1:18084",
+            &host_id,
+            "chost_update_test",
+            Some("PC"),
+            Some(&user_id),
+        )
+        .unwrap();
+        let port = rt.ensure_sidecar_bridge().await.unwrap();
+        assert!(port > 0);
+        assert!(rt.sidecar_bridge().runtime_snapshot().bridge_running);
+
+        let state = AcpHostState::new();
+        let _ = state.runtime.set(rt.clone());
+        state.embedded_started.store(true, Ordering::SeqCst);
+
+        // Must NOT panic inside Tokio runtime (no block_on).
+        state.shutdown_for_update();
+        assert!(state.was_embedded_before_update.load(Ordering::SeqCst));
+        assert!(state.was_sidecar_before_update.load(Ordering::SeqCst));
+        assert!(!rt.sidecar_bridge().runtime_snapshot().bridge_running);
+
+        // Simulate failed update recovery path (clears flags and restarts embedded + sidecar).
+        let should_recover = state.was_embedded_before_update.swap(false, Ordering::SeqCst);
+        let should_recover_sidecar = state.was_sidecar_before_update.swap(false, Ordering::SeqCst);
+        state.recover_runtime(rt.clone(), should_recover, should_recover_sidecar);
+        assert!(!state.was_embedded_before_update.load(Ordering::SeqCst));
+        assert!(!state.was_sidecar_before_update.load(Ordering::SeqCst));
+        assert!(state.embedded_started.load(Ordering::SeqCst));
+
+        // Wait briefly for spawned ensure_sidecar_bridge task to restart bridge.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !rt.sidecar_bridge().runtime_snapshot().bridge_running {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("sidecar bridge should restart after failed update recovery");
+
+        // 3. Explicit stop prevents recovery from re-arming when unpaired/stopped.
+        state.embedded_started.store(false, Ordering::SeqCst);
+        state.stopped_explicitly.store(true, Ordering::SeqCst);
+        rt.sidecar_bridge().stop();
+        state.shutdown_for_update();
+        assert!(!state.was_embedded_before_update.load(Ordering::SeqCst));
+        assert!(!state.was_sidecar_before_update.load(Ordering::SeqCst));
 
         rt.shutdown_all().await;
     }

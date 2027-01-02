@@ -108,6 +108,8 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             native_core::native_snapshot,
             #[cfg(target_os = "windows")]
+            native_core::native_clear_snapshot,
+            #[cfg(target_os = "windows")]
             native_core::native_online,
             #[cfg(target_os = "windows")]
             native_core::http::native_request,

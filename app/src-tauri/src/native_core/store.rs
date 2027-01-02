@@ -4,6 +4,34 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{path::Path, sync::Mutex};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialsLoadError {
+    Corrupted(String),
+    Storage(String),
+}
+
+impl std::fmt::Display for CredentialsLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Corrupted(msg) | Self::Storage(msg) => f.write_str(msg),
+        }
+    }
+}
+
+pub(super) fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid mutable reference to an initialized `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(super) unsafe fn zeroize_string(text: &mut String) {
+    // SAFETY: Overwriting every byte with 0 keeps UTF-8 valid before clearing length.
+    zeroize_bytes(text.as_bytes_mut());
+    text.clear();
+}
+
 pub struct Store(Mutex<Connection>);
 
 type Result<T> = std::result::Result<T, String>;
@@ -65,6 +93,15 @@ impl Store {
     }
 
     pub fn credentials(&self, account: &Account, login: &str) -> Result<Option<Credentials>> {
+        self.credentials_checked(account, login)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn credentials_checked(
+        &self,
+        account: &Account,
+        login: &str,
+    ) -> std::result::Result<Option<Credentials>, CredentialsLoadError> {
         let blob: Option<Vec<u8>> = self
             .0
             .lock()
@@ -75,14 +112,51 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| CredentialsLoadError::Storage(e.to_string()))?;
         let Some(blob) = blob else { return Ok(None) };
-        let plain = protect(&blob, false)?;
-        let auth: Credentials = serde_json::from_slice(&plain).map_err(|_| "无法恢复桌面会话")?;
+        let mut plain = match protect(&blob, false) {
+            Ok(plain) if !plain.is_empty() => plain,
+            Ok(_) => {
+                self.revoke_corrupted(account, login)
+                    .map_err(CredentialsLoadError::Storage)?;
+                return Err(CredentialsLoadError::Corrupted("无法恢复桌面会话".into()));
+            }
+            Err(err) => {
+                self.revoke_corrupted(account, login)
+                    .map_err(CredentialsLoadError::Storage)?;
+                return Err(CredentialsLoadError::Corrupted(err));
+            }
+        };
+        let parsed = serde_json::from_slice::<Credentials>(&plain);
+        zeroize_bytes(&mut plain);
+        let auth = match parsed {
+            Ok(auth) => auth,
+            Err(_) => {
+                self.revoke_corrupted(account, login)
+                    .map_err(CredentialsLoadError::Storage)?;
+                return Err(CredentialsLoadError::Corrupted("无法恢复桌面会话".into()));
+            }
+        };
         if auth.user["id"] != account.user_id {
-            return Err("账号与本地凭据不匹配".into());
+            drop(auth);
+            self.revoke_corrupted(account, login)
+                .map_err(CredentialsLoadError::Storage)?;
+            return Err(CredentialsLoadError::Corrupted("账号与本地凭据不匹配".into()));
         }
         Ok(Some(auth))
+    }
+
+    fn revoke_corrupted(&self, account: &Account, login: &str) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE session SET revoked='credentials_corrupted', credentials=NULL, snapshot=NULL
+                 WHERE account=?1 AND login=?2",
+                params![account.key(), login],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn save_login(
@@ -91,8 +165,10 @@ impl Store {
         login: &str,
         credentials: &Credentials,
     ) -> Result<()> {
-        let bytes = serde_json::to_vec(credentials).map_err(|e| e.to_string())?;
-        let blob = protect(&bytes, true)?;
+        let mut bytes = serde_json::to_vec(credentials).map_err(|e| e.to_string())?;
+        let blob = protect(&bytes, true);
+        zeroize_bytes(&mut bytes);
+        let blob = blob?;
         self.0
             .lock()
             .unwrap()
@@ -106,8 +182,10 @@ impl Store {
     }
 
     pub fn rotate(&self, account: &Account, login: &str, credentials: &Credentials) -> Result<()> {
-        let bytes = serde_json::to_vec(credentials).map_err(|e| e.to_string())?;
-        let blob = protect(&bytes, true)?;
+        let mut bytes = serde_json::to_vec(credentials).map_err(|e| e.to_string())?;
+        let blob = protect(&bytes, true);
+        zeroize_bytes(&mut bytes);
+        let blob = blob?;
         let changed = self
             .0
             .lock()
@@ -153,6 +231,18 @@ impl Store {
                 "UPDATE session SET snapshot=?2
                  WHERE account=?1 AND login=?3 AND revoked IS NULL AND snapshot IS NOT ?2",
                 params![account.key(), snapshot, login],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_snapshot(&self, account: &Account, login: &str) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE session SET snapshot = NULL WHERE account=?1 AND login=?2",
+                params![account.key(), login],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -216,6 +306,20 @@ impl Store {
 }
 
 #[cfg(test)]
+impl Store {
+    pub(super) fn corrupt_credentials_for_test(&self, account: &Account, login: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE session SET credentials=?3 WHERE account=?1 AND login=?2",
+                params![account.key(), login, b"corrupted-dpapi".as_slice()],
+            )
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -261,6 +365,177 @@ mod tests {
             "session_revoked"
         );
     }
+
+    #[test]
+    fn corrupted_credentials_revoke_without_storage_error_and_preserve_outbox() {
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        let account = Account {
+            server: "https://chat.invalid".into(),
+            user_id: "user-1".into(),
+        };
+        let auth = Credentials {
+            access: "access-1".into(),
+            refresh: "refresh-1".into(),
+            user: json!({"id": "user-1"}),
+        };
+        db.save_login(&account, "native:1", &auth).unwrap();
+        db.save_snapshot(&account, "native:1", r#"{"messages":{}}"#)
+            .unwrap();
+        db.save_item(&account, "out-1", &json!({"clientMsgId": "out-1"}))
+            .unwrap();
+
+        // 1. 损坏的 DPAPI 密文
+        {
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "UPDATE session SET credentials=?3 WHERE account=?1 AND login=?2",
+                params![account.key(), "native:1", b"corrupted-dpapi".as_slice()],
+            )
+            .unwrap();
+        }
+        let Err(err) = db.credentials_checked(&account, "native:1") else {
+            panic!("expected Corrupted error");
+        };
+        assert!(matches!(err, CredentialsLoadError::Corrupted(_)));
+        let restored = db.restore(&account, "native:1").unwrap();
+        assert_eq!(restored["revoked"], "credentials_corrupted");
+        assert!(restored["snapshot"].is_null());
+        assert_eq!(db.pending(&account).unwrap().len(), 1);
+
+        // 2. 合法 DPAPI 包装的非法 JSON
+        db.save_login(&account, "native:2", &auth).unwrap();
+        {
+            let bad_json = protect(b"{not-json", true).unwrap();
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "UPDATE session SET credentials=?3 WHERE account=?1 AND login=?2",
+                params![account.key(), "native:2", bad_json],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            db.credentials_checked(&account, "native:2"),
+            Err(CredentialsLoadError::Corrupted(_))
+        ));
+        assert_eq!(
+            db.restore(&account, "native:2").unwrap()["revoked"],
+            "credentials_corrupted"
+        );
+
+        // 3. 空明文（protect 空字节 round-trip）
+        db.save_login(&account, "native:3", &auth).unwrap();
+        {
+            let empty = protect(b"", true).unwrap();
+            assert!(protect(&empty, false).unwrap().is_empty());
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "UPDATE session SET credentials=?3 WHERE account=?1 AND login=?2",
+                params![account.key(), "native:3", empty],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            db.credentials_checked(&account, "native:3"),
+            Err(CredentialsLoadError::Corrupted(_))
+        ));
+
+        // 4. user_id 不匹配
+        db.save_login(&account, "native:4", &auth).unwrap();
+        {
+            let wrong_user = Credentials {
+                access: "a".into(),
+                refresh: "r".into(),
+                user: json!({"id": "other-user"}),
+            };
+            let blob = protect(&serde_json::to_vec(&wrong_user).unwrap(), true).unwrap();
+            let conn = db.0.lock().unwrap();
+            conn.execute(
+                "UPDATE session SET credentials=?3 WHERE account=?1 AND login=?2",
+                params![account.key(), "native:4", blob],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            db.credentials_checked(&account, "native:4"),
+            Err(CredentialsLoadError::Corrupted(_))
+        ));
+    }
+
+    #[test]
+    fn storage_error_does_not_misclassify_as_corrupted() {
+        let db = Store::open(Path::new(":memory:")).unwrap();
+        let account = Account {
+            server: "https://chat.invalid".into(),
+            user_id: "user-1".into(),
+        };
+        db.0.lock()
+            .unwrap()
+            .execute("DROP TABLE session", [])
+            .unwrap();
+        let Err(err) = db.credentials_checked(&account, "native:1") else {
+            panic!("expected Storage error");
+        };
+        assert!(matches!(err, CredentialsLoadError::Storage(_)));
+    }
+
+    #[test]
+    fn clear_snapshot_preserves_credentials_and_outbox_and_busy_timeout_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(&dir.path().join("client.sqlite3")).unwrap();
+        let busy_timeout: i64 = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert!(busy_timeout >= 5000);
+
+        let account = Account {
+            server: "https://chat.invalid".into(),
+            user_id: "user-1".into(),
+        };
+        let auth = Credentials {
+            access: "access-1".into(),
+            refresh: "refresh-1".into(),
+            user: json!({"id": "user-1"}),
+        };
+        db.save_login(&account, "native:1", &auth).unwrap();
+        db.save_snapshot(&account, "native:1", r#"{"recent":["c1"]}"#)
+            .unwrap();
+        db.save_item(&account, "pending-1", &json!({"clientMsgId": "pending-1"}))
+            .unwrap();
+
+        db.clear_snapshot(&account, "native:1").unwrap();
+        assert!(db.snapshot(&account).is_none());
+        let restored = db.restore(&account, "native:1").unwrap();
+        assert!(restored["snapshot"].is_null());
+        assert!(restored["revoked"].is_null());
+        assert_eq!(
+            db.credentials_checked(&account, "native:1")
+                .unwrap()
+                .unwrap()
+                .access,
+            "access-1"
+        );
+        assert_eq!(db.pending(&account).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn zeroize_helpers_wipe_sensitive_bytes() {
+        let mut buf = b"secret-token".to_vec();
+        zeroize_bytes(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
+
+        let mut text = String::from("secret-refresh");
+        unsafe {
+            let ptr = text.as_ptr();
+            let len = text.len();
+            zeroize_string(&mut text);
+            assert!(text.is_empty());
+            let raw = std::slice::from_raw_parts(ptr, len);
+            assert!(raw.iter().all(|&b| b == 0));
+        }
+    }
 }
 
 // DPAPI 只允许同一 Windows 用户解开刷新结果。输出缓冲由系统分配，拷贝后交还 LocalFree。
@@ -272,6 +547,30 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
             CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         },
     };
+    struct DpapiBuffer {
+        ptr: *mut u8,
+        len: usize,
+        scrub: bool,
+    }
+    impl Drop for DpapiBuffer {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                if self.scrub && self.len > 0 {
+                    // SAFETY: `ptr` is valid for `len` bytes until `LocalFree` below.
+                    unsafe {
+                        for i in 0..self.len {
+                            std::ptr::write_volatile(self.ptr.add(i), 0);
+                        }
+                    }
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                }
+                unsafe {
+                    LocalFree(self.ptr.cast());
+                }
+            }
+        }
+    }
+
     let input = CRYPT_INTEGER_BLOB {
         cbData: data.len().try_into().map_err(|_| "凭据过长")?,
         pbData: data.as_ptr().cast_mut(),
@@ -302,8 +601,18 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
         if ok == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        LocalFree(output.pbData.cast());
-        Ok(bytes)
+        let len = output.cbData as usize;
+        let guard = DpapiBuffer {
+            ptr: output.pbData,
+            len,
+            scrub: !encrypt,
+        };
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if guard.ptr.is_null() {
+            return Err("DPAPI 返回空指针".into());
+        }
+        Ok(std::slice::from_raw_parts(guard.ptr, len).to_vec())
     }
 }

@@ -54,6 +54,16 @@ pub struct Credentials {
     user: Value,
 }
 
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        // SAFETY: Overwriting `access` and `refresh` with zero bytes keeps UTF-8 valid.
+        unsafe {
+            store::zeroize_string(&mut self.access);
+            store::zeroize_string(&mut self.refresh);
+        }
+    }
+}
+
 #[derive(Default)]
 struct View {
     id: String,
@@ -265,6 +275,20 @@ pub async fn native_save_login(
     Ok(login)
 }
 
+fn restore_checked(store: &Store, account: &Account, login: &str) -> Result<Value, String> {
+    let restored = store.restore(account, login)?;
+    if restored.is_object() && restored["revoked"].is_null() {
+        match store.credentials_checked(account, login) {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(store::CredentialsLoadError::Corrupted(_)) => {
+                return store.restore(account, login);
+            }
+            Err(store::CredentialsLoadError::Storage(err)) => return Err(err),
+        }
+    }
+    Ok(restored)
+}
+
 #[tauri::command]
 pub async fn native_restore(
     core: State<'_, Core>,
@@ -272,14 +296,16 @@ pub async fn native_restore(
     login: String,
 ) -> Result<Value, String> {
     account.validate()?;
-    let active = core.active.lock().unwrap();
-    if let Some(session) = active
-        .as_ref()
-        .filter(|s| s.account == account && s.login == login)
     {
-        session.flush_background(&mut session.view.lock().unwrap());
+        let active = core.active.lock().unwrap();
+        if let Some(session) = active
+            .as_ref()
+            .filter(|s| s.account == account && s.login == login)
+        {
+            session.flush_background(&mut session.view.lock().unwrap());
+        }
     }
-    core.store.restore(&account, &login)
+    restore_checked(&core.store, &account, &login)
 }
 
 #[tauri::command]
@@ -319,6 +345,49 @@ pub async fn native_forget(
     Ok(())
 }
 
+fn load_attach_credentials(
+    store: &Store,
+    account: &Account,
+    login: &str,
+) -> Result<Result<Credentials, Value>, String> {
+    match store.credentials_checked(account, login) {
+        Ok(Some(auth)) => Ok(Ok(auth)),
+        Ok(None) | Err(store::CredentialsLoadError::Corrupted(_)) => Ok(Err(json!({
+            "event": "frame",
+            "frame": {"type": "force_logout", "reason": "session_revoked"}
+        }))),
+        Err(store::CredentialsLoadError::Storage(err)) => Err(err),
+    }
+}
+
+fn woken_force_logout_event(
+    stopped: bool,
+    store: &Store,
+    account: &Account,
+    login: &str,
+) -> Result<Option<Value>, String> {
+    let restored = store.restore(account, login)?;
+    let revoked = if restored.is_null() {
+        Some("session_revoked")
+    } else {
+        restored["revoked"].as_str()
+    };
+    if stopped || revoked.is_some() {
+        let reason = revoked.unwrap_or("session_revoked");
+        return Ok(Some(json!({
+            "event": "frame",
+            "frame": {"type": "force_logout", "reason": reason}
+        })));
+    }
+    Ok(None)
+}
+
+fn clear_orphaned_holds(view: &mut View) -> bool {
+    let had_held = !view.held_batches.is_empty();
+    view.held_batches.clear();
+    had_held
+}
+
 #[tauri::command]
 pub async fn native_attach(
     app: AppHandle,
@@ -333,68 +402,92 @@ pub async fn native_attach(
     if !login.starts_with("native:") {
         return Err("本机账号无效".into());
     }
-    let mut active = core.active.lock().unwrap();
-    let mut start = None;
-    if !active
-        .as_ref()
-        .is_some_and(|s| s.account == account && s.login == login && !s.stopped())
-    {
-        if let Some(previous) = active.take() {
-            previous.close()
-        }
-        let Some(auth) = core.store.credentials(&account, &login)? else {
-            let frame = json!({"type":"force_logout", "reason":"session_revoked"});
-            events
-                .send(json!({"event":"frame", "frame":frame}))
-                .map_err(|e| e.to_string())?;
-            return Ok(());
-        };
-        let (send, rx) = mpsc::channel(256);
-        let (stop, stop_rx) = watch::channel(false);
-        let s = Arc::new(Session {
-            app,
-            store: core.store.clone(),
-            client: core.client.clone(),
-            account,
-            login,
-            auth: tokio::sync::Mutex::new(auth),
-            view: Mutex::default(),
-            send,
-            stop,
-            queued: Notify::new(),
-            reconnect: Notify::new(),
-            sync: tokio::sync::Semaphore::new(3),
-        });
-        start = Some((s, rx, stop_rx));
-    }
-    let session = match start.as_ref() {
-        Some((session, _, _)) => session.clone(),
-        None => active.as_ref().unwrap().clone(),
-    };
-    let auth = session.auth.try_lock().ok();
-    let mut view = session.view.lock().unwrap();
-    let items = session.store.pending(&session.account)?;
-    session.flush_background(&mut view);
-    view.id = id;
-    view.generation = generation;
-    view.channel = Some(events);
-    if let Some(auth) = auth {
-        view.emit(json!({"event":"access","access":auth.access}));
-    }
-    view.emit(json!({"event":"outbox","items":items}));
-    if view.connected {
-        view.emit(json!({"event":"open"}));
-        view.emit(json!({"event":"frame","frame":{"type":"presence_init","online":view.online}}));
-    }
-    if let Some((s, rx, mut stop)) = start {
-        *active = Some(s.clone());
-        tauri::async_runtime::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = stop.changed() => {},
-                _ = socket::run(s, rx) => {},
+    let session = {
+        let mut active = core.active.lock().unwrap();
+        if active
+            .as_ref()
+            .is_some_and(|s| s.account == account && s.login == login && !s.stopped())
+        {
+            active.as_ref().unwrap().clone()
+        } else {
+            if let Some(previous) = active.take() {
+                previous.close()
             }
-        });
+            let auth = match load_attach_credentials(&core.store, &account, &login)? {
+                Ok(auth) => auth,
+                Err(force_logout) => {
+                    events.send(force_logout).map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
+            };
+            let (send, rx) = mpsc::channel(256);
+            let (stop, mut stop_rx) = watch::channel(false);
+            let s = Arc::new(Session {
+                app,
+                store: core.store.clone(),
+                client: core.client.clone(),
+                account,
+                login,
+                auth: tokio::sync::Mutex::new(auth),
+                view: Mutex::default(),
+                send,
+                stop,
+                queued: Notify::new(),
+                reconnect: Notify::new(),
+                sync: tokio::sync::Semaphore::new(3),
+            });
+            *active = Some(s.clone());
+            let spawned = s.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {},
+                    _ = socket::run(spawned, rx) => {},
+                }
+            });
+            s
+        }
+    };
+    let access = session.auth.lock().await.access.clone();
+    if let Some(force_logout) = woken_force_logout_event(
+        session.stopped(),
+        &session.store,
+        &session.account,
+        &session.login,
+    )? {
+        events.send(force_logout).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let items = session.store.pending(&session.account)?;
+    let had_held = {
+        let mut view = session.view.lock().unwrap();
+        if session.stopped() {
+            drop(view);
+            let force_logout = woken_force_logout_event(
+                true,
+                &session.store,
+                &session.account,
+                &session.login,
+            )?
+            .unwrap();
+            events.send(force_logout).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let had_held = clear_orphaned_holds(&mut view);
+        session.flush_background(&mut view);
+        view.id = id;
+        view.generation = generation;
+        view.channel = Some(events);
+        view.emit(json!({"event":"access","access":access}));
+        view.emit(json!({"event":"outbox","items":items}));
+        if view.connected {
+            view.emit(json!({"event":"open"}));
+            view.emit(json!({"event":"frame","frame":{"type":"presence_init","online":view.online}}));
+        }
+        had_held
+    };
+    if had_held {
+        session.queued.notify_one();
     }
     Ok(())
 }
@@ -487,6 +580,23 @@ pub async fn native_snapshot(
     s.store.save_snapshot(&s.account, &s.login, &snapshot)
 }
 
+fn clear_view_and_store_snapshot(
+    view: &mut View,
+    store: &Store,
+    account: &Account,
+    login: &str,
+) -> Result<(), String> {
+    view.dirty_snapshot = None;
+    store.clear_snapshot(account, login)
+}
+
+#[tauri::command]
+pub async fn native_clear_snapshot(core: State<'_, Core>, id: String) -> Result<(), String> {
+    let s = core.current(&id)?;
+    let mut view = s.view.lock().unwrap();
+    clear_view_and_store_snapshot(&mut view, &s.store, &s.account, &s.login)
+}
+
 #[tauri::command]
 pub async fn native_online(core: State<'_, Core>, id: String) -> Result<(), String> {
     let s = core.current(&id)?;
@@ -494,4 +604,128 @@ pub async fn native_online(core: State<'_, Core>, id: String) -> Result<(), Stri
         s.reconnect.notify_one()
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn clear_orphaned_holds_empties_stale_batches_and_reports_whether_any_existed() {
+        let mut view = View::default();
+        assert!(!clear_orphaned_holds(&mut view));
+        view.held_batches.insert("batch-1".into());
+        view.held_batches.insert("batch-2".into());
+        assert!(clear_orphaned_holds(&mut view));
+        assert!(view.held_batches.is_empty());
+        assert!(!clear_orphaned_holds(&mut view));
+    }
+
+    #[test]
+    fn restore_checked_and_attach_credentials_surface_corrupted_rows() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let account = Account {
+            server: "https://chat.invalid".into(),
+            user_id: "00000000-0000-0000-0000-000000000001".into(),
+        };
+        let auth = Credentials {
+            access: "a1".into(),
+            refresh: "r1".into(),
+            user: json!({"id": account.user_id}),
+        };
+        store.save_login(&account, "native:1", &auth).unwrap();
+        assert_eq!(
+            restore_checked(&store, &account, "native:1").unwrap()["revoked"],
+            Value::Null
+        );
+
+        // 模拟被篡改的凭据；native_restore 应立即标为 credentials_corrupted
+        store.corrupt_credentials_for_test(&account, "native:1");
+        let restored = restore_checked(&store, &account, "native:1").unwrap();
+        assert_eq!(restored["revoked"], "credentials_corrupted");
+
+        // 模拟 native_attach 遇到未提前检查的损坏凭据，应返回 force_logout 而不是循环重试
+        store.save_login(&account, "native:2", &auth).unwrap();
+        store.corrupt_credentials_for_test(&account, "native:2");
+        let event = load_attach_credentials(&store, &account, "native:2")
+            .unwrap()
+            .err()
+            .expect("corrupted row must yield force_logout");
+        assert_eq!(event["frame"]["type"], "force_logout");
+        assert_eq!(event["frame"]["reason"], "session_revoked");
+        assert_eq!(
+            store.restore(&account, "native:2").unwrap()["revoked"],
+            "credentials_corrupted"
+        );
+    }
+
+    #[tokio::test]
+    async fn woken_attach_awaits_concurrent_refresh_and_propagates_revocation() {
+        let store = Arc::new(Store::open(Path::new(":memory:")).unwrap());
+        let account = Account {
+            server: "https://chat.invalid".into(),
+            user_id: "00000000-0000-0000-0000-000000000002".into(),
+        };
+        let auth = Credentials {
+            access: "old-access".into(),
+            refresh: "old-refresh".into(),
+            user: json!({"id": account.user_id}),
+        };
+        store.save_login(&account, "native:2", &auth).unwrap();
+
+        let mutex = Arc::new(tokio::sync::Mutex::new(auth));
+        let guard = mutex.lock().await;
+        let waiter_mutex = mutex.clone();
+        let waiter = tokio::spawn(async move { waiter_mutex.lock().await.access.clone() });
+        tokio::task::yield_now().await;
+
+        // 模拟并发 refresh 成功轮换 access 后释放锁
+        {
+            let mut g = guard;
+            g.access = "new-access".into();
+        }
+        assert_eq!(waiter.await.unwrap(), "new-access");
+        assert!(woken_force_logout_event(false, &store, &account, "native:2")
+            .unwrap()
+            .is_none());
+
+        // 模拟并发 refresh 将会话吊销（stop = true + store.revoke）
+        store.revoke(&account, "native:2", "disabled").unwrap();
+        let event = woken_force_logout_event(true, &store, &account, "native:2")
+            .unwrap()
+            .expect("revoked session must yield force_logout");
+        assert_eq!(event["frame"]["type"], "force_logout");
+        assert_eq!(event["frame"]["reason"], "disabled");
+    }
+
+    #[test]
+    fn clear_view_and_store_snapshot_resets_dirty_and_persisted_snapshot() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let account = Account {
+            server: "https://chat.invalid".into(),
+            user_id: "00000000-0000-0000-0000-000000000003".into(),
+        };
+        let auth = Credentials {
+            access: "a3".into(),
+            refresh: "r3".into(),
+            user: json!({"id": account.user_id}),
+        };
+        store.save_login(&account, "native:3", &auth).unwrap();
+        store
+            .save_snapshot(&account, "native:3", r#"{"messages":{"c1":[{"id":"m1"}]}}"#)
+            .unwrap();
+        store
+            .save_item(&account, "pending-1", &json!({"clientMsgId": "pending-1"}))
+            .unwrap();
+        let mut view = View {
+            dirty_snapshot: Some(json!({"stale": true})),
+            ..View::default()
+        };
+
+        clear_view_and_store_snapshot(&mut view, &store, &account, "native:3").unwrap();
+        assert!(view.dirty_snapshot.is_none());
+        assert!(store.snapshot(&account).is_none());
+        assert_eq!(store.pending(&account).unwrap().len(), 1);
+    }
 }

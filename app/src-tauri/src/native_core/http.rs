@@ -203,5 +203,5 @@ pub async fn native_refresh(
     id: String,
     access: String,
 ) -> Result<String, String> {
-    Ok(core.current(&id)?.refresh(&access).await?.access)
+    Ok(core.current(&id)?.refresh(&access).await?.access.clone())
 }

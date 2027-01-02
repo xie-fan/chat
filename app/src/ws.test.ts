@@ -6486,3 +6486,237 @@ describe("unified bootstrap in ws.afterOpen", () => {
     expect(getState().supervisors[0]?.grant_version).toBe(6);
   });
 });
+
+describe("NativeCore lifecycle & batch hold integration (H-21, H-23, M-31)", () => {
+  it("re-attaches NativeCore on native:core-reset when credentials are active and unlistens on stopWs (H-21)", async () => {
+    const coreResetListeners: Array<() => void> = [];
+    const unlistenSpy = vi.fn();
+    const attachCalls: Array<Record<string, unknown>> = [];
+    let latestChannel: { onmessage: ((e: unknown) => void) | null } | null = null;
+    const getLatestChannel = () => latestChannel;
+
+    vi.stubGlobal("__CHAT_NATIVE__", true);
+    vi.stubGlobal("document", { hidden: false, hasFocus: () => true, addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.doMock("@tauri-apps/api/event", () => ({
+      listen: vi.fn(async (event: string, cb: () => void) => {
+        if (event === "native:core-reset") coreResetListeners.push(cb);
+        return unlistenSpy;
+      }),
+    }));
+    vi.doMock("@tauri-apps/api/core", () => ({
+      Channel: class {
+        onmessage: ((e: unknown) => void) | null = null;
+        constructor(fn?: (e: unknown) => void) {
+          this.onmessage = fn ?? null;
+          latestChannel = this;
+        }
+      },
+      invoke: vi.fn(async (cmd: string, args: Record<string, unknown>) => {
+        if (cmd === "native_save_login") return "native:tok-1";
+        if (cmd === "native_attach") attachCalls.push(args);
+        return undefined;
+      }),
+    }));
+
+    try {
+      vi.resetModules();
+      const apiMod = await import("./api");
+      const storeMod = await import("./store");
+      const wsMod = await import("./ws");
+
+      apiMod.setServer("http://localhost");
+      await apiMod.saveSession({
+        user: me,
+        access_token: "a",
+        refresh_token: "r",
+        access_expires_in: 900,
+      });
+      storeMod.setState({ me, conversations: [], messages: {}, wsReady: false });
+
+      await wsMod.startWs();
+      expect(attachCalls).toHaveLength(1);
+      expect(coreResetListeners).toHaveLength(1);
+
+      getLatestChannel()?.onmessage?.({ event: "open" });
+      expect(storeMod.getState().wsReady).toBe(true);
+
+      // Core reset drops wsReady immediately and triggers re-attach
+      coreResetListeners[0]();
+      expect(storeMod.getState().wsReady).toBe(false);
+      await vi.waitFor(() => expect(attachCalls).toHaveLength(2));
+
+      // stopWs unregisters the native:core-reset listener and suppresses late triggers
+      wsMod.stopWs();
+      expect(unlistenSpy).toHaveBeenCalledTimes(1);
+      coreResetListeners[0]();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attachCalls).toHaveLength(2);
+    } finally {
+      delete (globalThis as Record<string, unknown>).__CHAT_NATIVE__;
+      vi.doUnmock("@tauri-apps/api/event");
+      vi.doUnmock("@tauri-apps/api/core");
+      vi.resetModules();
+    }
+  });
+
+  it("awaits native_hold_batch(hold=true) before calling cancelBatch and unholds on error (H-23)", async () => {
+    const order: string[] = [];
+    let releaseHoldTrue!: () => void;
+    let cancelReject = false;
+
+    vi.stubGlobal("__CHAT_NATIVE__", true);
+    vi.stubGlobal("document", { hidden: false, hasFocus: () => true, addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.doMock("@tauri-apps/api/event", () => ({
+      listen: vi.fn(async () => () => {}),
+    }));
+    vi.doMock("@tauri-apps/api/core", () => ({
+      Channel: class {
+        onmessage: ((e: unknown) => void) | null = null;
+        constructor(fn?: (e: unknown) => void) {
+          this.onmessage = fn ?? null;
+        }
+      },
+      invoke: vi.fn(async (cmd: string, args: Record<string, unknown>) => {
+        if (cmd === "native_save_login") return "native:tok-2";
+        if (cmd === "native_hold_batch") {
+          order.push(`ipc:hold:${String(args.hold)}`);
+          if (args.hold === true) {
+            await new Promise<void>((r) => { releaseHoldTrue = r; });
+          }
+        }
+        if (cmd === "native_request" && String(args.path).includes("/personal-agent/batches/batch-h23/cancel")) {
+          order.push("http:cancelBatch");
+          if (cancelReject) {
+            return { status: 500, body: JSON.stringify({ error: "boom" }) };
+          }
+          return {
+            status: 200,
+            body: JSON.stringify({ batch_id: "batch-h23", status: "cancelled", received_count: 1, item_count: 2 }),
+          };
+        }
+        if (cmd === "native_request" && String(args.path).includes("/bootstrap")) {
+          return {
+            status: 200,
+            body: JSON.stringify({
+              me,
+              conversations: [],
+              friends: [],
+              requests: { incoming: [], outgoing: [] },
+              supervisors: [],
+            }),
+          };
+        }
+        return undefined;
+      }),
+    }));
+
+    try {
+      vi.resetModules();
+      const apiMod = await import("./api");
+      const storeMod = await import("./store");
+      const wsMod = await import("./ws");
+      const paChatMod = await import("./ui/chat/personalAgentChat");
+
+      apiMod.setServer("http://localhost");
+      await apiMod.saveSession({
+        user: me,
+        access_token: "a",
+        refresh_token: "r",
+        access_expires_in: 900,
+      });
+      storeMod.setState({ me, conversations: [], messages: {}, wsReady: true });
+      await wsMod.startWs();
+
+      // 1. Success path: cancelBatch must NOT fire until native_hold_batch(hold=true) settles
+      const cancelP = paChatMod.cancelPersonalAgentBatch("dm-pa", "batch-h23");
+      await vi.waitFor(() => expect(order).toEqual(["ipc:hold:true"]));
+      releaseHoldTrue();
+      const outcome = await cancelP;
+      expect(outcome).toEqual({ status: "cancelled" });
+      await vi.waitFor(() => expect(order).toEqual(["ipc:hold:true", "http:cancelBatch", "ipc:hold:false"]));
+
+      // 2. Network/500 error path: finally unholds via native_hold_batch(hold=false)
+      order.length = 0;
+      cancelReject = true;
+      const errP = paChatMod.cancelPersonalAgentBatch("dm-pa", "batch-h23");
+      await vi.waitFor(() => expect(order).toEqual(["ipc:hold:true"]));
+      releaseHoldTrue();
+      const errOutcome = await errP;
+      expect(errOutcome.status).toBe("error");
+      await vi.waitFor(() => expect(order).toEqual(["ipc:hold:true", "http:cancelBatch", "ipc:hold:false"]));
+      wsMod.stopWs();
+    } finally {
+      delete (globalThis as Record<string, unknown>).__CHAT_NATIVE__;
+      vi.doUnmock("@tauri-apps/api/event");
+      vi.doUnmock("@tauri-apps/api/core");
+      vi.resetModules();
+    }
+  });
+
+  it("logs out cleanly on native_attach force_logout without infinite reconnect (M-31)", async () => {
+    const attachCalls: unknown[] = [];
+    const logoutSpy = vi.fn();
+    const sessStorage = new Map<string, string>();
+
+    vi.stubGlobal("__CHAT_NATIVE__", true);
+    vi.stubGlobal("document", { hidden: false, hasFocus: () => true, addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal("sessionStorage", {
+      getItem: (k: string) => sessStorage.get(k) ?? null,
+      setItem: (k: string, v: string) => sessStorage.set(k, v),
+      removeItem: (k: string) => sessStorage.delete(k),
+    });
+    vi.doMock("@tauri-apps/api/event", () => ({
+      listen: vi.fn(async () => () => {}),
+    }));
+    vi.doMock("@tauri-apps/api/core", () => ({
+      Channel: class {
+        onmessage: ((e: unknown) => void) | null = null;
+        constructor(fn?: (e: unknown) => void) {
+          this.onmessage = fn ?? null;
+        }
+        send(e: unknown) {
+          this.onmessage?.(e);
+        }
+      },
+      invoke: vi.fn(async (cmd: string, args: Record<string, unknown>) => {
+        if (cmd === "native_save_login") return "native:tok-3";
+        if (cmd === "native_attach") {
+          attachCalls.push(args);
+          const ch = args.events as { send: (e: unknown) => void };
+          ch.send({ event: "frame", frame: { type: "force_logout", reason: "session_revoked" } });
+        }
+        return undefined;
+      }),
+    }));
+
+    try {
+      vi.resetModules();
+      const apiMod = await import("./api");
+      const storeMod = await import("./store");
+      const wsMod = await import("./ws");
+
+      window.addEventListener("chat:logout", logoutSpy);
+      apiMod.setServer("http://localhost");
+      await apiMod.saveSession({
+        user: me,
+        access_token: "a",
+        refresh_token: "r",
+        access_expires_in: 900,
+      });
+      storeMod.setState({ me, conversations: [], messages: {}, wsReady: false });
+
+      await wsMod.startWs();
+      expect(attachCalls).toHaveLength(1);
+      expect(logoutSpy).toHaveBeenCalledTimes(1);
+      expect(apiMod.activeCredentials()).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(attachCalls).toHaveLength(1);
+    } finally {
+      delete (globalThis as Record<string, unknown>).__CHAT_NATIVE__;
+      vi.doUnmock("@tauri-apps/api/event");
+      vi.doUnmock("@tauri-apps/api/core");
+      vi.resetModules();
+    }
+  });
+});

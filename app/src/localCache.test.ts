@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearSession, saveSession, serverScope } from "./api";
 import {
   cacheKey,
   clearRecent,
@@ -11,6 +12,7 @@ import {
   touchRecent,
   writeLocalCache,
 } from "./localCache";
+import { clearLocalMessageCache, getState, resetSessionState, setState } from "./store";
 import type { ConversationView, MessageView } from "./types";
 import { memStorage } from "./testStorage";
 
@@ -197,5 +199,68 @@ describe("recent 会话顺序", () => {
     seedRecent(Array.from({ length: 20 }, (_, i) => `c${i}`));
     expect(getRecent()).toHaveLength(10);
     clearRecent();
+  });
+});
+
+describe("clearLocalMessageCache (M-37)", () => {
+  const me = { id: "u1", username: "u1", display_name: "U1", role: "user" as const, last_seen_at: null };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal("localStorage", memStorage());
+    vi.stubGlobal("sessionStorage", memStorage());
+    vi.stubGlobal("location", { origin: "http://localhost" });
+  });
+
+  afterEach(() => {
+    clearSession();
+    resetSessionState();
+    clearRecent();
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("清除 localStorage 快照、recent、已确认消息及历史标记，同时保留 seq <= 0 待发消息且不触发回写", async () => {
+    await saveSession({ user: me, access_token: "a", refresh_token: "r", access_expires_in: 900 });
+    const key = cacheKey(serverScope(), me.id);
+    const confirmedOnly = msg("m1", 1);
+    const pendingMsg: MessageView = { ...msg("client:p1", 0), conversation_id: "c2" };
+    const c2Confirmed: MessageView = { ...msg("m2", 5), conversation_id: "c2" };
+
+    touchRecent("c1");
+    touchRecent("c2");
+    writeLocalCache(localStorage, key, {
+      conversations: [conv("c1"), conv("c2")],
+      recent: ["c2", "c1"],
+      messages: { c1: [confirmedOnly], c2: [c2Confirmed] },
+    });
+
+    setState({
+      me,
+      conversations: [conv("c1"), conv("c2")],
+      activeConv: "c1",
+      messages: {
+        c1: [confirmedOnly],
+        c2: [c2Confirmed, pendingMsg],
+      },
+      historyLoaded: { c1: true, c2: true },
+      hasMore: { c1: false, c2: true },
+    });
+
+    clearLocalMessageCache();
+
+    expect(readLocalCache(localStorage, key)).toBeNull();
+    expect(getRecent()).toEqual([]);
+
+    const st = getState();
+    expect(st.messages).toEqual({ c2: [pendingMsg] });
+    expect("c1" in st.messages).toBe(false);
+    expect(st.historyLoaded).toEqual({});
+    expect(st.hasMore).toEqual({});
+
+    // 确保防抖 persistSnapshot 不会把清理前后的状态重新写入 localStorage
+    vi.advanceTimersByTime(1000);
+    expect(readLocalCache(localStorage, key)).toBeNull();
   });
 });

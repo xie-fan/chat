@@ -116,13 +116,27 @@ function ShellUpdate() {
   const macPackage = os === "macOS" ? assetFor(os, names) : undefined;
   const hasNew = newer && (os === "macOS" ? !!macPackage : hasInstaller(os, names));
   // tag 说明第一行常就是版本号，不重复显示
-  const notes = latest?.notes.replace(new RegExp(`^v?${latest.version}\\s*\\n`), "").trim();
+  const notes = latest
+    ? latest.notes
+        .replace(
+          new RegExp(
+            `^v?${latest.version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*(?:\\r?\\n|$)`,
+          ),
+          "",
+        )
+        .trim()
+    : undefined;
 
   const checkUpdate = async () => {
+    const prevVersion = latest?.version;
     setChecking(true);
     setChecked(false);
     setHint("");
-    setLatest(await fetchLatest());
+    const next = await fetchLatest();
+    setLatest(next);
+    if (android && next?.version !== prevVersion) {
+      setFlow((f) => (f.phase === "downloading" ? f : { phase: "idle" }));
+    }
     setChecked(true);
     setChecking(false);
   };
@@ -297,11 +311,9 @@ function ShellUpdate() {
       }
     >
       <div className={cx("update-cta")}>
-        {!android && (
-          <button disabled={checking || busy} onClick={() => void checkUpdate()}>
-            {checking ? "正在检查…" : "检查更新"}
-          </button>
-        )}
+        <button disabled={checking || busy} onClick={() => void checkUpdate()}>
+          {checking ? "正在检查…" : "检查更新"}
+        </button>
         {hasNew && macPackage && (
           <button className={cx("primary")} onClick={() => {
             void import("@tauri-apps/plugin-opener")

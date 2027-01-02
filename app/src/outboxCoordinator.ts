@@ -554,14 +554,13 @@ export class OutboxCoordinator {
     return this.items.filter((x) => x.aiContext?.batch?.id === batchId);
   }
 
-  holdBatch(batchId: string, hold: boolean) {
-    if (hold) {
-      this.heldBatches.add(batchId);
-      if (nativeDesktop) void nativeHoldBatch(batchId, true).catch(console.error);
-    } else if (this.heldBatches.delete(batchId)) {
-      if (nativeDesktop) void nativeHoldBatch(batchId, false).catch(console.error);
-      this.flush();
-    }
+  holdBatch(batchId: string, hold: boolean): Promise<void> {
+    if (hold) this.heldBatches.add(batchId);
+    else if (this.heldBatches.delete(batchId)) this.flush();
+    else return Promise.resolve();
+    return __IS_DESKTOP_TARGET__ && nativeDesktop
+      ? nativeHoldBatch(batchId, hold).catch(console.error)
+      : Promise.resolve();
   }
 
   /** Retry all failed items in a batch, preserving each item's clientMsgId and batch metadata. */

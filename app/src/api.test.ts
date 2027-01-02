@@ -871,3 +871,166 @@ describe("unified bootstrap and per-server 404 fallback", () => {
     expect(res2.acp?.settings.default_permission).toBe("ask");
   });
 });
+
+describe("prepareNativeSession & startDesktop recovery (M-31)", () => {
+  it("clears invalid legacy credentials and preserves unmigrated credentials on transient saveNativeLogin error without calling restoreNative", async () => {
+    const invokeCalls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    let saveMode: "ok" | "invalid" | "transient" = "ok";
+    let restoreResult: unknown = { revoked: null };
+    let restoreReject: Error | null = null;
+
+    vi.stubGlobal("__CHAT_NATIVE__", true);
+    vi.doMock("@tauri-apps/api/core", () => ({
+      Channel: class {},
+      invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+        invokeCalls.push({ cmd, args });
+        if (cmd === "native_boot") return null;
+        if (cmd === "native_save_login") {
+          if (saveMode === "invalid") throw new Error("本机账号无效");
+          if (saveMode === "transient") throw new Error("database is locked");
+          return "native:migrated-1";
+        }
+        if (cmd === "native_restore") {
+          if (restoreReject) throw restoreReject;
+          return restoreResult;
+        }
+        return undefined;
+      }),
+    }));
+
+    try {
+      vi.resetModules();
+      const apiMod = await import("./api");
+      const serversMod = await import("./servers");
+      apiMod.setServer(TEST_SRV);
+
+      // 1. Legacy auth with missing access token -> cleared before calling saveNativeLogin or restoreNative
+      serversMod.writeAuth(localStorage, apiMod.serverScope(), {
+        access: "",
+        refresh: "legacy-rt",
+        user: login("old").user,
+      });
+      await apiMod.prepareNativeSession();
+      expect(apiMod.activeCredentials()).toBeNull();
+      expect(invokeCalls.map((c) => c.cmd)).toEqual(["native_boot"]);
+
+      // 2. Legacy auth where saveNativeLogin rejects with validation error -> cleared, restoreNative NOT called
+      invokeCalls.length = 0;
+      saveMode = "invalid";
+      serversMod.writeAuth(localStorage, apiMod.serverScope(), {
+        access: "legacy-at",
+        refresh: "legacy-rt",
+        user: login("old").user,
+      });
+      await apiMod.prepareNativeSession();
+      expect(apiMod.activeCredentials()).toBeNull();
+      expect(invokeCalls.map((c) => c.cmd)).toEqual(["native_boot", "native_save_login"]);
+
+      // 3. Legacy auth where saveNativeLogin fails transiently -> preserved, restoreNative NOT called with non-native token
+      invokeCalls.length = 0;
+      saveMode = "transient";
+      serversMod.writeAuth(localStorage, apiMod.serverScope(), {
+        access: "legacy-at",
+        refresh: "legacy-rt",
+        user: login("old").user,
+      });
+      await apiMod.prepareNativeSession();
+      expect(apiMod.activeCredentials()?.refresh).toBe("legacy-rt");
+      expect(invokeCalls.map((c) => c.cmd)).toEqual(["native_boot", "native_save_login"]);
+
+      // 4. Native token where restoreNative throws transiently -> logged, session preserved
+      invokeCalls.length = 0;
+      restoreReject = new Error("sqlite busy");
+      serversMod.writeAuth(localStorage, apiMod.serverScope(), {
+        access: "",
+        refresh: "native:valid-1",
+        user: login("old").user,
+      });
+      await expect(apiMod.prepareNativeSession()).resolves.toBeUndefined();
+      expect(apiMod.activeCredentials()?.refresh).toBe("native:valid-1");
+      expect(invokeCalls.map((c) => c.cmd)).toEqual(["native_boot", "native_restore"]);
+
+      // 5. Native token where restoreNative reports credentials_corrupted -> session cleared & kick reason set
+      invokeCalls.length = 0;
+      restoreReject = null;
+      restoreResult = { revoked: "credentials_corrupted" };
+      await apiMod.prepareNativeSession();
+      expect(apiMod.activeCredentials()).toBeNull();
+      expect(sessionStorage.getItem(serversMod.kickReasonKey(apiMod.serverScope()))).toBe("登录已失效，请重新登录");
+    } finally {
+      delete (globalThis as Record<string, unknown>).__CHAT_NATIVE__;
+      vi.doUnmock("@tauri-apps/api/core");
+      vi.resetModules();
+    }
+  });
+
+  it("installs native sleep handler in main.tsx::startDesktop even when prepareNativeSession rejects", async () => {
+    const installNativeSleep = vi.fn(async () => {});
+    const prepareNativeSession = vi.fn(async () => {
+      throw new Error("migration failed");
+    });
+    const mountWithAsyncStyles = vi.fn();
+
+    vi.stubGlobal("document", {
+      documentElement: { setAttribute: vi.fn(), style: { setProperty: vi.fn() } },
+      getElementById: vi.fn(() => ({})),
+      querySelector: vi.fn(() => null),
+      querySelectorAll: vi.fn(() => []),
+    });
+    vi.doMock("./App", () => ({ default: () => null }));
+    vi.doMock("react-dom/client", () => ({
+      default: { createRoot: vi.fn(() => ({ render: vi.fn() })) },
+    }));
+    vi.doMock("./styles/global.css", () => ({}));
+    vi.doMock("./asyncStyles", () => ({ mountWithAsyncStyles }));
+    vi.doMock("./fileDrop", () => ({ installFileDropGuard: vi.fn() }));
+    vi.doMock("./theme", () => ({
+      applyAccent: vi.fn(),
+      applyTheme: vi.fn(),
+      readAccentChoice: vi.fn(() => "blue"),
+      readThemeChoice: vi.fn(() => "system"),
+    }));
+    vi.doMock("./notify", () => ({
+      notifyEnabled: vi.fn(() => true),
+      notifyPreview: vi.fn(() => true),
+    }));
+    vi.doMock("./ws", () => ({ hasPendingWebviewWork: vi.fn(() => false) }));
+    vi.doMock("./store", () => ({
+      flushDrafts: vi.fn(),
+      getState: vi.fn(() => ({ me: null, activeConv: null, activeHarnessMachineId: null, tab: "chats", editingMessage: null })),
+      persistSnapshot: vi.fn(() => true),
+    }));
+    vi.doMock("./nativeCore", () => ({
+      installNativeSleep,
+      nativeDesktop: true,
+    }));
+    vi.doMock("./api", () => ({
+      getServer: vi.fn(() => TEST_SRV),
+      prepareNativeSession,
+      session: vi.fn(() => 1),
+      watchIdentity: vi.fn(),
+    }));
+
+    try {
+      vi.resetModules();
+      await import("./main");
+      await vi.waitFor(() => {
+        expect(prepareNativeSession).toHaveBeenCalledTimes(1);
+        expect(installNativeSleep).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      vi.doUnmock("./App");
+      vi.doUnmock("react-dom/client");
+      vi.doUnmock("./styles/global.css");
+      vi.doUnmock("./asyncStyles");
+      vi.doUnmock("./fileDrop");
+      vi.doUnmock("./theme");
+      vi.doUnmock("./notify");
+      vi.doUnmock("./ws");
+      vi.doUnmock("./store");
+      vi.doUnmock("./nativeCore");
+      vi.doUnmock("./api");
+      vi.resetModules();
+    }
+  });
+});

@@ -28,11 +28,18 @@ pub async fn install_update(app: tauri::AppHandle, server: String) -> Result<boo
         .endpoints(vec![endpoint])
         .map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
+    let ran_before_exit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(target_os = "windows")]
     let builder = {
         let app = app.clone();
+        let ran_before_exit = ran_before_exit.clone();
         builder.on_before_exit(move || {
+            ran_before_exit.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(core) = tauri::Manager::try_state::<crate::native_core::Core>(&app) {
                 core.shutdown();
+            }
+            if let Some(st) = tauri::Manager::try_state::<crate::acp_host::AcpHostState>(&app) {
+                st.shutdown_for_update();
             }
         })
     };
@@ -46,10 +53,16 @@ pub async fn install_update(app: tauri::AppHandle, server: String) -> Result<boo
         return Ok(false);
     };
     update.download_url = server_download_url(server, &update.download_url)?;
-    update
-        .download_and_install(|_, _| {}, || {})
-        .await
-        .map_err(|e| e.to_string())?;
+    if let Err(err) = update.download_and_install(|_, _| {}, || {}).await {
+        #[cfg(target_os = "windows")]
+        if ran_before_exit.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(st) = tauri::Manager::try_state::<crate::acp_host::AcpHostState>(&app) {
+                st.recover_after_failed_update(&app);
+            }
+            let _ = tauri::Emitter::emit(&app, "native:core-reset", ());
+        }
+        return Err(err.to_string());
+    }
     if let Some(st) = tauri::Manager::try_state::<crate::acp_host::AcpHostState>(&app) {
         st.shutdown_async().await;
     }
@@ -106,5 +119,10 @@ mod tests {
         );
         assert!(hooks.contains(r#"Software\Classes\chat""#));
         assert!(!hooks.contains("chat-native"));
+        assert!(hooks.contains("!macro NSIS_HOOK_POSTUNINSTALL"));
+        assert!(!hooks.contains("!macro NSIS_HOOK_PREUNINSTALL"));
+        let postuninstall_idx = hooks.find("!macro NSIS_HOOK_POSTUNINSTALL").unwrap();
+        let delete_idx = hooks.find(r#"DeleteRegKey SHCTX "Software\Classes\chat""#).unwrap();
+        assert!(delete_idx > postuninstall_idx);
     }
 }

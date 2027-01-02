@@ -185,6 +185,73 @@ describe("Android UpdateSetting → In-app APK Installer", () => {
       expect.stringContaining(`/v1/client/download/${APK_NAME}`),
     );
   });
+
+  it("L-20：版本号正则元字符转义，不误删 v1a2b3 开头说明且正常剥离真实版本号前缀", async () => {
+    stubCommands();
+    vi.mocked(fetch).mockImplementation(async () =>
+      Response.json({
+        ...LATEST,
+        version: "1.2.3",
+        notes: "v1a2b3\n保留这一行\n第二行",
+        assets: [{ name: "Chat_1.2.3_arm64.apk", size: 1 }],
+      }),
+    );
+    await renderOn(UA.android);
+    expect(host.textContent).toContain("v1a2b3");
+    expect(host.textContent).toContain("保留这一行");
+
+    vi.mocked(fetch).mockImplementation(async () =>
+      Response.json({
+        ...LATEST,
+        version: "1.2.3+4",
+        notes: "v1.2.3+4\r\n仅保留正文",
+        assets: [{ name: "Chat_1.2.3_arm64.apk", size: 1 }],
+      }),
+    );
+    click(btn("检查更新"));
+    await flush();
+    const notesEl = host.querySelector('[class*="update-notes"]');
+    expect(notesEl?.textContent).toBe("仅保留正文");
+  });
+
+  it("L-20：Android 初始检查失败（离线）仍渲染检查更新按钮，恢复后点击可发现新版", async () => {
+    stubCommands();
+    vi.mocked(fetch).mockResolvedValueOnce({ ok: false } as Response);
+    await renderOn(UA.android);
+    expect(btn("检查更新")).toBeTruthy();
+    expect(btn("下载安装")).toBeUndefined();
+
+    vi.mocked(fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => LATEST,
+    } as Response);
+    click(btn("检查更新"));
+    await flush();
+    expect(host.textContent).toContain("最新版本 0.7.1");
+    expect(btn("下载安装")).toBeTruthy();
+  });
+
+  it("L-20：Android 检查到更高版本时重置已缓存的旧版 ready 状态为 idle", async () => {
+    stubCommands({ installError: new Error("用户取消安装") });
+    await renderOn(UA.android);
+    click(btn("下载安装"));
+    await flush();
+    expect(btn("安装")).toBeTruthy();
+
+    vi.mocked(fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        ...LATEST,
+        version: "0.7.2",
+        assets: [{ name: "Chat_0.7.2_arm64.apk", size: 1 }],
+      }),
+    } as Response);
+    click(btn("检查更新"));
+    await flush();
+    expect(host.textContent).toContain("最新版本 0.7.2");
+    expect(btn("下载安装")).toBeTruthy();
+    expect(btn("安装")).toBeUndefined();
+  });
 });
 
 describe("非 Android 平台不变", () => {

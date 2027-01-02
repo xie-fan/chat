@@ -366,9 +366,21 @@ export function activeCredentials() {
   return readAuth(localStorage, serverScope());
 }
 
+function isInvalidNativeCredentialError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes("本机账号无效") ||
+    msg.includes("服务器地址无效") ||
+    msg.includes("服务器或账号无效") ||
+    msg.includes("账号与本地凭据不匹配") ||
+    msg.includes("invalid type") ||
+    msg.includes("missing field")
+  );
+}
+
 // 在 React 首次读取账号前对齐托盘期间的令牌轮换、强制下线和离线快照。
 export async function prepareNativeSession() {
-  if (!nativeDesktop) return;
+  if (!__IS_DESKTOP_TARGET__ || !nativeDesktop) return;
   const beforeBoot = session();
   const resume = await bootNative();
   if (session() !== beforeBoot) return;
@@ -378,17 +390,41 @@ export async function prepareNativeSession() {
   }
   const auth = activeCredentials();
   if (!auth || hasSkipAutoLogin()) return;
+  if (!auth.user?.id || !auth.refresh) {
+    clearSession();
+    return;
+  }
   const gen = session();
   const account = { server: getServer(), userId: auth.user.id };
   // 兼容早期客户端存放在 WebView 的登录态。
   if (!auth.refresh.startsWith("native:")) {
-    const migrated = await saveNativeLogin(account, auth);
-    if (session() !== gen) return;
-    writeAuth(localStorage, serverScope(), migrated);
-    updateSavedAccountTokensIn(localStorage, accountIdOf(account.server, account.userId), migrated);
-    auth.refresh = migrated.refresh;
+    if (!auth.access) {
+      clearSession();
+      return;
+    }
+    try {
+      const migrated = await saveNativeLogin(account, auth);
+      if (session() !== gen) return;
+      writeAuth(localStorage, serverScope(), migrated);
+      updateSavedAccountTokensIn(localStorage, accountIdOf(account.server, account.userId), migrated);
+      auth.refresh = migrated.refresh;
+    } catch (err) {
+      if (session() !== gen) return;
+      if (isInvalidNativeCredentialError(err)) {
+        clearSession();
+      } else {
+        console.error(err);
+      }
+      return;
+    }
   }
-  const restored = await restoreNative(account, auth.refresh);
+  let restored: Awaited<ReturnType<typeof restoreNative>>;
+  try {
+    restored = await restoreNative(account, auth.refresh);
+  } catch (err) {
+    console.error(err);
+    return;
+  }
   if (session() !== gen) return;
   if (!restored || restored.revoked) {
     clearSession();
