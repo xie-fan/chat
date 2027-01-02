@@ -70,6 +70,9 @@ func LoadFromEnv() (Config, error) {
 	if parsed.User != nil {
 		return Config{}, errors.New("AGENT_INTERNAL_URL must not contain embedded credentials")
 	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery || strings.ContainsAny(rawURL, "?#") {
+		return Config{}, errors.New("AGENT_INTERNAL_URL must not contain query or fragment")
+	}
 
 	token := strings.TrimSpace(os.Getenv("AGENT_SERVICE_TOKEN"))
 	if len(token) < minServiceTokenLen {
@@ -132,6 +135,15 @@ func LoadFromEnv() (Config, error) {
 	compactGroups, err := parseIntEnv("AGENT_COMPACT_KEEP_RECENT_GROUPS", 0, 0, 100)
 	if err != nil {
 		return Config{}, err
+	}
+	if compactSoft > 0 && compactHard > 0 && compactSoft > compactHard {
+		return Config{}, errors.New("AGENT_COMPACT_SOFT_TOKENS must not exceed AGENT_COMPACT_HARD_TOKENS")
+	}
+	if compactKeep > 0 && compactSoft > 0 && compactKeep > compactSoft {
+		return Config{}, errors.New("AGENT_COMPACT_KEEP_RECENT_TOKENS must not exceed AGENT_COMPACT_SOFT_TOKENS")
+	}
+	if compactKeep > 0 && compactSoft == 0 && compactHard > 0 && compactKeep > compactHard {
+		return Config{}, errors.New("AGENT_COMPACT_KEEP_RECENT_TOKENS must not exceed AGENT_COMPACT_HARD_TOKENS")
 	}
 
 	return Config{

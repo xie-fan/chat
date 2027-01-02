@@ -275,12 +275,17 @@ func newReadAttachmentTool(client *chatapi.Client) tools.Tool {
 						attID, fileName, mimeType, len(dl.Data)),
 				}, nil
 			}
-			tm.AddToolImage(media.LoadedImage{
+			if !tm.AddToolImage(media.LoadedImage{
 				AttachmentID: attID,
 				FileName:     fileName,
 				MIMEType:     mimeType,
 				Data:         dl.Data,
-			})
+			}) {
+				return tools.Result{
+					Content: fmt.Sprintf("本轮图片累计数量或总大小已达上限（attachment_id=%s, file_name=%s, mime=%s, size=%d bytes），为控制单轮上下文资源占用，本次未再加载该图片。请基于已加载的图片或文字信息作答，或拆分为新一轮提问。",
+						attID, fileName, mimeType, len(dl.Data)),
+				}, nil
+			}
 			return tools.Result{
 				Content: fmt.Sprintf("%sattachment_id=%s, file_name=%s, mime=%s, size=%d bytes。图片内容已附加到下一步请求副本中供查看（不会写入历史记录）。",
 					loadedImageResultPrefix, attID, fileName, mimeType, len(dl.Data)),
@@ -295,16 +300,34 @@ func newReadAttachmentTool(client *chatapi.Client) tools.Tool {
 		data := dl.Data
 		dlTruncated := dl.Truncated
 		if int64(len(data)) > textLimit {
-			data = data[:textLimit]
+			data = media.TrimTrailingIncompleteUTF8(data[:textLimit])
 			dlTruncated = true
+		} else if dlTruncated {
+			data = media.TrimTrailingIncompleteUTF8(data)
 		}
 
-		extracted := media.ExtractAttachment(fileName, mimeType, data, dlTruncated, in.OffsetChars, in.MaxChars)
+		displayFileName := truncateUTF8Bytes(fileName, 256)
+		displayMIME := truncateUTF8Bytes(mimeType, 128)
+		totalCharsBound := max(len(data), 4<<20)
+		offsetBound := max(in.OffsetChars, 0) + totalCharsBound
+		worstHeader := fmt.Sprintf("附件文本（attachment_id=%s, file_name=%s, mime=%s, total_chars=%d, offset=%d, returned=%d, truncated=true）：\n",
+			attID, displayFileName, displayMIME, totalCharsBound, offsetBound, totalCharsBound)
+		worstFooter := fmt.Sprintf("\n[内容未完，可传入 offset_chars=%d 继续读取]", offsetBound)
+		textBudget := maxToolOutputBytes - len(worstHeader) - len(worstFooter)
+		if textBudget < utf8.UTFMax {
+			return tools.Result{
+				Content: fmt.Sprintf("附件元数据过长，超出单次读取输出上限（attachment_id=%s）。", attID),
+			}, nil
+		}
+
+		extracted := media.ExtractAttachmentWithinBytes(fileName, mimeType, data, dlTruncated, in.OffsetChars, in.MaxChars, textBudget)
 		switch extracted.Kind {
 		case media.KindText:
+			outFileName := truncateUTF8Bytes(extracted.FileName, 256)
+			outMIME := truncateUTF8Bytes(extracted.MIMEType, 128)
 			var b strings.Builder
 			fmt.Fprintf(&b, "附件文本（attachment_id=%s, file_name=%s, mime=%s, total_chars=%d, offset=%d, returned=%d",
-				attID, extracted.FileName, extracted.MIMEType, extracted.TotalRunes, extracted.OffsetRunes, extracted.Returned)
+				attID, outFileName, outMIME, extracted.TotalRunes, extracted.OffsetRunes, extracted.Returned)
 			if extracted.Truncated {
 				b.WriteString(", truncated=true")
 			}

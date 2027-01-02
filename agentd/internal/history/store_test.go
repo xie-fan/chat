@@ -2,6 +2,7 @@ package history
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -186,4 +187,120 @@ func TestReplaceFinalAssistantText(t *testing.T) {
 	if len(committed) != 4 || committed[3].Message.Text() != "final reply v2" {
 		t.Fatalf("unexpected committed records: %+v", committed)
 	}
+}
+
+func TestCommitTurnPrunesCompactedInMemoryHistory(t *testing.T) {
+	t.Run("uncompacted_history_exceeding_cap_is_not_pruned", func(t *testing.T) {
+		store, err := NewFromContext(chatapi.ContextResp{
+			HistoryVersion: 1,
+			LastHistorySeq: 0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		total := maxInMemoryHistoryRecords + 40
+		store.BeginTurn()
+		msgs := make([]ai.Message, total)
+		for i := range total {
+			msgs[i] = ai.UserText(fmt.Sprintf("msg-%d", i+1))
+		}
+		if _, err := store.Append(t.Context(), msgs...); err != nil {
+			t.Fatal(err)
+		}
+		store.CommitTurn(2, int64(total))
+
+		loaded, err := store.Load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(loaded) != total {
+			t.Fatalf("expected uncompacted history to retain all %d records, got %d", total, len(loaded))
+		}
+	})
+
+	t.Run("compacted_history_prunes_oldest_records_down_to_cap", func(t *testing.T) {
+		store, err := NewFromContext(chatapi.ContextResp{
+			HistoryVersion: 1,
+			LastHistorySeq: 0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		total := maxInMemoryHistoryRecords + 88 // 600
+		compactedThrough := maxInMemoryHistoryRecords + 38
+		store.BeginTurn()
+		msgs := make([]ai.Message, total)
+		for i := range total {
+			msgs[i] = ai.UserText(fmt.Sprintf("msg-%d", i+1))
+		}
+		if _, err := store.Append(t.Context(), msgs...); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveCheckpoint(t.Context(), agent.CompactionCheckpoint{
+			CompactedThroughSeq: compactedThrough,
+			Prefix:              []ai.Message{ai.UserText("summary")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		store.CommitTurn(2, int64(total))
+
+		loaded, err := store.Load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(loaded) != maxInMemoryHistoryRecords {
+			t.Fatalf("expected compacted history pruned to %d records, got %d", maxInMemoryHistoryRecords, len(loaded))
+		}
+		wantFirstSeq := total - maxInMemoryHistoryRecords + 1 // 89
+		if loaded[0].Seq != wantFirstSeq || loaded[len(loaded)-1].Seq != total {
+			t.Fatalf("unexpected seq range after pruning: first=%d last=%d, want %d..%d",
+				loaded[0].Seq, loaded[len(loaded)-1].Seq, wantFirstSeq, total)
+		}
+		cp, err := store.LoadCheckpoint(t.Context())
+		if err != nil || cp == nil || cp.CompactedThroughSeq != compactedThrough {
+			t.Fatalf("expected checkpoint preserved after pruning, got %+v err=%v", cp, err)
+		}
+	})
+
+	t.Run("never_prunes_records_past_compacted_through_seq", func(t *testing.T) {
+		store, err := NewFromContext(chatapi.ContextResp{
+			HistoryVersion: 1,
+			LastHistorySeq: 0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		total := maxInMemoryHistoryRecords + 10 // 522
+		const compactedThrough = 3
+		store.BeginTurn()
+		msgs := make([]ai.Message, total)
+		for i := range total {
+			msgs[i] = ai.UserText(fmt.Sprintf("msg-%d", i+1))
+		}
+		if _, err := store.Append(t.Context(), msgs...); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveCheckpoint(t.Context(), agent.CompactionCheckpoint{
+			CompactedThroughSeq: compactedThrough,
+			Prefix:              []ai.Message{ai.UserText("summary")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		store.CommitTurn(2, int64(total))
+
+		loaded, err := store.Load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantLen := total - compactedThrough
+		if len(loaded) != wantLen {
+			t.Fatalf("expected %d records remaining (only seq <= %d pruned), got %d", wantLen, compactedThrough, len(loaded))
+		}
+		if loaded[0].Seq != compactedThrough+1 {
+			t.Fatalf("expected first remaining seq=%d, got %d", compactedThrough+1, loaded[0].Seq)
+		}
+	})
 }

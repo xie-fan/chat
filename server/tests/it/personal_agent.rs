@@ -4150,3 +4150,389 @@ async fn personal_agent_admin_provider_model_mutations_notify_affected_users() {
     assert_pa_invalidate(&mut ws_bob, "bob delete_provider").await;
     assert_no_ws_frame(&mut ws_carol, "carol delete_provider").await;
 }
+
+/// M-02：模型供应商 base_url（默认允许内网、PA_ALLOW_PRIVATE_MODEL_URLS=false 拒绝私网、
+/// 元数据/特殊 IP/查询串/片段无条件拒绝）与 extra_config（16 KiB、深度<=8、嵌套敏感键、CRLF 请求头）校验。
+#[tokio::test]
+async fn personal_agent_provider_url_and_extra_config_hardening() {
+    let (_guard, base, st) = spawn_named_state(&format!("chat_it_pa_m02_{}", uniq())).await;
+    let admin = register(&base, &format!("pm02adm_{}", uniq())).await;
+
+    // 默认允许私有/本地地址（兼容内网 Ollama/vLLM）
+    assert!(st.allow_private_model_urls.load(std::sync::atomic::Ordering::Relaxed));
+    let (code, local_ok) = api_req(
+        &base,
+        Some(&admin.access),
+        Method::POST,
+        "/v1/admin/personal-agent/providers",
+        Some(json!({
+            "name": "M02-Local",
+            "protocol": "openai_chat",
+            "base_url": "http://127.0.0.1:11434/v1/",
+            "extra_config": {
+                "headers": { "X-Custom-Header": "safe-value" },
+                "reasoning_effort": "medium"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(code, 201, "{local_ok}");
+    let local_id = local_ok["id"].as_str().unwrap().to_string();
+
+    // 即使 allow_private_model_urls=true，以下地址也必须无条件拒绝
+    for bad_url in [
+        "https://api.example.com/v1?k=v",
+        "https://api.example.com/v1#frag",
+        "http://metadata.google.internal/computeMetadata/v1",
+        "http://metadata.google.internal./computeMetadata/v1",
+        "http://metadata.goog/v1",
+        "http://instance-data./v1",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[::ffff:169.254.169.254]/latest/meta-data",
+        "http://[::ffff:0.0.0.0]/v1",
+        "http://[fd00:ec2::254]/v1",
+        "http://[fe80::1]/v1",
+        "http://0.0.0.0/v1",
+        "http://[::]/v1",
+    ] {
+        let (c, err) = api_req(
+            &base,
+            Some(&admin.access),
+            Method::POST,
+            "/v1/admin/personal-agent/providers",
+            Some(json!({
+                "name": "BadUrl",
+                "protocol": "openai_chat",
+                "base_url": bad_url,
+            })),
+        )
+        .await;
+        assert_eq!(c, 400, "url {bad_url} should be rejected: {err}");
+    }
+
+    // extra_config 校验：>16 KiB、深度 > 8、嵌套敏感键、CRLF header 均拒绝（create 与 update）
+    let mut deep = json!("too-deep");
+    for i in (1..=9).rev() {
+        deep = json!({ format!("l{i}"): deep });
+    }
+    let bad_extras = vec![
+        json!({ "blob": "x".repeat(17 * 1024) }),
+        deep,
+        json!({ "headers": { "X-Api-Key": "secret" } }),
+        json!({ "headers": { "X-Goog-Api-Key": "secret" } }),
+        json!({ "headers": { "X-Agent-Lease-Token": "secret" } }),
+        json!({ "headers": { "Proxy-Authorization": "Basic abc" } }),
+        json!({ "headers": { "Cookie": "sid=123" } }),
+        json!({ "extra_body": { "nested": { "authorization": "Bearer xyz" } } }),
+        json!({ "headers": { "X-Test": "v1\r\nX-Injected: v2" } }),
+        json!({ "headers": { "X-Bad\nName": "v1" } }),
+    ];
+    for extra in bad_extras {
+        let (c, err) = api_req(
+            &base,
+            Some(&admin.access),
+            Method::POST,
+            "/v1/admin/personal-agent/providers",
+            Some(json!({
+                "name": "BadExtra",
+                "protocol": "openai_chat",
+                "base_url": "https://api.example.com/v1",
+                "extra_config": &extra,
+            })),
+        )
+        .await;
+        assert_eq!(c, 400, "create extra {extra} should fail: {err}");
+
+        let (c_upd, err_upd) = api_req(
+            &base,
+            Some(&admin.access),
+            Method::PUT,
+            &format!("/v1/admin/personal-agent/providers/{local_id}"),
+            Some(json!({ "extra_config": &extra })),
+        )
+        .await;
+        assert_eq!(c_upd, 400, "update extra {extra} should fail: {err_upd}");
+    }
+
+    // 关闭 allow_private_model_urls 后，拒绝私网/回环/本地域名，仍允许公网 HTTPS
+    st.allow_private_model_urls
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    for priv_url in [
+        "http://127.0.0.1:11434/v1",
+        "http://[::ffff:127.0.0.1]:11434/v1",
+        "http://10.0.0.5:8000/v1",
+        "http://ollama.local/v1",
+        "http://vllm.internal/v1",
+        "http://localhost:11434/v1",
+    ] {
+        let (c, err) = api_req(
+            &base,
+            Some(&admin.access),
+            Method::POST,
+            "/v1/admin/personal-agent/providers",
+            Some(json!({
+                "name": "PrivDenied",
+                "protocol": "openai_chat",
+                "base_url": priv_url,
+            })),
+        )
+        .await;
+        assert_eq!(c, 400, "private url {priv_url} should fail: {err}");
+    }
+
+    let (c_pub, pub_resp) = api_req(
+        &base,
+        Some(&admin.access),
+        Method::PUT,
+        &format!("/v1/admin/personal-agent/providers/{local_id}"),
+        Some(json!({ "base_url": "https://api.openai.com/v1/" })),
+    )
+    .await;
+    assert_eq!(c_pub, 200, "{pub_resp}");
+    assert_eq!(pub_resp["base_url"], "https://api.openai.com/v1");
+}
+
+/// M-07：共群同一语音消息的转写按 (message_id, owner_id) 隔离，互不覆盖、互不泄漏，
+/// 删除其中一个 owner 时仅级联清除该 owner 的转写而保留另一 owner 的转写。
+#[tokio::test]
+async fn personal_agent_shared_group_transcripts_isolated_per_owner() {
+    let (_guard, base, st) = spawn_named_state(&format!("chat_it_pa_m07_{}", uniq())).await;
+    let internal = spawn_pa_internal(st.clone(), TEST_SERVICE_TOKEN).await;
+
+    let admin = register(&base, &format!("pm07adm_{}", uniq())).await;
+    let alice = register(&base, &format!("pm07a_{}", uniq())).await;
+    let bob = register(&base, &format!("pm07b_{}", uniq())).await;
+    let carol = register(&base, &format!("pm07c_{}", uniq())).await;
+
+    befriend(&base, &alice, &bob).await;
+    befriend(&base, &alice, &carol).await;
+    let grp = mk_group(&base, &alice, &[bob.id.clone(), carol.id.clone()]).await;
+
+    let (_p_llm, m_llm) = create_provider_and_model(
+        &base,
+        &admin.access,
+        "M07-LLM",
+        "openai_chat",
+        "https://m07llm.example.com/v1",
+        "sk-m07-llm",
+        "gpt-4o",
+        "llm",
+        64_000,
+    )
+    .await;
+    let (_p_stt, m_stt) = create_provider_and_model(
+        &base,
+        &admin.access,
+        "M07-STT",
+        "openai_stt",
+        "https://m07stt.example.com/v1",
+        "sk-m07-stt",
+        "whisper-1",
+        "stt",
+        0,
+    )
+    .await;
+    grant_models(&base, &admin.access, &alice.id, &[&m_llm, &m_stt]).await;
+    grant_models(&base, &admin.access, &bob.id, &[&m_llm, &m_stt]).await;
+
+    let dm_a = put_pa(
+        &base,
+        &alice.access,
+        json!({ "enabled": true, "primary_model_id": &m_llm, "stt_model_id": &m_stt }),
+    )
+    .await
+    .1["dm_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dm_b = put_pa(
+        &base,
+        &bob.access,
+        json!({ "enabled": true, "primary_model_id": &m_llm, "stt_model_id": &m_stt }),
+    )
+    .await
+    .1["dm_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Carol 在共群发一条语音消息
+    let mut ws_c = open_ws(&base, &carol).await;
+    let voice_att = upload_voice(&base, &grp, &carol.access, "3100").await;
+    let shared_voice = ws_send(
+        &mut ws_c,
+        &grp,
+        json!({ "client_msg_id": "m07-grp-voice", "content": "", "attachment_id": &voice_att }),
+    )
+    .await;
+    let voice_msg_id = shared_voice["id"].as_str().unwrap().to_string();
+
+    // Alice 与 Bob 分别在各自个人 Agent DM 发一条消息以获得活跃租约
+    let mut ws_a = open_ws(&base, &alice).await;
+    let mut ws_b = open_ws(&base, &bob).await;
+    ws_send(
+        &mut ws_a,
+        &dm_a,
+        json!({ "client_msg_id": "m07-a-1", "content": "查一下群里语音" }),
+    )
+    .await;
+    ws_send(
+        &mut ws_b,
+        &dm_b,
+        json!({ "client_msg_id": "m07-b-1", "content": "我也看下群里语音" }),
+    )
+    .await;
+
+    let (ca, claim_a) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({ "worker_id": "m07-wa", "owner_id": &alice.id })),
+    )
+    .await;
+    assert_eq!(ca, 200, "{claim_a}");
+    let input_a = claim_a["job"]["lease"]["input_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tok_a = claim_a["job"]["lease"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (cb, claim_b) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({ "worker_id": "m07-wb", "owner_id": &bob.id })),
+    )
+    .await;
+    assert_eq!(cb, 200, "{claim_b}");
+    let input_b = claim_b["job"]["lease"]["input_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tok_b = claim_b["job"]["lease"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Alice 保存转写后，Bob 读取同一消息不应看到 Alice 的转写
+    let (c, tr_a) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok_a),
+        Method::PUT,
+        &format!("/internal/agent/inputs/{input_a}/messages/{voice_msg_id}/transcript"),
+        Some(json!({ "transcript": "Alice 中文转写", "language": "zh", "model_id": &m_stt })),
+    )
+    .await;
+    assert_eq!(c, 200, "{tr_a}");
+
+    let (c, msg_b_before) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok_b),
+        Method::GET,
+        &format!("/internal/agent/inputs/{input_b}/messages/{voice_msg_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{msg_b_before}");
+    assert!(msg_b_before["transcript"].is_null(), "{msg_b_before}");
+
+    // Bob 保存独立转写后，双方读取与搜索各自只看到自己的转写
+    let (c, tr_b) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok_b),
+        Method::PUT,
+        &format!("/internal/agent/inputs/{input_b}/messages/{voice_msg_id}/transcript"),
+        Some(json!({ "transcript": "Bob English transcript", "language": "en", "model_id": &m_stt })),
+    )
+    .await;
+    assert_eq!(c, 200, "{tr_b}");
+
+    let (_, msg_a) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok_a),
+        Method::GET,
+        &format!("/internal/agent/inputs/{input_a}/messages/{voice_msg_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(msg_a["transcript"], "Alice 中文转写");
+
+    let (_, msg_b) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok_b),
+        Method::GET,
+        &format!("/internal/agent/inputs/{input_b}/messages/{voice_msg_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(msg_b["transcript"], "Bob English transcript");
+
+    let (_, search_a) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok_a),
+        Method::GET,
+        &format!("/internal/agent/inputs/{input_a}/messages/search?conversation_id={grp}&kind=audio"),
+        None,
+    )
+    .await;
+    assert_eq!(search_a["messages"][0]["transcript"], "Alice 中文转写");
+
+    let (_, search_b) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok_b),
+        Method::GET,
+        &format!("/internal/agent/inputs/{input_b}/messages/search?conversation_id={grp}&kind=audio"),
+        None,
+    )
+    .await;
+    assert_eq!(search_b["messages"][0]["transcript"], "Bob English transcript");
+
+    // 级联删除 Alice 的 personal_agents 行后，仅清理 Alice 的转写，Bob 的转写必须保留
+    sqlx::query("DELETE FROM personal_agents WHERE owner_id = $1")
+        .bind(Uuid::parse_str(&alice.id).unwrap())
+        .execute(&st.pool)
+        .await
+        .unwrap();
+
+    let remaining_rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT owner_id, transcript
+           FROM agent_message_transcripts
+          WHERE message_id = $1",
+    )
+    .bind(Uuid::parse_str(&voice_msg_id).unwrap())
+    .fetch_all(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining_rows,
+        vec![(
+            Uuid::parse_str(&bob.id).unwrap(),
+            "Bob English transcript".to_string()
+        )]
+    );
+
+    let (_, msg_b_after_cascade) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok_b),
+        Method::GET,
+        &format!("/internal/agent/inputs/{input_b}/messages/{voice_msg_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(msg_b_after_cascade["transcript"], "Bob English transcript");
+}

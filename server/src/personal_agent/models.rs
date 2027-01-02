@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use sqlx::{PgExecutor, Postgres, Transaction};
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 pub const PROTOCOL_OPENAI_CHAT: &str = "openai_chat";
@@ -32,6 +33,8 @@ const MAX_BASE_URL_LEN: usize = 512;
 const MAX_MODEL_ID_CHARS: usize = 160;
 const MAX_MODEL_DISPLAY_CHARS: usize = 120;
 const MAX_API_KEY_LEN: usize = 4096;
+const MAX_EXTRA_CONFIG_BYTES: usize = 16 * 1024;
+const MAX_EXTRA_CONFIG_DEPTH: usize = 8;
 
 pub fn admin_router() -> Router<SharedState> {
     Router::new()
@@ -468,13 +471,42 @@ fn normalize_provider_name(raw: &str) -> AppResult<String> {
     Ok(s.to_string())
 }
 
-fn normalize_base_url(raw: &str) -> AppResult<String> {
+fn is_always_unsafe_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_link_local()
+                || (a == 169 && b == 254)
+                || v4.is_unspecified()
+                || a == 0
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_always_unsafe_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xffc0) == 0xfe80
+                || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+    }
+}
+
+fn normalize_base_url(raw: &str, allow_private: bool) -> AppResult<String> {
     let s = raw.trim();
     if s.is_empty() {
         return Ok(String::new());
     }
-    if s.len() > MAX_BASE_URL_LEN || s.chars().any(char::is_whitespace) {
+    if s.len() > MAX_BASE_URL_LEN || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(AppError::bad_request("invalid base_url"));
+    }
+    if s.contains('?') || s.contains('#') {
+        return Err(AppError::bad_request(
+            "base_url must not contain query string or fragment",
+        ));
     }
     let parsed = reqwest::Url::parse(s).map_err(|_| AppError::bad_request("invalid base_url"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -485,27 +517,151 @@ fn normalize_base_url(raw: &str) -> AppResult<String> {
             "base_url must not contain embedded credentials",
         ));
     }
-    if parsed.host_str().is_none() {
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AppError::bad_request(
+            "base_url must not contain query string or fragment",
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(AppError::bad_request("base_url missing host"));
+    };
+    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc.is_empty() {
         return Err(AppError::bad_request("base_url missing host"));
     }
+    if matches!(
+        host_lc.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "instance-data"
+    ) || host_lc.ends_with(".metadata.google.internal")
+        || host_lc.ends_with(".metadata.goog")
+    {
+        return Err(AppError::bad_request(
+            "base_url cannot target cloud metadata host",
+        ));
+    }
+
+    let unbracketed = host_lc.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if is_always_unsafe_ip(ip) {
+            return Err(AppError::bad_request(
+                "base_url cannot target reserved, link-local, or metadata IP",
+            ));
+        }
+        if !allow_private && crate::supervisor::is_private_or_reserved_ip(ip) {
+            return Err(AppError::bad_request(
+                "base_url cannot target loopback or private IP",
+            ));
+        }
+    } else if !allow_private
+        && (host_lc == "localhost"
+            || host_lc.ends_with(".localhost")
+            || host_lc.ends_with(".local")
+            || host_lc.ends_with(".internal"))
+    {
+        return Err(AppError::bad_request(
+            "base_url cannot target local/private host",
+        ));
+    }
+
     Ok(s.trim_end_matches('/').to_string())
 }
 
-fn validate_extra_config(val: Value) -> AppResult<Value> {
+fn is_secret_extra_config_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "api_key"
+            | "apikey"
+            | "secret"
+            | "token"
+            | "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "x-api-key"
+            | "x-goog-api-key"
+            | "x-agent-lease-token"
+    )
+}
+
+fn validate_extra_config_headers(val: &Value) -> AppResult<()> {
     let Some(obj) = val.as_object() else {
-        return Err(AppError::bad_request("extra_config must be a JSON object"));
+        return Err(AppError::bad_request(
+            "extra_config headers must be a JSON object",
+        ));
     };
-    for key in obj.keys() {
-        let lower = key.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "api_key" | "apikey" | "secret" | "token" | "authorization"
-        ) {
+    for (k, v) in obj {
+        if k.trim().is_empty() || k.chars().any(|c| c == '\r' || c == '\n' || c.is_control()) {
+            return Err(AppError::bad_request(
+                "extra_config header name contains invalid control characters",
+            ));
+        }
+        if is_secret_extra_config_key(k) {
             return Err(AppError::bad_request(
                 "extra_config must not contain secret credentials",
             ));
         }
+        let Some(s) = v.as_str() else {
+            return Err(AppError::bad_request(
+                "extra_config header values must be strings",
+            ));
+        };
+        if s.chars().any(|c| c == '\r' || c == '\n' || c.is_control()) {
+            return Err(AppError::bad_request(
+                "extra_config header value contains invalid control characters",
+            ));
+        }
     }
+    Ok(())
+}
+
+fn validate_extra_config_node(val: &Value, depth: usize) -> AppResult<()> {
+    match val {
+        Value::Object(obj) => {
+            if depth > MAX_EXTRA_CONFIG_DEPTH {
+                return Err(AppError::bad_request(
+                    "extra_config exceeds maximum nesting depth",
+                ));
+            }
+            for (k, v) in obj {
+                if is_secret_extra_config_key(k) {
+                    return Err(AppError::bad_request(
+                        "extra_config must not contain secret credentials",
+                    ));
+                }
+                if k.eq_ignore_ascii_case("headers") {
+                    validate_extra_config_headers(v)?;
+                }
+                validate_extra_config_node(v, depth + 1)?;
+            }
+        }
+        Value::Array(arr) => {
+            if depth > MAX_EXTRA_CONFIG_DEPTH {
+                return Err(AppError::bad_request(
+                    "extra_config exceeds maximum nesting depth",
+                ));
+            }
+            for item in arr {
+                validate_extra_config_node(item, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_extra_config(val: Value) -> AppResult<Value> {
+    if !val.is_object() {
+        return Err(AppError::bad_request("extra_config must be a JSON object"));
+    }
+    let encoded_len = serde_json::to_vec(&val)
+        .map_err(|_| AppError::bad_request("invalid extra_config"))?
+        .len();
+    if encoded_len > MAX_EXTRA_CONFIG_BYTES {
+        return Err(AppError::bad_request(
+            "extra_config exceeds maximum size of 16 KiB",
+        ));
+    }
+    validate_extra_config_node(&val, 1)?;
     Ok(val)
 }
 
@@ -582,7 +738,8 @@ async fn create_provider(
             "protocol must be openai_chat, openai_responses, gemini, or openai_stt",
         ));
     }
-    let base_url = normalize_base_url(&req.base_url)?;
+    let allow_private = st.allow_private_model_urls.load(Ordering::Relaxed);
+    let base_url = normalize_base_url(&req.base_url, allow_private)?;
     let extra_config = validate_extra_config(req.extra_config.unwrap_or_else(|| json!({})))?;
     let enabled = req.enabled.unwrap_or(true);
 
@@ -718,8 +875,9 @@ async fn update_provider(
         }
         None => cur.protocol,
     };
+    let allow_private = st.allow_private_model_urls.load(Ordering::Relaxed);
     let base_url = match req.base_url.as_deref() {
-        Some(u) => normalize_base_url(u)?,
+        Some(u) => normalize_base_url(u, allow_private)?,
         None => cur.base_url,
     };
     let extra_config = match req.extra_config {
@@ -1384,13 +1542,65 @@ mod tests {
         assert!(validate_protocol_and_kind(PROTOCOL_GEMINI, PROTOCOL_GEMINI, KIND_LLM).is_ok());
         assert!(validate_protocol_and_kind(PROTOCOL_GEMINI, PROTOCOL_GEMINI, KIND_STT).is_ok());
 
-        assert_eq!(normalize_base_url("https://api.example.com/v1/").unwrap(), "https://api.example.com/v1");
-        assert_eq!(normalize_base_url("  ").unwrap(), "");
-        assert!(normalize_base_url("ftp://example.com").is_err());
-        assert!(normalize_base_url("https://user:pass@example.com").is_err());
+        assert_eq!(
+            normalize_base_url("https://api.example.com/v1/", false).unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(normalize_base_url("  ", false).unwrap(), "");
+        assert!(normalize_base_url("ftp://example.com", true).is_err());
+        assert!(normalize_base_url("https://user:pass@example.com", true).is_err());
+        assert!(normalize_base_url("https://api.example.com/v1?k=1", true).is_err());
+        assert!(normalize_base_url("https://api.example.com/v1#frag", true).is_err());
+        assert!(normalize_base_url("http://metadata.google.internal/computeMetadata/v1", true).is_err());
+        assert!(normalize_base_url("http://metadata.google.internal./computeMetadata/v1", true).is_err());
+        assert!(normalize_base_url("http://metadata.goog/v1", true).is_err());
+        assert!(normalize_base_url("http://instance-data./v1", true).is_err());
+        assert!(normalize_base_url("http://169.254.169.254/latest", true).is_err());
+        assert!(normalize_base_url("http://[::ffff:169.254.169.254]/latest", true).is_err());
+        assert!(normalize_base_url("http://[::ffff:0.0.0.0]/v1", true).is_err());
+        assert!(normalize_base_url("http://0.0.0.0/v1", true).is_err());
+        assert!(normalize_base_url("http://[::]/v1", true).is_err());
+        assert!(normalize_base_url("http://[fe80::1]/v1", true).is_err());
+        assert!(normalize_base_url("http://[fd00:ec2::254]/v1", true).is_err());
 
-        assert!(validate_extra_config(json!({"thinking_style": "standard"})).is_ok());
+        // allow_private toggle: local/RFC1918 allowed when true, blocked when false
+        assert_eq!(
+            normalize_base_url("http://127.0.0.1:11434/v1/", true).unwrap(),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert!(normalize_base_url("http://127.0.0.1:11434/v1", false).is_err());
+        assert!(normalize_base_url("http://[::ffff:127.0.0.1]:11434/v1", false).is_err());
+        assert!(normalize_base_url("http://10.0.0.8:8000/v1", false).is_err());
+        assert!(normalize_base_url("http://ollama.local/v1", false).is_err());
+        assert!(normalize_base_url("http://llm.internal/v1", false).is_err());
+        assert!(normalize_base_url("http://localhost:11434/v1", false).is_err());
+
+        assert!(validate_extra_config(json!({
+            "thinking_style": "standard",
+            "headers": {"X-Custom-Tenant": "t1"}
+        }))
+        .is_ok());
         assert!(validate_extra_config(json!({"api_key": "sk-leak"})).is_err());
+        assert!(validate_extra_config(json!({"headers": {"X-Api-Key": "leak"}})).is_err());
+        assert!(validate_extra_config(json!({"headers": {"X-Goog-Api-Key": "leak"}})).is_err());
+        assert!(validate_extra_config(json!({"headers": {"X-Agent-Lease-Token": "leak"}})).is_err());
+        assert!(validate_extra_config(json!({"headers": {"Proxy-Authorization": "leak"}})).is_err());
+        assert!(validate_extra_config(json!({"headers": {"Cookie": "a=b"}})).is_err());
+        assert!(validate_extra_config(json!({"nested": {"Authorization": "Bearer x"}})).is_err());
+        assert!(validate_extra_config(json!({"arr": [{"token": "x"}]})).is_err());
+        assert!(validate_extra_config(json!({"headers": {"X-Bad": "a\r\nb"}})).is_err());
+        assert!(validate_extra_config(json!({"headers": {"X-Bad\n": "ok"}})).is_err());
+        assert!(validate_extra_config(json!({"headers": {"X-Bad": "a\u{0000}b"}})).is_err());
+        assert!(validate_extra_config(json!({"headers": "not-an-object"})).is_err());
         assert!(validate_extra_config(json!(["bad"])).is_err());
+
+        // 16 KiB limit
+        assert!(validate_extra_config(json!({"big": "a".repeat(17 * 1024)})).is_err());
+
+        // Depth <= 8 allowed, > 8 rejected
+        let depth8 = json!({"1":{"2":{"3":{"4":{"5":{"6":{"7":{"8":"ok"}}}}}}}});
+        assert!(validate_extra_config(depth8).is_ok());
+        let depth9 = json!({"1":{"2":{"3":{"4":{"5":{"6":{"7":{"8":{"9":"too-deep"}}}}}}}}});
+        assert!(validate_extra_config(depth9).is_err());
     }
 }

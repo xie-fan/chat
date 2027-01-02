@@ -3,10 +3,12 @@ package models
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -226,4 +228,260 @@ func TestRedactSecretsComprehensive(t *testing.T) {
 	if second := RedactSecrets(got, rawSecret, prefixSecret, longerSecret); second != got {
 		t.Fatalf("RedactSecrets not idempotent:\nfirst:  %s\nsecond: %s", got, second)
 	}
+}
+
+func TestFactorySharedTransportPoolAndClose(t *testing.T) {
+	var newConns atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"c1","model":"gpt-4o","choices":[{"message":{"role":"assistant","content":"chat-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	})
+	mux.HandleFunc("POST /v1/responses", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"r1","model":"gpt-5","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"resp-ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`)
+	})
+	mux.HandleFunc("POST /v1/audio/transcriptions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"text":"stt-ok","language":"en"}`)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "gemini-2.5-flash:generateContent") {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"gemini-ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`)
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	factory := NewFactory(FactoryOptions{
+		Timeout: 5 * time.Second,
+		Retry:   ai.RetryConfig{MaxAttempts: 1},
+	})
+	defer factory.Close()
+
+	if factory.ownedTransport == nil {
+		t.Fatal("expected NewFactory to create shared ownedTransport when Transport option is nil")
+	}
+	if factory.ownedTransport.MaxIdleConns != 128 ||
+		factory.ownedTransport.MaxIdleConnsPerHost != 32 ||
+		factory.ownedTransport.IdleConnTimeout != 90*time.Second ||
+		factory.ownedTransport.ResponseHeaderTimeout != 5*time.Second {
+		t.Fatalf("unexpected shared transport pool settings: %+v", factory.ownedTransport)
+	}
+
+	chatModel, _, err := factory.BuildLLM(t.Context(), chatapi.ResolvedModelConfig{
+		ID: "c", Protocol: chatapi.ProtocolOpenAIChat, ModelID: "gpt-4o", ModelKind: chatapi.ModelKindLLM,
+		BaseURL: srv.URL + "/v1", APIKey: "sk-test",
+	})
+	if err != nil {
+		t.Fatalf("BuildLLM chat: %v", err)
+	}
+	respModel, _, err := factory.BuildLLM(t.Context(), chatapi.ResolvedModelConfig{
+		ID: "r", Protocol: chatapi.ProtocolOpenAIResponses, ModelID: "gpt-5", ModelKind: chatapi.ModelKindLLM,
+		BaseURL: srv.URL + "/v1", APIKey: "sk-test",
+	})
+	if err != nil {
+		t.Fatalf("BuildLLM responses: %v", err)
+	}
+	gemModel, _, err := factory.BuildLLM(t.Context(), chatapi.ResolvedModelConfig{
+		ID: "g", Protocol: chatapi.ProtocolGemini, ModelID: "gemini-2.5-flash", ModelKind: chatapi.ModelKindLLM,
+		BaseURL: srv.URL, APIKey: "AIza-test",
+	})
+	if err != nil {
+		t.Fatalf("BuildLLM gemini: %v", err)
+	}
+	sttModel, err := factory.BuildSTT(t.Context(), chatapi.ResolvedModelConfig{
+		ID: "s", Protocol: chatapi.ProtocolOpenAISTT, ModelID: "whisper-1", ModelKind: chatapi.ModelKindSTT,
+		BaseURL: srv.URL + "/v1", APIKey: "sk-test",
+	})
+	if err != nil {
+		t.Fatalf("BuildSTT: %v", err)
+	}
+
+	req := &ai.Request{Messages: []ai.Message{ai.UserText("hi")}}
+	if _, err := chatModel.Generate(t.Context(), req); err != nil {
+		t.Fatalf("chat generate: %v", err)
+	}
+	if _, err := respModel.Generate(t.Context(), req); err != nil {
+		t.Fatalf("responses generate: %v", err)
+	}
+	if _, err := gemModel.Generate(t.Context(), req); err != nil {
+		t.Fatalf("gemini generate: %v", err)
+	}
+	if _, err := sttModel.Transcribe(t.Context(), &ai.TranscribeRequest{Audio: []byte("ogg"), MIMEType: "audio/ogg"}); err != nil {
+		t.Fatalf("stt transcribe: %v", err)
+	}
+
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected all 4 built models to reuse 1 pooled TCP connection, got %d new connections", got)
+	}
+
+	// Closing the factory closes idle pooled connections so subsequent requests dial fresh.
+	factory.Close()
+	if _, err := chatModel.Generate(t.Context(), req); err != nil {
+		t.Fatalf("chat generate after Close: %v", err)
+	}
+	if got := newConns.Load(); got < 2 {
+		t.Fatalf("expected new TCP connection after Factory.Close(), got %d", got)
+	}
+}
+
+func TestFactoryStreamingTimeoutAndHeaderTimeout(t *testing.T) {
+	const shortTimeout = 120 * time.Millisecond
+
+	t.Run("gemini_and_openai_stream_complete_past_factory_timeout", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			chunks := []string{
+				`data: {"id":"c1","model":"gpt-4o","choices":[{"delta":{"role":"assistant","content":"hello "}}]}` + "\n\n",
+				`data: {"id":"c1","model":"gpt-4o","choices":[{"delta":{"content":"world"}}]}` + "\n\n",
+				`data: {"id":"c1","model":"gpt-4o","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}` + "\n\n",
+				"data: [DONE]\n\n",
+			}
+			for i, chunk := range chunks {
+				if i > 0 {
+					time.Sleep(70 * time.Millisecond)
+				}
+				fmt.Fprint(w, chunk)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		})
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "gemini-2.5-flash:streamGenerateContent") {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				flusher, _ := w.(http.Flusher)
+				chunks := []string{
+					`data: {"modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"gem-"}]}}]}` + "\n\n",
+					`data: {"modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"stream-"}]}}]}` + "\n\n",
+					`data: {"modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}` + "\n\n",
+				}
+				for i, chunk := range chunks {
+					if i > 0 {
+						time.Sleep(70 * time.Millisecond)
+					}
+					fmt.Fprint(w, chunk)
+					if flusher != nil {
+						flusher.Flush()
+					}
+				}
+				return
+			}
+			http.NotFound(w, r)
+		})
+
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		factory := NewFactory(FactoryOptions{
+			Timeout: shortTimeout,
+			Retry:   ai.RetryConfig{MaxAttempts: 1},
+		})
+		defer factory.Close()
+
+		gemModel, _, err := factory.BuildLLM(t.Context(), chatapi.ResolvedModelConfig{
+			ID: "g", Protocol: chatapi.ProtocolGemini, ModelID: "gemini-2.5-flash", ModelKind: chatapi.ModelKindLLM,
+			BaseURL: srv.URL, APIKey: "AIza-test",
+		})
+		if err != nil {
+			t.Fatalf("BuildLLM gemini: %v", err)
+		}
+		gemStream, ok := gemModel.(ai.StreamingModel)
+		if !ok {
+			t.Fatal("expected gemini model to implement ai.StreamingModel")
+		}
+		start := time.Now()
+		res, err := gemStream.GenerateStream(t.Context(), &ai.Request{Messages: []ai.Message{ai.UserText("hi")}}, nil)
+		if err != nil {
+			t.Fatalf("gemini GenerateStream failed past factory timeout: %v", err)
+		}
+		if res.Message.Text() != "gem-stream-ok" {
+			t.Fatalf("unexpected gemini stream text: %q", res.Message.Text())
+		}
+		if elapsed := time.Since(start); elapsed < shortTimeout {
+			t.Fatalf("expected gemini stream to run longer than factory timeout (%v), elapsed=%v", shortTimeout, elapsed)
+		}
+
+		oaiModel, _, err := factory.BuildLLM(t.Context(), chatapi.ResolvedModelConfig{
+			ID: "o", Protocol: chatapi.ProtocolOpenAIChat, ModelID: "gpt-4o", ModelKind: chatapi.ModelKindLLM,
+			BaseURL: srv.URL + "/v1", APIKey: "sk-test",
+		})
+		if err != nil {
+			t.Fatalf("BuildLLM openai: %v", err)
+		}
+		oaiStream, ok := oaiModel.(ai.StreamingModel)
+		if !ok {
+			t.Fatal("expected openai model to implement ai.StreamingModel")
+		}
+		res, err = oaiStream.GenerateStream(t.Context(), &ai.Request{Messages: []ai.Message{ai.UserText("hi")}}, nil)
+		if err != nil {
+			t.Fatalf("openai GenerateStream failed past factory timeout: %v", err)
+		}
+		if res.Message.Text() != "hello world" {
+			t.Fatalf("unexpected openai stream text: %q", res.Message.Text())
+		}
+	})
+
+	t.Run("stalled_response_headers_and_gemini_non_stream_fail_on_timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(350 * time.Millisecond):
+			case <-release:
+				return
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		factory := NewFactory(FactoryOptions{
+			Timeout: shortTimeout,
+			Retry:   ai.RetryConfig{MaxAttempts: 1},
+		})
+		defer factory.Close()
+
+		gemModel, _, err := factory.BuildLLM(t.Context(), chatapi.ResolvedModelConfig{
+			ID: "g", Protocol: chatapi.ProtocolGemini, ModelID: "gemini-2.5-flash", ModelKind: chatapi.ModelKindLLM,
+			BaseURL: srv.URL, APIKey: "AIza-test",
+		})
+		if err != nil {
+			t.Fatalf("BuildLLM gemini: %v", err)
+		}
+		if _, err := gemModel.Generate(t.Context(), &ai.Request{Messages: []ai.Message{ai.UserText("hi")}}); err == nil {
+			t.Fatal("expected stalled gemini non-stream Generate to fail on timeout")
+		}
+		if _, err := gemModel.(ai.StreamingModel).GenerateStream(t.Context(), &ai.Request{Messages: []ai.Message{ai.UserText("hi")}}, nil); err == nil {
+			t.Fatal("expected stalled gemini GenerateStream headers to fail on ResponseHeaderTimeout")
+		}
+
+		oaiModel, _, err := factory.BuildLLM(t.Context(), chatapi.ResolvedModelConfig{
+			ID: "o", Protocol: chatapi.ProtocolOpenAIChat, ModelID: "gpt-4o", ModelKind: chatapi.ModelKindLLM,
+			BaseURL: srv.URL + "/v1", APIKey: "sk-test",
+		})
+		if err != nil {
+			t.Fatalf("BuildLLM openai: %v", err)
+		}
+		if _, err := oaiModel.(ai.StreamingModel).GenerateStream(t.Context(), &ai.Request{Messages: []ai.Message{ai.UserText("hi")}}, nil); err == nil {
+			t.Fatal("expected stalled openai GenerateStream headers to fail on ResponseHeaderTimeout")
+		}
+	})
 }

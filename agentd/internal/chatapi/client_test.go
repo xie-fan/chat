@@ -6,9 +6,11 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -410,4 +412,100 @@ func TestFetchTaskArtifactTimeoutErrorTraceableAndSanitized(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestClientSharedTransportPoolAndKeepAliveBodyDrain(t *testing.T) {
+	client := NewClient("http://127.0.0.1:8080", "svc-token-pool-test-123456", 5*time.Second, nil)
+	tr, ok := client.httpClient.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected cloned *http.Transport, got %T", client.httpClient.Transport)
+	}
+	if client.artifactHTTPClient.Transport != client.httpClient.Transport {
+		t.Fatal("expected httpClient and artifactHTTPClient to share the same transport")
+	}
+	if tr.MaxIdleConns != 128 || tr.MaxIdleConnsPerHost != 32 || tr.IdleConnTimeout != 90*time.Second {
+		t.Fatalf("unexpected pool settings: MaxIdleConns=%d MaxIdleConnsPerHost=%d IdleConnTimeout=%v",
+			tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.IdleConnTimeout)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /internal/agent/inputs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Trailing whitespace beyond the JSON object tests post-Decode body drain for keep-alive reuse.
+		_, _ = w.Write([]byte(`{"input_id":"in-1","owner_id":"owner-1","seq":1,"source_kind":"message","status":"running","attempt":1,"history_version":1,"last_history_seq":1,"compacted_through_seq":0}` + "\n   \n"))
+	})
+	mux.HandleFunc("POST /internal/agent/inputs/{id}/tasks/{tid}/artifacts/fetch", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":"invalid_path","error":"bad path"}` + strings.Repeat(" ", 128)))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	pooled := NewClient(srv.URL, "svc-token-pool-test-123456", 5*time.Second, nil)
+	var newConns atomic.Int32
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			if !info.Reused {
+				newConns.Add(1)
+			}
+		},
+	}
+	ctx := httptrace.WithClientTrace(t.Context(), trace)
+
+	for range 3 {
+		if _, err := pooled.GetInputStatus(ctx, "in-1", "lease-1"); err != nil {
+			t.Fatalf("GetInputStatus: %v", err)
+		}
+	}
+	// Error path and subsequent artifact call should also reuse the pooled connection.
+	if _, err := pooled.FetchTaskArtifact(ctx, "in-1", "lease-1", "task-1", FetchTaskArtifactReq{Path: "/bad"}); err == nil {
+		t.Fatal("expected 400 error")
+	}
+	if _, err := pooled.GetInputStatus(ctx, "in-1", "lease-1"); err != nil {
+		t.Fatalf("GetInputStatus after error: %v", err)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected 1 TCP connection reused across 5 calls, got %d new connections", got)
+	}
+}
+
+func TestParseContentDispositionFilenameRFC5987(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		header string
+		want   string
+	}{
+		{
+			name:   "preserves literal plus in RFC 5987",
+			header: `attachment; filename="fallback.txt"; filename*=UTF-8''a+b.txt`,
+			want:   "a+b.txt",
+		},
+		{
+			name:   "preserves percent-encoded plus and spaces",
+			header: `attachment; filename="fallback.txt"; filename*=UTF-8''c%2B%2B%20notes+v1.txt`,
+			want:   "c++ notes+v1.txt",
+		},
+		{
+			name:   "non-ASCII Turkish I-dot before case-insensitive FILENAME*",
+			header: `attachment; filename="İ.txt"; FILENAME*=utf-8'zh-CN'%E6%B5%8B%E8%AF%95+1.txt`,
+			want:   "测试+1.txt",
+		},
+		{
+			name:   "direct RFC 5987 with plus",
+			header: `attachment; filename*=UTF-8''a+b.txt`,
+			want:   "a+b.txt",
+		},
+		{
+			name:   "plain filename",
+			header: `attachment; filename="report.pdf"`,
+			want:   "report.pdf",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseContentDispositionFilename(tc.header); got != tc.want {
+				t.Errorf("parseContentDispositionFilename(%q) = %q, want %q", tc.header, got, tc.want)
+			}
+		})
+	}
 }

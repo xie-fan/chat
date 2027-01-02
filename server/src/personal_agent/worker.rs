@@ -506,6 +506,7 @@ async fn insert_usage_records(
 
 async fn load_transcripts_map<'e, E>(
     executor: E,
+    owner_id: Uuid,
     message_ids: &[Uuid],
 ) -> AppResult<HashMap<Uuid, String>>
 where
@@ -515,9 +516,12 @@ where
         return Ok(HashMap::new());
     }
     let rows = sqlx::query_as::<_, (Uuid, String)>(
-        "SELECT message_id, transcript FROM agent_message_transcripts WHERE message_id = ANY($1)",
+        "SELECT message_id, transcript
+           FROM agent_message_transcripts
+          WHERE message_id = ANY($1) AND owner_id = $2",
     )
     .bind(message_ids)
+    .bind(owner_id)
     .fetch_all(executor)
     .await?;
     Ok(rows.into_iter().collect())
@@ -536,7 +540,7 @@ async fn hydrate_internal_messages(
         .fetch_all(&mut **tx)
         .await?;
     domain::hydrate_reply_visibility(&mut **tx, &mut rows, &[owner_id]).await?;
-    let transcripts = load_transcripts_map(&mut **tx, ordered_ids).await?;
+    let transcripts = load_transcripts_map(&mut **tx, owner_id, ordered_ids).await?;
     let mut by_id: HashMap<Uuid, MsgViewRow> = rows.into_iter().map(|r| (r.id, r)).collect();
     let mut out = Vec::with_capacity(ordered_ids.len());
     for id in ordered_ids {
@@ -1393,7 +1397,7 @@ pub(crate) async fn search_owner_messages(
     .await?;
 
     let ids: Vec<Uuid> = messages.iter().map(|m| m.id).collect();
-    let transcripts = load_transcripts_map(&st.pool, &ids).await?;
+    let transcripts = load_transcripts_map(&st.pool, ctx.owner_id, &ids).await?;
     let out = messages
         .into_iter()
         .map(|m| {
@@ -1442,9 +1446,12 @@ pub(crate) async fn get_owner_message(
     let view = row.into_view(ctx.owner_id);
     let transcript = if view.deleted_at.is_none() {
         sqlx::query_scalar::<_, String>(
-            "SELECT transcript FROM agent_message_transcripts WHERE message_id = $1",
+            "SELECT transcript
+               FROM agent_message_transcripts
+              WHERE message_id = $1 AND owner_id = $2",
         )
         .bind(message_id)
+        .bind(ctx.owner_id)
         .fetch_optional(&st.pool)
         .await?
     } else {
@@ -1538,7 +1545,7 @@ pub(crate) async fn save_message_transcript(
         "INSERT INTO agent_message_transcripts
              (message_id, owner_id, transcript, language, model_id, provider_model)
          VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (message_id) DO UPDATE
+         ON CONFLICT (message_id, owner_id) DO UPDATE
             SET transcript = EXCLUDED.transcript,
                 language = EXCLUDED.language,
                 model_id = EXCLUDED.model_id,

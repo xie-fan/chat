@@ -160,6 +160,26 @@ func TestLoadFromEnvInternalURLValidation(t *testing.T) {
 			wantErr: "AGENT_INTERNAL_URL must not contain embedded credentials",
 		},
 		{
+			name:    "query string rejected",
+			rawURL:  "https://chat.example.com/internal?token=secret",
+			wantErr: "AGENT_INTERNAL_URL must not contain query or fragment",
+		},
+		{
+			name:    "trailing question mark rejected",
+			rawURL:  "https://chat.example.com?",
+			wantErr: "AGENT_INTERNAL_URL must not contain query or fragment",
+		},
+		{
+			name:    "fragment rejected",
+			rawURL:  "https://chat.example.com#section",
+			wantErr: "AGENT_INTERNAL_URL must not contain query or fragment",
+		},
+		{
+			name:    "query and fragment rejected",
+			rawURL:  "http://localhost:8080/?a=1#b",
+			wantErr: "AGENT_INTERNAL_URL must not contain query or fragment",
+		},
+		{
 			name:    "valid http with trailing slashes and spaces",
 			rawURL:  "  http://localhost:8080///  ",
 			wantURL: "http://localhost:8080",
@@ -536,5 +556,83 @@ func TestConfigStringRedactsToken(t *testing.T) {
 	}
 	if strings.Contains(got, secret) {
 		t.Errorf("Config.String() leaked ServiceToken in %q", got)
+	}
+}
+
+func TestLoadFromEnvCompactCrossFieldValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		soft    string
+		hard    string
+		keep    string
+		wantErr string
+	}{
+		{
+			name: "all zero auto-derive",
+			soft: "0", hard: "0", keep: "0",
+		},
+		{
+			name: "only soft set",
+			soft: "5000", hard: "0", keep: "0",
+		},
+		{
+			name: "only hard set",
+			soft: "0", hard: "10000", keep: "0",
+		},
+		{
+			name: "only keep set",
+			soft: "0", hard: "0", keep: "2000",
+		},
+		{
+			name: "keep <= soft <= hard",
+			soft: "6000", hard: "10000", keep: "2000",
+		},
+		{
+			name: "equal thresholds allowed",
+			soft: "5000", hard: "5000", keep: "5000",
+		},
+		{
+			name: "soft zero keep <= hard",
+			soft: "0", hard: "8000", keep: "8000",
+		},
+		{
+			name:    "soft > hard rejected",
+			soft:    "9000",
+			hard:    "8000",
+			keep:    "0",
+			wantErr: "AGENT_COMPACT_SOFT_TOKENS must not exceed AGENT_COMPACT_HARD_TOKENS",
+		},
+		{
+			name:    "keep > soft rejected",
+			soft:    "6000",
+			hard:    "10000",
+			keep:    "7000",
+			wantErr: "AGENT_COMPACT_KEEP_RECENT_TOKENS must not exceed AGENT_COMPACT_SOFT_TOKENS",
+		},
+		{
+			name:    "soft zero keep > hard rejected",
+			soft:    "0",
+			hard:    "8000",
+			keep:    "9000",
+			wantErr: "AGENT_COMPACT_KEEP_RECENT_TOKENS must not exceed AGENT_COMPACT_HARD_TOKENS",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setBaseEnv(t)
+			t.Setenv("AGENT_COMPACT_SOFT_TOKENS", tc.soft)
+			t.Setenv("AGENT_COMPACT_HARD_TOKENS", tc.hard)
+			t.Setenv("AGENT_COMPACT_KEEP_RECENT_TOKENS", tc.keep)
+
+			_, err := LoadFromEnv()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("LoadFromEnv() err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadFromEnv() unexpected err = %v", err)
+			}
+		})
 	}
 }

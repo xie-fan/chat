@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/xie-fan/agent/ai"
 )
@@ -280,5 +282,207 @@ func TestPrepareRequestSanitizesImageLoadErrorNotes(t *testing.T) {
 		if !strings.Contains(combined, keep) {
 			t.Fatalf("prompt note missing safe summary %q: %s", keep, combined)
 		}
+	}
+}
+
+func TestExtractAttachmentTruncatedUTF8Boundary(t *testing.T) {
+	// 3-byte CJK runes + 4-byte emoji cut 1, 2, or 3 bytes into the final rune.
+	full := []byte("中文测试😀")
+	for _, cut := range []int{len("中文") + 1, len("中文") + 2, len("中文测试") + 1, len("中文测试") + 2, len("中文测试") + 3} {
+		res := ExtractAttachment("note.txt", "text/plain", full[:cut], true, 0, 100)
+		if res.Kind != KindText || !res.Truncated {
+			t.Fatalf("cut=%d expected KindText with Truncated=true, got %+v", cut, res)
+		}
+		if !utf8.ValidString(res.Text) || res.Text == "" {
+			t.Fatalf("cut=%d expected valid non-empty UTF-8, got %+v", cut, res)
+		}
+	}
+
+	// Non-truncated input with trailing incomplete UTF-8 must still be rejected.
+	nonTrunc := ExtractAttachment("note.txt", "text/plain", full[:len("中文")+1], false, 0, 100)
+	if nonTrunc.Kind != KindUnsupported {
+		t.Fatalf("expected KindUnsupported when downloadTruncated=false, got %+v", nonTrunc)
+	}
+
+	// Mid-stream invalid UTF-8 must NOT be masked even when downloadTruncated=true.
+	for _, bad := range [][]byte{
+		[]byte("中\xff文\xe4\xb8"),
+		[]byte("中\xe4\x20\xe4\xb8"),
+		[]byte("abc\x80\x80\x80\x80"),
+	} {
+		res := ExtractAttachment("bad.txt", "text/plain", bad, true, 0, 100)
+		if res.Kind != KindUnsupported {
+			t.Fatalf("expected KindUnsupported for mid-stream invalid UTF-8 %x, got %+v", bad, res)
+		}
+	}
+}
+
+func TestExtractAttachmentWithinBytesExactCJKPagination(t *testing.T) {
+	const totalChars = 100
+	orig := strings.Repeat("汉", totalChars)
+	var reassembled strings.Builder
+	offset := 0
+	for {
+		res := ExtractAttachmentWithinBytes("cjk.txt", "text/plain", []byte(orig), false, offset, 8000, 16)
+		if res.Kind != KindText {
+			t.Fatalf("unexpected kind at offset=%d: %+v", offset, res)
+		}
+		if len(res.Text) > 16 {
+			t.Fatalf("page exceeded 16 bytes: %d", len(res.Text))
+		}
+		if res.Returned != utf8.RuneCountInString(res.Text) || res.Returned == 0 {
+			t.Fatalf("inconsistent Returned=%d runes=%d", res.Returned, utf8.RuneCountInString(res.Text))
+		}
+		reassembled.WriteString(res.Text)
+		offset = res.OffsetRunes + res.Returned
+		if offset >= res.TotalRunes {
+			if res.Truncated {
+				t.Fatalf("final page must not report Truncated=true: %+v", res)
+			}
+			break
+		}
+		if !res.Truncated {
+			t.Fatalf("non-final page must report Truncated=true: %+v", res)
+		}
+	}
+	if reassembled.String() != orig {
+		t.Fatalf("reassembled mismatch: got len=%d want len=%d", reassembled.Len(), len(orig))
+	}
+}
+
+func TestExtractAttachmentDocxSkipsTrackedChangesAndFieldInstructions(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docXML := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>` +
+		`<w:p><w:r><w:t>Keep1</w:t></w:r>` +
+		`<w:del><w:r><w:delText>DeletedByWrapper</w:delText><w:tab/></w:r></w:del>` +
+		`<w:r><w:delText>DeletedDirect</w:delText></w:r>` +
+		`<w:r><w:instrText> HYPERLINK "https://evil.invalid" </w:instrText></w:r>` +
+		`<w:moveFrom><w:r><w:t>MovedOld</w:t></w:r></w:moveFrom>` +
+		`<w:moveTo><w:r><w:t>MovedNew</w:t></w:r></w:moveTo>` +
+		`<w:r><w:tab/><w:t>Tail</w:t></w:r></w:p>` +
+		`<w:p><w:r><w:t>Line2</w:t><w:br/><w:t>Line3</w:t></w:r></w:p>` +
+		`</w:body></w:document>`
+	_, _ = w.Write([]byte(docXML))
+	_ = zw.Close()
+
+	res := ExtractAttachment("tracked.docx", docxMIMEType, buf.Bytes(), false, 0, 1000)
+	if res.Kind != KindText {
+		t.Fatalf("expected KindText, got %+v", res)
+	}
+	for _, forbidden := range []string{"DeletedByWrapper", "DeletedDirect", "HYPERLINK", "evil.invalid", "MovedOld"} {
+		if strings.Contains(res.Text, forbidden) {
+			t.Fatalf("docx leaked non-body text %q: %q", forbidden, res.Text)
+		}
+	}
+	want := "Keep1MovedNew\tTail\nLine2\nLine3"
+	if res.Text != want {
+		t.Fatalf("unexpected docx text:\n got: %q\nwant: %q", res.Text, want)
+	}
+}
+
+func TestTurnMediaImageBudgetEnforcement(t *testing.T) {
+	// 1. Default constants check: 16 images / 32 MiB; verify input truncation + single Chinese note.
+	const userText = "检查所有图片"
+	var refs []ImageRef
+	for i := range 20 {
+		refs = append(refs, ImageRef{
+			AttachmentID: fmt.Sprintf("in-%d", i),
+			FileName:     fmt.Sprintf("%d.png", i),
+			MIMEType:     "image/png",
+		})
+	}
+	tm := NewTurnMedia(true, userText, refs, func(_ context.Context, ref ImageRef) (LoadedImage, error) {
+		return LoadedImage{
+			AttachmentID: ref.AttachmentID,
+			FileName:     ref.FileName,
+			MIMEType:     ref.MIMEType,
+			Data:         []byte("IMG"),
+		}, nil
+	})
+	defer tm.Close()
+
+	req := &ai.Request{Messages: []ai.Message{ai.UserText(userText)}}
+	got, err := tm.PrepareRequest(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imgCount := 0
+	for _, p := range got.Messages[0].Parts {
+		if _, ok := ai.DerefPart(p).(ai.ImagePart); ok {
+			imgCount++
+		}
+	}
+	if imgCount != defaultMaxTurnImages {
+		t.Fatalf("expected %d input images under default budget, got %d", defaultMaxTurnImages, imgCount)
+	}
+	if !strings.Contains(got.Messages[0].Text(), "已达上限") {
+		t.Fatalf("expected Chinese truncation note, got %q", got.Messages[0].Text())
+	}
+
+	// 2. AddToolImage replaces existing AttachmentID byte delta cleanly without double-counting,
+	//    and rejects additions exceeding count or byte budget.
+	tm2 := NewTurnMedia(true, userText, nil, nil).WithBudget(2, 10)
+	defer tm2.Close()
+
+	if !tm2.AddToolImage(LoadedImage{AttachmentID: "a", FileName: "a.png", MIMEType: "image/png", Data: []byte("123456")}) {
+		t.Fatal("first image (6/10 bytes) should succeed")
+	}
+	// Replace "a" with 8 bytes (total = 8 <= 10; naive double-count would compute 6+8=14 > 10).
+	if !tm2.AddToolImage(LoadedImage{AttachmentID: "a", FileName: "a.png", MIMEType: "image/png", Data: []byte("12345678")}) {
+		t.Fatal("replacing existing AttachmentID within 10-byte budget should succeed")
+	}
+	// Adding "b" with 3 bytes -> 8+3=11 > 10 must be rejected.
+	if tm2.AddToolImage(LoadedImage{AttachmentID: "b", FileName: "b.png", MIMEType: "image/png", Data: []byte("123")}) {
+		t.Fatal("adding image exceeding byte budget must return false")
+	}
+	// Adding "b" with 2 bytes -> 8+2=10 <= 10 succeeds.
+	if !tm2.AddToolImage(LoadedImage{AttachmentID: "b", FileName: "b.png", MIMEType: "image/png", Data: []byte("12")}) {
+		t.Fatal("adding image fitting remaining 2-byte budget should succeed")
+	}
+	// Adding "c" with 1 byte -> count=3 > 2 must be rejected.
+	if tm2.AddToolImage(LoadedImage{AttachmentID: "c", FileName: "c.png", MIMEType: "image/png", Data: []byte("1")}) {
+		t.Fatal("adding image exceeding count budget must return false")
+	}
+
+	// 3. PrepareRequest enforces per-request budget across repeated bindings in multiple steps.
+	tm2.BindToolCall(ToolImageBinding{ToolCallID: "call_1", ToolName: "read_attachment", AttachmentID: "a", ResultContent: "ok-a"})
+	tm2.BindToolCall(ToolImageBinding{ToolCallID: "call_2", ToolName: "read_attachment", AttachmentID: "a", ResultContent: "ok-a2"})
+	reqSteps := &ai.Request{
+		Messages: []ai.Message{
+			ai.UserText(userText),
+			ai.AssistantParts(ai.ToolCallPart{ID: "call_1", Name: "read_attachment"}),
+			ai.ToolResults(ai.ToolResultPart{ToolCallID: "call_1", Name: "read_attachment", Content: "ok-a"}),
+			ai.AssistantParts(ai.ToolCallPart{ID: "call_2", Name: "read_attachment"}),
+			ai.ToolResults(ai.ToolResultPart{ToolCallID: "call_2", Name: "read_attachment", Content: "ok-a2"}),
+		},
+	}
+	gotSteps, err := tm2.PrepareRequest(t.Context(), reqSteps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injectedParts := 0
+	injectedBytes := 0
+	truncNotes := 0
+	for _, m := range gotSteps.Messages {
+		if strings.Contains(m.Text(), "已达上限") {
+			truncNotes++
+		}
+		for _, p := range m.Parts {
+			if ip, ok := ai.DerefPart(p).(ai.ImagePart); ok {
+				injectedParts++
+				injectedBytes += len(ip.Data)
+			}
+		}
+	}
+	if injectedParts != 1 || injectedBytes != 8 {
+		t.Fatalf("expected 1 injected image (8 bytes) across steps, got %d (%d bytes)", injectedParts, injectedBytes)
+	}
+	if truncNotes != 1 {
+		t.Fatalf("expected exactly 1 Chinese truncation note in request, got %d", truncNotes)
 	}
 }

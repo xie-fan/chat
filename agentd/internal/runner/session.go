@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"log/slog"
@@ -24,6 +25,11 @@ import (
 	chattools "github.com/xie-fan/chat/agentd/internal/tools"
 )
 
+const (
+	defaultMaxCachedSessions = 64
+	defaultSessionIdleTTL    = 30 * time.Minute
+)
+
 type sessionFingerprint struct {
 	serverInstanceID      string
 	restoreEpoch          int64
@@ -39,12 +45,18 @@ type sessionFingerprint struct {
 }
 
 type ownerSession struct {
-	fp        sessionFingerprint
-	store     *history.Store
-	agent     *agent.Agent
-	session   *agent.Session
-	compactor *compaction.AsyncSummary
-	secrets   *secretStore
+	ownerID       string
+	fp            sessionFingerprint
+	store         *history.Store
+	agent         *agent.Agent
+	session       *agent.Session
+	compactor     *compaction.AsyncSummary
+	secrets       *secretStore
+	inUse         int
+	lastUsed      time.Time
+	lruElem       *list.Element
+	deferredClose bool
+	closeOnce     sync.Once
 }
 
 func (s *ownerSession) SetExtraSecrets(secrets []string) {
@@ -58,24 +70,116 @@ func (s *ownerSession) Close() {
 	if s == nil {
 		return
 	}
-	if s.session != nil {
-		_ = s.session.Close()
-	}
-	if s.agent != nil {
-		_ = s.agent.Close()
-	}
-	if s.compactor != nil {
-		s.compactor.Close()
-	}
+	s.closeOnce.Do(func() {
+		if s.session != nil {
+			_ = s.session.Close()
+		}
+		if s.agent != nil {
+			_ = s.agent.Close()
+		}
+		if s.compactor != nil {
+			s.compactor.Close()
+		}
+	})
 }
 
 type sessionCache struct {
-	mu       sync.Mutex
-	sessions map[string]*ownerSession
+	mu          sync.Mutex
+	sessions    map[string]*ownerSession
+	lru         *list.List
+	maxSessions int
+	idleTTL     time.Duration
+	now         func() time.Time
 }
 
 func newSessionCache() *sessionCache {
-	return &sessionCache{sessions: make(map[string]*ownerSession)}
+	return newSessionCacheWithOptions(defaultMaxCachedSessions, defaultSessionIdleTTL)
+}
+
+func newSessionCacheWithOptions(maxSessions int, idleTTL time.Duration) *sessionCache {
+	if maxSessions <= 0 {
+		maxSessions = defaultMaxCachedSessions
+	}
+	if idleTTL <= 0 {
+		idleTTL = defaultSessionIdleTTL
+	}
+	return &sessionCache{
+		sessions:    make(map[string]*ownerSession),
+		lru:         list.New(),
+		maxSessions: maxSessions,
+		idleTTL:     idleTTL,
+		now:         time.Now,
+	}
+}
+
+func (c *sessionCache) nowTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *sessionCache) sweepInterval() time.Duration {
+	if c == nil || c.idleTTL <= 0 {
+		return 0
+	}
+	return min(max(c.idleTTL/4, 10*time.Millisecond), time.Minute)
+}
+
+func (c *sessionCache) touchLRULocked(s *ownerSession) {
+	if s != nil && s.lruElem != nil && c.lru != nil {
+		c.lru.MoveToFront(s.lruElem)
+	}
+}
+
+func (c *sessionCache) removeLocked(s *ownerSession) {
+	if s == nil {
+		return
+	}
+	if s.ownerID != "" && c.sessions[s.ownerID] == s {
+		delete(c.sessions, s.ownerID)
+	}
+	if s.lruElem != nil && c.lru != nil {
+		c.lru.Remove(s.lruElem)
+		s.lruElem = nil
+	}
+}
+
+func (c *sessionCache) collectExpiredLocked(now time.Time) []*ownerSession {
+	if c.idleTTL <= 0 || len(c.sessions) == 0 {
+		return nil
+	}
+	var expired []*ownerSession
+	for _, s := range c.sessions {
+		if s.inUse == 0 && !s.lastUsed.IsZero() && now.Sub(s.lastUsed) >= c.idleTTL {
+			c.removeLocked(s)
+			expired = append(expired, s)
+		}
+	}
+	return expired
+}
+
+func (c *sessionCache) evictExcessIdleLocked() []*ownerSession {
+	if c.maxSessions <= 0 || c.lru == nil {
+		return nil
+	}
+	var evicted []*ownerSession
+	for len(c.sessions) > c.maxSessions {
+		var victim *ownerSession
+		for el := c.lru.Back(); el != nil; el = el.Prev() {
+			cand, ok := el.Value.(*ownerSession)
+			if ok && cand != nil && cand.inUse == 0 {
+				victim = cand
+				break
+			}
+		}
+		if victim == nil {
+			break
+		}
+		c.removeLocked(victim)
+		evicted = append(evicted, victim)
+	}
+	return evicted
 }
 
 func fingerprintForJob(job chatapi.ClaimJob) sessionFingerprint {
@@ -109,21 +213,34 @@ func (c *sessionCache) GetOrOpen(
 ) (*ownerSession, error) {
 	ownerID := job.Lease.OwnerID
 	want := fingerprintForJob(job)
+	now := c.nowTime()
 
 	c.mu.Lock()
+	toClose := c.collectExpiredLocked(now)
 	existing := c.sessions[ownerID]
 	if existing != nil && existing.fp == want {
+		existing.inUse++
+		existing.lastUsed = now
+		c.touchLRULocked(existing)
 		existing.SetExtraSecrets(collectJobSecrets(cfg.ServiceToken, job))
 		c.mu.Unlock()
+		for _, s := range toClose {
+			s.Close()
+		}
 		return existing, nil
 	}
 	if existing != nil {
-		delete(c.sessions, ownerID)
+		c.removeLocked(existing)
+		if existing.inUse > 0 {
+			existing.deferredClose = true
+		} else {
+			toClose = append(toClose, existing)
+		}
 	}
 	c.mu.Unlock()
 
-	if existing != nil {
-		existing.Close()
+	for _, s := range toClose {
+		s.Close()
 	}
 
 	ctxResp, err := client.LoadFullContext(ctx, job.Lease.InputID, job.Lease.Token)
@@ -198,24 +315,77 @@ func (c *sessionCache) GetOrOpen(
 	want.compactedThroughSeq = store.CompactedThroughSeq()
 
 	created := &ownerSession{
+		ownerID:   ownerID,
 		fp:        want,
 		store:     store,
 		agent:     ag,
 		session:   sess,
 		compactor: compactor,
 		secrets:   secretSt,
+		inUse:     1,
+		lastUsed:  c.nowTime(),
 	}
 
+	var closeAfter []*ownerSession
 	c.mu.Lock()
+	if c.lru == nil {
+		c.lru = list.New()
+	}
 	if prev := c.sessions[ownerID]; prev != nil {
-		delete(c.sessions, ownerID)
-		c.mu.Unlock()
-		prev.Close()
-		c.mu.Lock()
+		c.removeLocked(prev)
+		if prev.inUse > 0 {
+			prev.deferredClose = true
+		} else {
+			closeAfter = append(closeAfter, prev)
+		}
 	}
 	c.sessions[ownerID] = created
+	created.lruElem = c.lru.PushFront(created)
+	closeAfter = append(closeAfter, c.evictExcessIdleLocked()...)
 	c.mu.Unlock()
+
+	for _, s := range closeAfter {
+		s.Close()
+	}
 	return created, nil
+}
+
+func (c *sessionCache) Release(sess *ownerSession) {
+	if c == nil || sess == nil {
+		return
+	}
+	now := c.nowTime()
+	var toClose []*ownerSession
+
+	c.mu.Lock()
+	if sess.inUse > 0 {
+		sess.inUse--
+	}
+	sess.lastUsed = now
+	c.touchLRULocked(sess)
+	if sess.deferredClose && sess.inUse == 0 {
+		toClose = append(toClose, sess)
+	}
+	toClose = append(toClose, c.evictExcessIdleLocked()...)
+	c.mu.Unlock()
+
+	for _, s := range toClose {
+		s.Close()
+	}
+}
+
+func (c *sessionCache) SweepExpired() int {
+	if c == nil {
+		return 0
+	}
+	now := c.nowTime()
+	c.mu.Lock()
+	expired := c.collectExpiredLocked(now)
+	c.mu.Unlock()
+	for _, s := range expired {
+		s.Close()
+	}
+	return len(expired)
 }
 
 func (c *sessionCache) UpdateCommitted(ownerID string, sess *ownerSession, newVersion, newLastSeq, newCompactedThrough int64) {
@@ -233,12 +403,21 @@ func (c *sessionCache) UpdateCommitted(ownerID string, sess *ownerSession, newVe
 }
 
 func (c *sessionCache) Evict(ownerID string) {
+	var toClose *ownerSession
 	c.mu.Lock()
 	existing := c.sessions[ownerID]
-	delete(c.sessions, ownerID)
-	c.mu.Unlock()
 	if existing != nil {
-		existing.Close()
+		delete(c.sessions, ownerID)
+		c.removeLocked(existing)
+		if existing.inUse > 0 {
+			existing.deferredClose = true
+		} else {
+			toClose = existing
+		}
+	}
+	c.mu.Unlock()
+	if toClose != nil {
+		toClose.Close()
 	}
 }
 
@@ -246,9 +425,14 @@ func (c *sessionCache) CloseAll() {
 	c.mu.Lock()
 	all := make([]*ownerSession, 0, len(c.sessions))
 	for _, s := range c.sessions {
+		s.lruElem = nil
+		s.deferredClose = true
 		all = append(all, s)
 	}
 	clear(c.sessions)
+	if c.lru != nil {
+		c.lru.Init()
+	}
 	c.mu.Unlock()
 	for _, s := range all {
 		s.Close()
@@ -259,9 +443,14 @@ func (c *sessionCache) CloseAllWithTimeout(timeout time.Duration) bool {
 	c.mu.Lock()
 	all := make([]*ownerSession, 0, len(c.sessions))
 	for _, s := range c.sessions {
+		s.lruElem = nil
+		s.deferredClose = true
 		all = append(all, s)
 	}
 	clear(c.sessions)
+	if c.lru != nil {
+		c.lru.Init()
+	}
 	c.mu.Unlock()
 	if len(all) == 0 {
 		return true

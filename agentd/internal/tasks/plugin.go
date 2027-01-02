@@ -856,6 +856,10 @@ func handleTaskMutationError(
 			CurrentInputOnly: true,
 			Limit:            10,
 		})
+		if listErr != nil && chatapi.IsLeaseLostError(listErr) {
+			notifyIfLeaseLost(scope, listErr)
+			return tools.Result{}, listErr
+		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "%s：参数冲突（同一本轮操作标识已以不同参数登记，已阻止重复派发）。", prefix)
 		if apiErr, ok := errors.AsType[*chatapi.APIError](err); ok && apiErr.Message != "" {

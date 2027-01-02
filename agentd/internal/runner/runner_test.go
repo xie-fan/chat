@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -1954,6 +1955,7 @@ func TestL07_FailRetryLoggingAndSecretScrubbing(t *testing.T) {
 				t.Fatalf("turn 1 sdkLoggerAdapter leaked %q: %s", sec, out1)
 			}
 		}
+		cache.Release(sess1)
 
 		// Reuse cached session on Turn 2 with new Lease.Token and STT.APIKey.
 		logBuf.Reset()
@@ -1970,6 +1972,7 @@ func TestL07_FailRetryLoggingAndSecretScrubbing(t *testing.T) {
 		if sess2 != sess1 {
 			t.Fatal("expected cached ownerSession reuse when fingerprint matches")
 		}
+		cache.Release(sess2)
 		logAdapter.Info("turn2 msg lease="+leaseSecret2+" stt="+sttSecret2, "detail", svcSecret+" "+primarySecret)
 		out2 := logBuf.String()
 		for _, sec := range []string{svcSecret, leaseSecret2, primarySecret, summarySecret, sttSecret2} {
@@ -1978,4 +1981,357 @@ func TestL07_FailRetryLoggingAndSecretScrubbing(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestM18_SessionCacheLRUAndIdleTTL(t *testing.T) {
+	openOwner := func(
+		t *testing.T,
+		cache *sessionCache,
+		mock *mockChatServer,
+		client *chatapi.Client,
+		taskMgr *task.Manager,
+		factory *models.Factory,
+		ownerID, agentID, dmID, modelID string,
+		closedCount *atomic.Int32,
+	) *ownerSession {
+		t.Helper()
+		primaryCfg := mkModel("m-"+ownerID+"-"+modelID, chatapi.ProtocolOpenAIChat, modelID, "http://127.0.0.1:1/v1", chatapi.ModelCapabilities{}, 32_000)
+		mock.mu.Lock()
+		if _, ok := mock.owners[ownerID]; !ok {
+			mock.owners[ownerID] = &mockOwnerState{
+				ownerID:     ownerID,
+				agentUserID: agentID,
+				dmID:        dmID,
+				displayName: "小助",
+				models:      chatapi.ClaimModelsView{Primary: primaryCfg},
+			}
+		} else {
+			mock.owners[ownerID].models.Primary = primaryCfg
+		}
+		mock.mu.Unlock()
+
+		inputID := fmt.Sprintf("in-%s-%s-%d", ownerID, modelID, time.Now().UnixNano())
+		mock.enqueueInput(ownerID, inputID, "message", nil, 0)
+		claimResp, err := client.Claim(t.Context(), chatapi.ClaimReq{WorkerID: "w-cache", LeaseTTLSecs: 30})
+		if err != nil || !claimResp.Claimed || claimResp.Job == nil {
+			t.Fatalf("Claim(%s): err=%v claimed=%v", ownerID, err, claimResp.Claimed)
+		}
+		job := *claimResp.Job
+		if job.Lease.OwnerID != ownerID {
+			t.Fatalf("claimed unexpected owner %s, want %s", job.Lease.OwnerID, ownerID)
+		}
+		closePlugin := agent.HooksPlugin("track-close", agent.Hooks{
+			SessionChange: func(_ context.Context, ev agent.SessionChangeEvent) {
+				if ev.Kind == agent.SessionChangeClosed {
+					closedCount.Add(1)
+				}
+			},
+		})
+		sess, err := cache.GetOrOpen(t.Context(), job, client, taskMgr, factory, config.Config{}, []agent.Plugin{closePlugin}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("GetOrOpen(%s): %v", ownerID, err)
+		}
+		// Mark mock item done so subsequent claims target the next enqueued owner.
+		mock.mu.Lock()
+		mock.inputsByID[inputID].status = "done"
+		mock.owners[ownerID].activeInputID = ""
+		mock.mu.Unlock()
+		return sess
+	}
+
+	t.Run("lru_evicts_least_recently_used_idle_session", func(t *testing.T) {
+		mock := newMockChatServer(t, 30*time.Second)
+		client := chatapi.NewClient(mock.url(), testSvcToken, 5*time.Second, nil)
+		taskMgr := task.NewManager(tasks.NewHTTPStore(client))
+		factory := models.NewFactory(models.FactoryOptions{Timeout: 5 * time.Second})
+		defer factory.Close()
+
+		var nowMu sync.Mutex
+		fakeNow := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+		cache := newSessionCacheWithOptions(2, 30*time.Minute)
+		cache.now = func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return fakeNow
+		}
+		defer cache.CloseAll()
+
+		var closedA, closedB, closedC atomic.Int32
+		sA := openOwner(t, cache, mock, client, taskMgr, factory, "owner-a", "ag-a", "dm-a", "gpt-4o", &closedA)
+		cache.Release(sA)
+
+		nowMu.Lock()
+		fakeNow = fakeNow.Add(time.Second)
+		nowMu.Unlock()
+
+		sB := openOwner(t, cache, mock, client, taskMgr, factory, "owner-b", "ag-b", "dm-b", "gpt-4o", &closedB)
+		cache.Release(sB)
+
+		// Touch owner-a so owner-b becomes the LRU idle session.
+		nowMu.Lock()
+		fakeNow = fakeNow.Add(time.Second)
+		nowMu.Unlock()
+		sA2 := openOwner(t, cache, mock, client, taskMgr, factory, "owner-a", "ag-a", "dm-a", "gpt-4o", &closedA)
+		if sA2 != sA {
+			t.Fatal("expected owner-a cache hit")
+		}
+		cache.Release(sA2)
+
+		// Opening owner-c exceeds maxSessions=2 and must evict owner-b (LRU), keeping owner-a.
+		nowMu.Lock()
+		fakeNow = fakeNow.Add(time.Second)
+		nowMu.Unlock()
+		sC := openOwner(t, cache, mock, client, taskMgr, factory, "owner-c", "ag-c", "dm-c", "gpt-4o", &closedC)
+		cache.Release(sC)
+
+		cache.mu.Lock()
+		_, hasA := cache.sessions["owner-a"]
+		_, hasB := cache.sessions["owner-b"]
+		_, hasC := cache.sessions["owner-c"]
+		cacheLen := len(cache.sessions)
+		cache.mu.Unlock()
+
+		if cacheLen != 2 || !hasA || hasB || !hasC {
+			t.Fatalf("unexpected cache state after LRU eviction: len=%d hasA=%v hasB=%v hasC=%v", cacheLen, hasA, hasB, hasC)
+		}
+		if closedB.Load() != 1 || closedA.Load() != 0 || closedC.Load() != 0 {
+			t.Fatalf("unexpected close counts: A=%d B=%d C=%d", closedA.Load(), closedB.Load(), closedC.Load())
+		}
+	})
+
+	t.Run("in_use_overshoot_protected_and_trimmed_on_release", func(t *testing.T) {
+		mock := newMockChatServer(t, 30*time.Second)
+		client := chatapi.NewClient(mock.url(), testSvcToken, 5*time.Second, nil)
+		taskMgr := task.NewManager(tasks.NewHTTPStore(client))
+		factory := models.NewFactory(models.FactoryOptions{Timeout: 5 * time.Second})
+		defer factory.Close()
+
+		cache := newSessionCacheWithOptions(2, 30*time.Minute)
+		defer cache.CloseAll()
+
+		var closedA, closedB, closedC atomic.Int32
+		// Hold all 3 sessions concurrently (inUse == 1).
+		sA := openOwner(t, cache, mock, client, taskMgr, factory, "owner-a", "ag-a", "dm-a", "gpt-4o", &closedA)
+		sB := openOwner(t, cache, mock, client, taskMgr, factory, "owner-b", "ag-b", "dm-b", "gpt-4o", &closedB)
+		sC := openOwner(t, cache, mock, client, taskMgr, factory, "owner-c", "ag-c", "dm-c", "gpt-4o", &closedC)
+
+		cache.mu.Lock()
+		overshootLen := len(cache.sessions)
+		cache.mu.Unlock()
+		if overshootLen != 3 {
+			t.Fatalf("expected temporary overshoot len=3 while all 3 sessions inUse, got %d", overshootLen)
+		}
+		if closedA.Load()+closedB.Load()+closedC.Load() != 0 {
+			t.Fatal("in-use sessions must not be closed during temporary overshoot")
+		}
+
+		// Releasing sA makes it idle while len==3 > 2, so sA is evicted immediately back down to cap=2.
+		cache.Release(sA)
+		cache.mu.Lock()
+		afterReleaseALen := len(cache.sessions)
+		_, hasA := cache.sessions["owner-a"]
+		cache.mu.Unlock()
+		if afterReleaseALen != 2 || hasA || closedA.Load() != 1 {
+			t.Fatalf("expected sA trimmed on Release: len=%d hasA=%v closedA=%d", afterReleaseALen, hasA, closedA.Load())
+		}
+
+		cache.Release(sB)
+		cache.Release(sC)
+		cache.mu.Lock()
+		finalLen := len(cache.sessions)
+		cache.mu.Unlock()
+		if finalLen != 2 || closedB.Load() != 0 || closedC.Load() != 0 {
+			t.Fatalf("expected remaining 2 sessions retained after Release: len=%d closedB=%d closedC=%d", finalLen, closedB.Load(), closedC.Load())
+		}
+	})
+
+	t.Run("evict_and_supersede_defer_close_until_final_release", func(t *testing.T) {
+		mock := newMockChatServer(t, 30*time.Second)
+		client := chatapi.NewClient(mock.url(), testSvcToken, 5*time.Second, nil)
+		taskMgr := task.NewManager(tasks.NewHTTPStore(client))
+		factory := models.NewFactory(models.FactoryOptions{Timeout: 5 * time.Second})
+		defer factory.Close()
+
+		cache := newSessionCacheWithOptions(4, 30*time.Minute)
+		defer cache.CloseAll()
+
+		var closedA, closedB1, closedB2 atomic.Int32
+		sA := openOwner(t, cache, mock, client, taskMgr, factory, "owner-a", "ag-a", "dm-a", "gpt-4o", &closedA)
+		cache.Evict("owner-a")
+
+		cache.mu.Lock()
+		_, hasA := cache.sessions["owner-a"]
+		cache.mu.Unlock()
+		if hasA {
+			t.Fatal("expected Evict to remove owner-a from cache immediately")
+		}
+		if closedA.Load() != 0 {
+			t.Fatal("expected Evict to defer Close while inUse > 0")
+		}
+		cache.Release(sA)
+		if closedA.Load() != 1 {
+			t.Fatalf("expected final Release to close deferred session, got closedA=%d", closedA.Load())
+		}
+
+		// Fingerprint supersession while sB1 is still inUse.
+		sB1 := openOwner(t, cache, mock, client, taskMgr, factory, "owner-b", "ag-b", "dm-b", "gpt-4o", &closedB1)
+		sB2 := openOwner(t, cache, mock, client, taskMgr, factory, "owner-b", "ag-b", "dm-b", "gpt-4.1", &closedB2)
+		if sB2 == sB1 {
+			t.Fatal("expected new session when model ID changed")
+		}
+		if closedB1.Load() != 0 {
+			t.Fatal("expected superseded in-use session to stay open until Release")
+		}
+		cache.Release(sB1)
+		if closedB1.Load() != 1 || closedB2.Load() != 0 {
+			t.Fatalf("expected sB1 closed on final Release and sB2 intact: B1=%d B2=%d", closedB1.Load(), closedB2.Load())
+		}
+		cache.Release(sB2)
+	})
+
+	t.Run("idle_ttl_sweep_and_getoropen_expiration", func(t *testing.T) {
+		mock := newMockChatServer(t, 30*time.Second)
+		client := chatapi.NewClient(mock.url(), testSvcToken, 5*time.Second, nil)
+		taskMgr := task.NewManager(tasks.NewHTTPStore(client))
+		factory := models.NewFactory(models.FactoryOptions{Timeout: 5 * time.Second})
+		defer factory.Close()
+
+		var nowMu sync.Mutex
+		fakeNow := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+		cache := newSessionCacheWithOptions(4, 10*time.Minute)
+		cache.now = func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return fakeNow
+		}
+		defer cache.CloseAll()
+
+		var closedA, closedB, closedC atomic.Int32
+		sA := openOwner(t, cache, mock, client, taskMgr, factory, "owner-a", "ag-a", "dm-a", "gpt-4o", &closedA)
+		cache.Release(sA) // idle
+		sB := openOwner(t, cache, mock, client, taskMgr, factory, "owner-b", "ag-b", "dm-b", "gpt-4o", &closedB)
+		// sB remains inUse == 1
+		sC1 := openOwner(t, cache, mock, client, taskMgr, factory, "owner-c", "ag-c", "dm-c", "gpt-4o", &closedC)
+		cache.Release(sC1) // idle
+
+		// Advance clock past idleTTL (10m).
+		nowMu.Lock()
+		fakeNow = fakeNow.Add(11 * time.Minute)
+		nowMu.Unlock()
+
+		// SweepExpired should close idle owner-a and owner-c, but spare in-use owner-b.
+		if swept := cache.SweepExpired(); swept != 2 {
+			t.Fatalf("expected SweepExpired to evict 2 idle sessions, got %d", swept)
+		}
+		if closedA.Load() != 1 || closedC.Load() != 1 || closedB.Load() != 0 {
+			t.Fatalf("unexpected close counts after SweepExpired: A=%d B=%d C=%d", closedA.Load(), closedB.Load(), closedC.Load())
+		}
+
+		// Also verify GetOrOpen expires an idle entry before reusing when clock advances without prior SweepExpired.
+		sC2 := openOwner(t, cache, mock, client, taskMgr, factory, "owner-c", "ag-c", "dm-c", "gpt-4o", &closedC)
+		cache.Release(sC2)
+		nowMu.Lock()
+		fakeNow = fakeNow.Add(11 * time.Minute)
+		nowMu.Unlock()
+		sC3 := openOwner(t, cache, mock, client, taskMgr, factory, "owner-c", "ag-c", "dm-c", "gpt-4o", &closedC)
+		if sC3 == sC2 {
+			t.Fatal("expected GetOrOpen to expire idle session past TTL instead of reusing it")
+		}
+		if closedC.Load() != 2 {
+			t.Fatalf("expected expired sC2 to be closed on GetOrOpen, got closedC=%d", closedC.Load())
+		}
+		cache.Release(sC3)
+		cache.Release(sB)
+	})
+}
+
+func TestM18_RunnerPeriodicSweepAndFactoryClose(t *testing.T) {
+	var newConns atomic.Int32
+	aiMux := http.NewServeMux()
+	aiMux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		writeChatStop(w, "gpt-4o", "ok", 5, 5)
+	})
+	aiSrv := httptest.NewUnstartedServer(aiMux)
+	aiSrv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	aiSrv.Start()
+	defer aiSrv.Close()
+
+	mock := newMockChatServer(t, 15*time.Second)
+	primaryCfg := mkModel("m1", chatapi.ProtocolOpenAIChat, "gpt-4o", aiSrv.URL+"/v1", chatapi.ModelCapabilities{Tools: true}, 32_000)
+	mock.addOwner(testOwnerA, testAgentA, testDMA, "", chatapi.ClaimModelsView{Primary: primaryCfg})
+	mock.enqueueInput(testOwnerA, "in-m18-1", "message", []chatapi.InternalMessageView{
+		mkMsg("70000000-0000-0000-0000-000000000001", testDMA, testOwnerA, 1, "text", "hello", nil),
+	}, 0)
+
+	cfg := config.Config{
+		InternalURL:        mock.url(),
+		ServiceToken:       testSvcToken,
+		WorkerID:           "w-m18",
+		LeaseTTL:           15 * time.Second,
+		MaxConcurrency:     2,
+		PollMin:            15 * time.Millisecond,
+		PollMax:            40 * time.Millisecond,
+		HTTPTimeout:        5 * time.Second,
+		ModelTimeout:       5 * time.Second,
+		ShutdownTimeout:    2 * time.Second,
+		MaxSteps:           4,
+		ModelRetryAttempts: 1,
+		InternalRetryDelay: 10 * time.Millisecond,
+	}
+	client := chatapi.NewClient(cfg.InternalURL, cfg.ServiceToken, cfg.HTTPTimeout, nil)
+	factory := models.NewFactory(models.FactoryOptions{Timeout: cfg.ModelTimeout, Retry: ai.RetryConfig{MaxAttempts: 1}})
+	r := New(cfg, client, factory, Options{
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxSessions:    4,
+		SessionIdleTTL: 50 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- r.Run(ctx)
+	}()
+
+	mock.waitStatus(t, "in-m18-1", "done", 5*time.Second)
+
+	// Periodic TTL sweep inside Runner.Run should evict the idle session cleanly.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r.sessions.mu.Lock()
+		n := len(r.sessions.sessions)
+		r.sessions.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected Runner.Run periodic sweep to evict idle session, still had %d", n)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	connsBeforeExit := newConns.Load()
+	if connsBeforeExit != 1 {
+		t.Fatalf("expected 1 pooled model connection before Runner exit, got %d", connsBeforeExit)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Runner.Run: %v", err)
+	}
+
+	// Runner.Run exit must call r.factory.Close(), closing idle pooled model connections.
+	m, _, err := factory.BuildLLM(t.Context(), primaryCfg)
+	if err != nil {
+		t.Fatalf("BuildLLM: %v", err)
+	}
+	if _, err := m.Generate(t.Context(), &ai.Request{Messages: []ai.Message{ai.UserText("after close")}}); err != nil {
+		t.Fatalf("Generate after Runner.Run exit: %v", err)
+	}
+	if got := newConns.Load(); got <= connsBeforeExit {
+		t.Fatalf("expected new TCP connection after Runner.Run closed factory idle pool (before=%d after=%d)", connsBeforeExit, got)
+	}
 }

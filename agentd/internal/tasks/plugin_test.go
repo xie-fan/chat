@@ -1118,3 +1118,117 @@ func TestFetchTaskArtifactTimeoutTraceabilityAndDeterministicRetry(t *testing.T)
 		}
 	}
 }
+
+func TestHandleTaskMutationErrorConflictListTasksLeaseLostPropagation(t *testing.T) {
+	const (
+		svcToken = "service-token-for-conflict-lease-lost-test-123456"
+		inputID  = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+		leaseTok = "pat_conflict_lease_tok"
+		hostID   = "22222222-2222-2222-2222-222222222222"
+	)
+
+	t.Run("409 conflict follow-up ListTasks lease_lost notifies and propagates error", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /internal/agent/inputs/{id}/tasks/operate", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"code":  "operation_conflict",
+				"error": "operation_id already exists with different parameters",
+			})
+		})
+		mux.HandleFunc("GET /internal/agent/inputs/{id}/tasks", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"code":  "lease_superseded",
+				"error": "lease superseded by newer worker",
+			})
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		client := chatapi.NewClient(srv.URL, svcToken, 5*time.Second, nil)
+		plugin := NewTaskPlugin(client, nil)
+		var createToolIdx int
+		for i, tl := range plugin.Tools {
+			if tl.Definition().Name == ToolCreateDeviceTask {
+				createToolIdx = i
+				break
+			}
+		}
+
+		var notifiedErr error
+		ctx := chattools.WithTurnScope(t.Context(), &chattools.TurnScope{
+			InputID:        inputID,
+			LeaseToken:     leaseTok,
+			SourceKind:     "message",
+			HistoryVersion: 1,
+			OnLeaseLost: func(err error) {
+				notifiedErr = err
+			},
+		})
+
+		_, err := plugin.Tools[createToolIdx].Execute(ctx, json.RawMessage(`{"host_id":"`+hostID+`","harness":"codex","work_dir":"/work/repo","instruction":"run tests"}`))
+		if !chatapi.IsLeaseLostError(err) {
+			t.Fatalf("expected lease-lost error from conflict ListTasks, got %v", err)
+		}
+		if !chatapi.IsLeaseLostError(notifiedErr) {
+			t.Fatalf("expected OnLeaseLost callback with lease-lost error, got %v", notifiedErr)
+		}
+	})
+
+	t.Run("409 conflict follow-up ListTasks transient error still returns conflict explanation", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /internal/agent/inputs/{id}/tasks/operate", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"code":  "operation_conflict",
+				"error": "operation_id already exists with different parameters",
+			})
+		})
+		mux.HandleFunc("GET /internal/agent/inputs/{id}/tasks", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"code":  "internal_error",
+				"error": "db busy",
+			})
+		})
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		client := chatapi.NewClient(srv.URL, svcToken, 5*time.Second, nil)
+		plugin := NewTaskPlugin(client, nil)
+		var createToolIdx int
+		for i, tl := range plugin.Tools {
+			if tl.Definition().Name == ToolCreateDeviceTask {
+				createToolIdx = i
+				break
+			}
+		}
+
+		notified := false
+		ctx := chattools.WithTurnScope(t.Context(), &chattools.TurnScope{
+			InputID:        inputID,
+			LeaseToken:     leaseTok,
+			SourceKind:     "message",
+			HistoryVersion: 1,
+			OnLeaseLost: func(error) {
+				notified = true
+			},
+		})
+
+		res, err := plugin.Tools[createToolIdx].Execute(ctx, json.RawMessage(`{"host_id":"`+hostID+`","harness":"codex","work_dir":"/work/repo","instruction":"run tests"}`))
+		if err != nil {
+			t.Fatalf("expected conflict explanation without error, got err=%v", err)
+		}
+		if notified {
+			t.Fatal("OnLeaseLost must not be called for non-lease-lost ListTasks error")
+		}
+		if !strings.Contains(res.Content, "参数冲突") {
+			t.Fatalf("expected conflict explanation, got %q", res.Content)
+		}
+	})
+}
