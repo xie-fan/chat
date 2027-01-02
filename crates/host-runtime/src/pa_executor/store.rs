@@ -7,6 +7,7 @@ use crate::pa_executor::{
 };
 use crate::personal_agent::{normalize_server_url, PersonalAgentScope};
 use crate::store::HostStore;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use uuid::Uuid;
@@ -646,6 +647,68 @@ impl HostStore {
         Ok(iter.filter_map(Result::ok).collect())
     }
 
+    pub fn pa_list_pending_outbox_prioritized(
+        &self,
+        server_url: &str,
+        host_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PaOutboxEvent>, String> {
+        let norm_url = normalize_server_url(server_url);
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {OUTBOX_SELECT_COLS} FROM pa_event_outbox
+              WHERE server_url = ?1 AND host_id = ?2 AND acked_at IS NULL
+              ORDER BY attempts ASC, created_at ASC
+              LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map(
+                params![norm_url, host_id.trim(), limit as i64],
+                read_outbox_row,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(iter.filter_map(Result::ok).collect())
+    }
+
+    pub fn pa_list_due_outbox(
+        &self,
+        server_url: &str,
+        host_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PaOutboxEvent>, String> {
+        let norm_url = normalize_server_url(server_url);
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {OUTBOX_SELECT_COLS} FROM pa_event_outbox
+              WHERE server_url = ?1 AND host_id = ?2 AND acked_at IS NULL
+              ORDER BY attempts ASC, created_at ASC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map(params![norm_url, host_id.trim()], read_outbox_row)
+            .map_err(|e| e.to_string())?;
+        let now = Utc::now();
+        Ok(iter
+            .filter_map(Result::ok)
+            .filter(|ev| is_outbox_event_due(ev, now))
+            .take(limit)
+            .collect())
+    }
+
+    pub fn pa_reset_outbox_backoff(&self, server_url: &str, host_id: &str) -> Result<(), String> {
+        let norm_url = normalize_server_url(server_url);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE pa_event_outbox
+                SET last_sent_at = NULL
+              WHERE server_url = ?1 AND host_id = ?2 AND acked_at IS NULL",
+            params![norm_url, host_id.trim()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn pa_mark_outbox_sent(&self, event_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -991,4 +1054,19 @@ impl HostStore {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(report)
     }
+}
+
+fn is_outbox_event_due(ev: &PaOutboxEvent, now: DateTime<Utc>) -> bool {
+    if ev.attempts <= 0 {
+        return true;
+    }
+    let Some(ref last_sent) = ev.last_sent_at else {
+        return true;
+    };
+    let Ok(sent_at) = DateTime::parse_from_rfc3339(last_sent) else {
+        return true;
+    };
+    let shift = ((ev.attempts - 1) as u32).min(4);
+    let backoff_secs = (2u64 << shift).min(30);
+    now >= sent_at.with_timezone(&Utc) + ChronoDuration::seconds(backoff_secs as i64)
 }

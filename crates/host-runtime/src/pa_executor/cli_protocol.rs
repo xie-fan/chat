@@ -312,16 +312,20 @@ pub(super) fn classify_internal_failure(
         );
     }
     if kind == "append"
-        && (low.contains("not found")
-            || low.contains("no such session")
+        && (low.contains("no such session")
             || low.contains("unknown session")
+            || low.contains("session not found")
+            || low.contains("session does not exist")
+            || low.contains("session_not_found")
             || low.contains("no such thread")
             || low.contains("unknown thread")
-            || low.contains("does not exist")
+            || low.contains("thread not found")
+            || low.contains("thread does not exist")
+            || low.contains("thread_not_found")
             || low.contains("no conversation found")
+            || low.contains("conversation not found")
             || low.contains("session expired")
-            || low.contains("invalid session")
-            || (!had_assistant_output && exit_code != Some(0)))
+            || low.contains("invalid session"))
     {
         return (
             "native_session_unavailable",

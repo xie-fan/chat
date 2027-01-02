@@ -503,28 +503,33 @@ impl HostRuntime {
             attachments: staged_attachments,
         };
 
-        let dispatch_res = tokio::select! {
-            res = self.sidecar_bridge().dispatch_job(job) => Some(res),
-            _ = wait_cancel_signal(&mut cancel_rx) => None,
-        };
-        let Some(dispatch_outcome) = dispatch_res else {
-            if self.sidecar_bridge().cancel_pending_job(&op.operation_id) {
-                self.finish_antigravity_canceled_before_handoff(
-                    scope,
-                    op,
-                    "操作在向 Antigravity Sidecar 移交前已被取消",
-                );
-            } else if self.sidecar_bridge().is_handed_off(&op.operation_id) {
-                // Already handed off to Sidecar: never fabricate canceled or stopped: true.
-                let _ = self.store.pa_cancel_operation(scope, &op.operation_id, None);
-            } else {
-                self.finish_antigravity_canceled_before_handoff(
-                    scope,
-                    op,
-                    "操作在向 Antigravity Sidecar 移交前已被取消",
-                );
+        let dispatch_fut = self.sidecar_bridge().dispatch_job(job);
+        tokio::pin!(dispatch_fut);
+        let dispatch_outcome = tokio::select! {
+            biased;
+            _ = wait_cancel_signal(&mut cancel_rx) => {
+                if self.sidecar_bridge().cancel_pending_job(&op.operation_id) {
+                    self.finish_antigravity_canceled_before_handoff(
+                        scope,
+                        op,
+                        "操作在向 Antigravity Sidecar 移交前已被取消",
+                    );
+                    return;
+                } else if self.sidecar_bridge().is_handed_off(&op.operation_id) {
+                    // Already handed off to Sidecar: never drop `dispatch_fut` or fabricate canceled;
+                    // mark cancel_requested and keep awaiting Sidecar's result so receipt is never lost.
+                    let _ = self.store.pa_cancel_operation(scope, &op.operation_id, None);
+                    dispatch_fut.await
+                } else {
+                    self.finish_antigravity_canceled_before_handoff(
+                        scope,
+                        op,
+                        "操作在向 Antigravity Sidecar 移交前已被取消",
+                    );
+                    return;
+                }
             }
-            return;
+            res = &mut dispatch_fut => res,
         };
 
         match dispatch_outcome {
@@ -975,6 +980,197 @@ mod tests {
         let payload: Value = serde_json::from_str(&ev.payload_json).unwrap();
         assert_eq!(payload["canceled_before_start"], true);
         assert_eq!(payload["stopped"], true);
+
+        rt.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn m26_cancel_after_sidecar_poll_awaits_dispatch_and_records_receipt() {
+        use crate::antigravity::SIDECAR_ID;
+        use crate::auth::HostAuthStore;
+        use crate::daemon::HostRuntimeOptions;
+        use crate::http_client_for_url;
+        use crate::pa_executor::compute_pa_request_hash;
+        use crate::personal_agent::HarnessTogglePatch;
+        use crate::personal_agent::PersonalAgentLocalSettingsPatch;
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("host-data");
+        let sandbox = dir.path().join("sandbox");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(home_dir.join(".gemini").join("antigravity")).unwrap();
+
+        let rt = HostRuntime::with_data_dir(
+            data_dir,
+            HostRuntimeOptions {
+                home_dir_override: Some(home_dir.clone()),
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        let server_url = "http://127.0.0.1:3000";
+        let auth = HostAuthStore {
+            server_url: server_url.into(),
+            host_id: Some("host-ag-handoff".into()),
+            host_token: Some("chost_ag_h".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("AgHandoffHost".into()),
+            account_user_id: Some("owner-1".into()),
+        };
+        rt.set_auth(auth);
+        rt.store
+            .sync_grants_for_host(
+                "host-ag-handoff",
+                1,
+                3600,
+                &[crate::store::GrantEntry {
+                    user_id: "owner-1".into(),
+                    role: "owner".into(),
+                }],
+            )
+            .unwrap();
+
+        let scope = PersonalAgentScope::new(server_url, "host-ag-handoff", "owner-1").unwrap();
+        let settings = rt
+            .update_personal_agent_settings(
+                &scope,
+                PersonalAgentLocalSettingsPatch {
+                    local_tools_enabled: Some(true),
+                    approval_mode: Some("allow_all".into()),
+                    allowed_roots: Some(vec![sandbox.to_string_lossy().into_owned()]),
+                    harnesses: Some(vec![HarnessTogglePatch {
+                        id: "antigravity".into(),
+                        enabled: Some(true),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let ag_port = rt.sidecar_bridge().ensure_started().await.unwrap();
+        rt.install_antigravity_sidecar(Some(&home_dir), Some(true))
+            .await
+            .unwrap();
+        let bridge_desc: Value = serde_json::from_str(
+            &std::fs::read_to_string(rt.sidecar_bridge().config_path()).unwrap(),
+        )
+        .unwrap();
+        let ag_secret = bridge_desc["secret"].as_str().unwrap().to_string();
+        let ag_client = http_client_for_url(&format!("http://127.0.0.1:{ag_port}"));
+        let hb_res = ag_client
+            .post(format!("http://127.0.0.1:{ag_port}/sidecar/heartbeat"))
+            .bearer_auth(&ag_secret)
+            .json(&json!({
+                "sidecar_id": SIDECAR_ID,
+                "sidecar_version": "1",
+                "agentapi_available": true,
+                "agentapi_mode": "direct"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb_res.status().as_u16(), 200);
+
+        let task_id = Uuid::new_v4().to_string();
+        let op_id = Uuid::new_v4().to_string();
+        let req_val = json!({
+            "task_id": task_id,
+            "kind": "append",
+            "task_kind": "harness",
+            "executor": "antigravity",
+            "work_dir": sandbox.to_string_lossy(),
+            "native_session_id": "conv-ag-handoff",
+            "instruction": "continue handed off task",
+            "params": {},
+            "attachment_ids": []
+        });
+        rt.store
+            .pa_submit_operation(
+                &scope,
+                &op_id,
+                &task_id,
+                "append",
+                "harness",
+                "antigravity",
+                &compute_pa_request_hash(&req_val),
+                &req_val.to_string(),
+                Some("conv-ag-handoff"),
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        let op = rt.store.pa_claim_for_execution(&scope, &op_id).unwrap().unwrap();
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let rt_exec = rt.clone();
+        let scope_exec = scope.clone();
+        let op_exec = op.clone();
+        let req_exec = req_val.clone();
+        let settings_exec = settings.clone();
+        let mut exec_handle = tokio::spawn(async move {
+            rt_exec
+                .execute_antigravity_operation(&scope_exec, &op_exec, &req_exec, &settings_exec, cancel_rx)
+                .await;
+        });
+
+        // Sidecar polls the job -> handed_to_sidecar becomes true while dispatch_job awaits /sidecar/result.
+        let poll_resp: Value = ag_client
+            .post(format!("http://127.0.0.1:{ag_port}/sidecar/poll"))
+            .bearer_auth(&ag_secret)
+            .json(&json!({ "sidecar_id": SIDECAR_ID, "agentapi_available": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(poll_resp["job"]["operation_id"], op_id);
+        assert!(rt.sidecar_bridge().is_handed_off(&op_id));
+
+        // Cancel fires AFTER poll while dispatch_job is awaiting /sidecar/result.
+        let _ = cancel_tx.send(true);
+        tokio::select! {
+            _ = &mut exec_handle => panic!("execute_antigravity_operation must NOT drop dispatch_fut after handoff"),
+            _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+        }
+
+        // Now Sidecar posts /sidecar/result with `dispatched` -> must be recorded truthfully!
+        let res_resp = ag_client
+            .post(format!("http://127.0.0.1:{ag_port}/sidecar/result"))
+            .bearer_auth(&ag_secret)
+            .json(&json!({
+                "job_id": op_id,
+                "task_id": task_id,
+                "operation_id": op_id,
+                "native_session_id": "conv-ag-handoff",
+                "status": "dispatched",
+                "delivered_instruction": "continue handed off task",
+                "attachment_paths": []
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res_resp.status().as_u16(), 200);
+
+        exec_handle.await.unwrap();
+
+        let (row, ev) = rt.store.pa_get_operation(&scope, &op_id).unwrap().unwrap();
+        assert_eq!(row.status, "running");
+        assert!(row.cancel_requested);
+        let result_val: Value = serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(result_val["dispatched_to_native"], true);
+
+        let ev = ev.expect("expected dispatched outbox receipt");
+        assert_eq!(ev.event_id, format!("pa:{op_id}:dispatched"));
+        assert_eq!(ev.kind, "running");
+        let ev_payload: Value = serde_json::from_str(&ev.payload_json).unwrap();
+        assert_eq!(ev_payload["dispatched_to_native"], true);
 
         rt.shutdown_all().await;
     }
