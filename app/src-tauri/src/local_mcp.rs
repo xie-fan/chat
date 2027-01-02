@@ -233,7 +233,7 @@ fn hostname() -> String {
 }
 
 #[derive(Clone)]
-struct Target {
+pub(crate) struct Target {
     generation: u64,
     binding_generation: u64,
     server: String,
@@ -267,6 +267,7 @@ pub struct LocalMcp {
 }
 
 impl LocalMcp {
+    #[cfg(test)]
     fn new(path: PathBuf) -> Result<Self, String> {
         Self::new_with_provider(path, Arc::new(|| None), None)
     }
@@ -315,6 +316,115 @@ impl LocalMcp {
             .path
             .parent()
             .map(Path::to_path_buf)
+    }
+
+    pub(crate) fn begin_account_switch(&self) -> u64 {
+        let mut rt = self.inner.lock().unwrap();
+        rt.active = None;
+        rt.reset_sessions();
+        rt.generation
+    }
+
+    pub(crate) fn commit_account_if_current(
+        &self,
+        switch_gen: u64,
+        account: Account,
+    ) -> Result<Option<Target>, String> {
+        let mut rt = self.inner.lock().unwrap();
+        if rt.generation != switch_gen {
+            return Err("当前账号已切换".into());
+        }
+        rt.active = Some(account);
+        Ok(rt.target())
+    }
+
+    pub(crate) async fn verify_and_reconcile_whoami(
+        &self,
+        account: &Account,
+        target: Target,
+        paired_host_lookup: impl FnOnce() -> Option<Option<Uuid>>,
+    ) -> Result<(), String> {
+        enum WhoamiOutcome {
+            Invalid,
+            Ok(Option<Uuid>),
+            Transient,
+        }
+
+        let response = target
+            .request(&self.client, reqwest::Method::GET, "whoami")
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await;
+        // 网络故障保留本地绑定。只有明确失效、机器不匹配或宿主归属变化时才移除/重验。
+        let outcome = match response {
+            Ok(r) if r.status().as_u16() == 401 => WhoamiOutcome::Invalid,
+            Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+                Ok(v) if v["machine_id"] != json!(target.binding.machine_id) => {
+                    WhoamiOutcome::Invalid
+                }
+                Ok(v) => {
+                    let server_hid = v
+                        .get("host_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok());
+                    WhoamiOutcome::Ok(server_hid)
+                }
+                Err(_) => WhoamiOutcome::Transient,
+            },
+            _ => WhoamiOutcome::Transient,
+        };
+        let paired_host_state = paired_host_lookup();
+        let (invalid, verified_host_id) = match outcome {
+            WhoamiOutcome::Invalid => (true, None),
+            WhoamiOutcome::Transient => (false, None),
+            WhoamiOutcome::Ok(server_hid) => {
+                let reconciled = match (server_hid, paired_host_state) {
+                    (Some(sh), Some(Some(ph))) if sh == ph => Some(sh),
+                    (Some(_), Some(_)) => None,
+                    (Some(sh), None) => Some(sh),
+                    (None, _) => None,
+                };
+                (false, Some(reconciled))
+            }
+        };
+        let cleared_old_host = {
+            let mut rt = self.inner.lock().unwrap();
+            if target.generation != rt.generation
+                || target.binding_generation != rt.binding_generation
+            {
+                return Err("当前账号已切换".into());
+            }
+            if invalid {
+                let old_hid = rt.config.bindings.get(&account.key()).and_then(|b| b.host_id);
+                rt.update(|cfg| {
+                    cfg.bindings.remove(&account.key());
+                })?;
+                rt.reset_sessions();
+                old_hid
+            } else if let Some(next_host_id) = verified_host_id {
+                if let Some(mut cur) = rt.config.bindings.get(&account.key()).cloned() {
+                    if cur.host_id != next_host_id {
+                        let old_hid = cur.host_id;
+                        cur.host_id = next_host_id;
+                        rt.update(|cfg| {
+                            cfg.bindings.insert(account.key(), cur);
+                        })?;
+                        rt.bump_binding_generation();
+                        old_hid.filter(|&old| next_host_id != Some(old))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(old_hid) = cleared_old_host {
+            self.clear_discovered_for_host(account, old_hid);
+        }
+        Ok(())
     }
 
     fn clear_discovered_for_host(&self, account: &Account, host_id: Uuid) {
@@ -710,105 +820,67 @@ fn validate_account_server_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) async fn set_account_with_acp_sync<F, Fut>(
+    service: &McpService,
+    account: Account,
+    sync_acp: F,
+    lookup_paired_host: impl FnOnce(&str, &str) -> Option<Option<Uuid>>,
+) -> Result<Value, String>
+where
+    F: FnOnce(bool, String, String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let url_check = validate_account_server_url(&account.server_url);
+    let account_uid = account.user_id.to_string();
+    let switch_ticket = service.get().ok().map(LocalMcp::begin_account_switch);
+    // 即使本机 MCP 配置损坏，也必须先将已登录身份同步到宿主运行时（或清除旧账号）。
+    sync_acp(url_check.is_ok(), account.server_url.clone(), account_uid.clone()).await;
+
+    let state = service.get()?;
+    url_check?;
+    let ticket = switch_ticket.unwrap_or_else(|| state.begin_account_switch());
+    let target = state.commit_account_if_current(ticket, account.clone())?;
+    if let Some(target) = target {
+        state
+            .verify_and_reconcile_whoami(&account, target, || {
+                lookup_paired_host(&account.server_url, &account_uid)
+            })
+            .await?;
+    }
+    Ok(state.inner.lock().unwrap().view())
+}
+
 #[tauri::command]
 pub async fn local_mcp_set_account(
     app: AppHandle,
     service: State<'_, McpService>,
     account: Account,
 ) -> Result<Value, String> {
-    let url_check = validate_account_server_url(&account.server_url);
-    let account_uid = account.user_id.to_string();
-    // 即使本机 MCP 配置损坏，也必须先将已登录身份同步到宿主运行时（或清除旧账号）。
-    let paired_host_state = if let Some(acp) = app.try_state::<crate::acp_host::AcpHostState>() {
-        if url_check.is_ok() {
-            let _ = acp
-                .set_active_account_verified(&app, Some((&account.server_url, &account_uid)), None)
-                .await;
-            Some(acp.current_paired_host_id(&account.server_url, &account_uid))
-        } else {
-            acp.clear_active_account();
-            Some(None)
-        }
-    } else {
-        None
-    };
-
-    let state = service.get()?;
-    let target = {
-        let mut rt = state.inner.lock().unwrap();
-        rt.active = None;
-        rt.reset_sessions();
-        url_check?;
-        rt.active = Some(account.clone());
-        rt.target()
-    };
-    if let Some(target) = target {
-        let response = target
-            .request(&state.client, reqwest::Method::GET, "whoami")
-            .timeout(Duration::from_secs(4))
-            .send()
-            .await;
-        // 网络故障保留本地绑定。只有明确失效、机器不匹配或宿主归属变化时才移除/重验。
-        let (invalid, verified_host_id) = match response {
-            Ok(r) if r.status().as_u16() == 401 => (true, None),
-            Ok(r) if r.status().is_success() => match r.json::<Value>().await {
-                Ok(v) if v["machine_id"] != json!(target.binding.machine_id) => (true, None),
-                Ok(v) => {
-                    let server_hid = v
-                        .get("host_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok());
-                    let reconciled = match (server_hid, paired_host_state) {
-                        (Some(sh), Some(Some(ph))) if sh == ph => Some(sh),
-                        (Some(_), Some(_)) => None,
-                        (Some(sh), None) => Some(sh),
-                        (None, _) => None,
-                    };
-                    (false, Some(reconciled))
-                }
-                Err(_) => (false, None),
-            },
-            _ => (false, None),
-        };
-        let cleared_old_host = {
-            let mut rt = state.inner.lock().unwrap();
-            if target.generation != rt.generation
-                || target.binding_generation != rt.binding_generation
-            {
-                return Err("本机绑定已变更".into());
-            }
-            if invalid {
-                let old_hid = rt.config.bindings.get(&account.key()).and_then(|b| b.host_id);
-                rt.update(|cfg| {
-                    cfg.bindings.remove(&account.key());
-                })?;
-                rt.reset_sessions();
-                old_hid
-            } else if let Some(next_host_id) = verified_host_id {
-                if let Some(mut cur) = rt.config.bindings.get(&account.key()).cloned() {
-                    if cur.host_id != next_host_id {
-                        let old_hid = cur.host_id;
-                        cur.host_id = next_host_id;
-                        rt.update(|cfg| {
-                            cfg.bindings.insert(account.key(), cur);
-                        })?;
-                        rt.bump_binding_generation();
-                        old_hid.filter(|&old| next_host_id != Some(old))
-                    } else {
-                        None
-                    }
+    let app_for_sync = app.clone();
+    set_account_with_acp_sync(
+        &service,
+        account,
+        |url_ok, server_url, account_uid| async move {
+            if let Some(acp) = app_for_sync.try_state::<crate::acp_host::AcpHostState>() {
+                if url_ok {
+                    let _ = acp
+                        .set_active_account_verified(
+                            &app_for_sync,
+                            Some((&server_url, &account_uid)),
+                            None,
+                        )
+                        .await;
                 } else {
-                    None
+                    acp.clear_active_account();
                 }
-            } else {
-                None
             }
-        };
-        if let Some(old_hid) = cleared_old_host {
-            state.clear_discovered_for_host(&account, old_hid);
-        }
-    }
-    Ok(state.inner.lock().unwrap().view())
+        },
+        |server_url, account_uid| {
+            app.try_state::<crate::acp_host::AcpHostState>()
+                .map(|acp| acp.current_paired_host_id(server_url, account_uid))
+        },
+    )
+    .await
 }
 
 #[tauri::command]

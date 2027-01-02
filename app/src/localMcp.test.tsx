@@ -3,9 +3,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
-import { localMcpApi, useDesktopHarness } from "./localMcp";
+import { clearMcpAccount, localMcpApi, useDesktopHarness } from "./localMcp";
 import { getState, resetSessionState, setState } from "./store";
 import type { HarnessMachineView, LocalMcpState } from "./types";
+import * as ws from "./ws";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
@@ -25,16 +26,16 @@ const local: LocalMcpState = {
   binding: { enabled: true, machine_id: machine.id, machine_name: "PC", auto_present_on_focus: true, auto_away_on_lock: true },
 };
 
-function Controller({ boot }: { boot: number }) {
-  useDesktopHarness("B", boot);
+function Controller({ boot, meId = "B" }: { boot: number; meId?: string | null }) {
+  useDesktopHarness(meId, boot);
   return <button data-presence-switcher>外出</button>;
 }
 
 describe("desktop Harness lifecycle", () => {
   let root: Root;
   let host: HTMLDivElement;
-  async function mount(boot = 1) {
-    await act(async () => root.render(<Controller boot={boot} />));
+  async function mount(boot = 1, meId: string | null = "B") {
+    await act(async () => root.render(<Controller boot={boot} meId={meId} />));
     await act(async () => { await vi.dynamicImportSettled(); });
   }
 
@@ -157,5 +158,99 @@ describe("desktop Harness lifecycle", () => {
       interact(host);
     });
     expect(present).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops slow Account A local_mcp_set_account after clearMcpAccount or Account B switch and skips IPC when logged out", async () => {
+    const syncSpy = vi.spyOn(ws, "syncHarnessBinding");
+
+    // 1. Slow set_account(A) resolving after clearMcpAccount() / logout
+    let finishA!: (result: LocalMcpState) => void;
+    const pendingA = new Promise<LocalMcpState>((resolve) => { finishA = resolve; });
+    setState({ me: { id: "A", username: "A", display_name: "A", role: "user", last_seen_at: null } });
+    invoke.mockImplementation(async (cmd) => cmd === "local_mcp_set_account" ? pendingA : undefined);
+    await mount(1, "A");
+
+    await act(async () => {
+      setState({ me: null });
+      clearMcpAccount();
+    });
+    syncSpy.mockClear();
+
+    await act(async () => finishA({ ...local, account: { server_url: server, user_id: "A" } }));
+    expect(getState().localMcp).toBeNull();
+    expect(syncSpy).not.toHaveBeenCalled();
+
+    // Logged-out refresh does not invoke IPC
+    invoke.mockClear();
+    await localMcpApi.refresh();
+    expect(invoke).not.toHaveBeenCalled();
+
+    // 2. Slow set_account(A) resolving after switching to Account B (before B resolves)
+    let finishA2!: (result: LocalMcpState) => void;
+    let finishB!: (result: LocalMcpState) => void;
+    const pendingA2 = new Promise<LocalMcpState>((resolve) => { finishA2 = resolve; });
+    const pendingB = new Promise<LocalMcpState>((resolve) => { finishB = resolve; });
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd !== "local_mcp_set_account") return undefined;
+      const uid = (args as { account?: { user_id?: string } })?.account?.user_id;
+      return uid === "A" ? pendingA2 : pendingB;
+    });
+
+    setState({ me: { id: "A", username: "A", display_name: "A", role: "user", last_seen_at: null } });
+    await mount(2, "A");
+    setState({ me: { id: "B", username: "B", display_name: "B", role: "user", last_seen_at: null } });
+    await mount(2, "B");
+    syncSpy.mockClear();
+
+    await act(async () => finishA2({ ...local, account: { server_url: server, user_id: "A" } }));
+    expect(getState().localMcp).toBeNull();
+    expect(syncSpy).not.toHaveBeenCalled();
+
+    await act(async () => finishB(local));
+    expect(getState().localMcp).toEqual(local);
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts localMcpApi.register before save_binding and skips stale cleanup when clearMcpAccount occurs mid-flight", async () => {
+    setState({ harnessMachines: [] });
+    let finishCreate!: (v: { machine: HarnessMachineView; token: string }) => void;
+    const createSpy = vi.spyOn(api.harnessApi, "createMachine").mockImplementation(
+      () => new Promise((resolve) => { finishCreate = resolve; }),
+    );
+    const deleteSpy = vi.spyOn(api.harnessApi, "deleteMachine").mockResolvedValue(undefined);
+
+    const reg = localMcpApi.register("PC");
+    expect(createSpy).toHaveBeenCalledTimes(1);
+
+    setState({ me: null });
+    clearMcpAccount();
+    finishCreate({ machine, token: "secret-tok" });
+    await reg;
+
+    expect(invoke).not.toHaveBeenCalledWith("local_mcp_save_binding", expect.anything());
+    expect(getState().harnessMachines).toEqual([]);
+    expect(getState().localMcp).toBeNull();
+    expect(deleteSpy).not.toHaveBeenCalled();
+
+    // Also if clearMcpAccount happens during save_binding and save_binding rejects, deleteMachine is skipped
+    setState({ me: { id: "B", username: "B", display_name: "B", role: "user", last_seen_at: null } });
+    createSpy.mockResolvedValueOnce({ machine, token: "secret-tok-2" });
+    let rejectSave!: (err: Error) => void;
+    let markSaveInvoked!: () => void;
+    const saveInvoked = new Promise<void>((resolve) => { markSaveInvoked = resolve; });
+    invoke.mockImplementation(async (cmd) => {
+      if (cmd === "local_mcp_save_binding") {
+        markSaveInvoked();
+        return new Promise((_, reject) => { rejectSave = reject; });
+      }
+      return undefined;
+    });
+    const reg2 = localMcpApi.register("PC");
+    await saveInvoked;
+    setState({ me: null });
+    clearMcpAccount();
+    rejectSave(new Error("save failed"));
+    await expect(reg2).rejects.toThrow("save failed");
+    expect(deleteSpy).not.toHaveBeenCalled();
   });
 });

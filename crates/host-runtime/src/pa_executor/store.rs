@@ -2,8 +2,8 @@
 //! transactional event delivery outbox (`pa_event_outbox`).
 
 use crate::pa_executor::{
-    is_terminal_pa_status, now_rfc3339, PaCancelOutcome, PaOperationRow, PaOutboxEvent,
-    PaSubmitOutcome,
+    is_terminal_pa_status, now_rfc3339, PaCancelOutcome, PaCancelScopeFilter, PaOperationRow,
+    PaOutboxEvent, PaSubmitOutcome, RevocationCancelReport,
 };
 use crate::personal_agent::{normalize_server_url, PersonalAgentScope};
 use crate::store::HostStore;
@@ -851,5 +851,144 @@ impl HostStore {
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
         Ok(iter.filter_map(Result::ok).collect())
+    }
+
+    pub fn pa_list_active_operation_users(
+        &self,
+        server_url: &str,
+        host_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let norm_url = normalize_server_url(server_url);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT account_user_id FROM pa_operations
+                  WHERE server_url = ?1 AND host_id = ?2 AND status IN ('accepted', 'running')",
+            )
+            .map_err(|e| e.to_string())?;
+        let iter = stmt
+            .query_map(params![norm_url, host_id.trim()], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        Ok(iter.filter_map(Result::ok).collect())
+    }
+
+    pub fn pa_cancel_active_operations_for_revocation(
+        &self,
+        filter: &PaCancelScopeFilter,
+        reason: &str,
+        is_handed_off: impl Fn(&str) -> bool,
+    ) -> Result<RevocationCancelReport, String> {
+        if let PaCancelScopeFilter::Accounts { user_ids, .. } = filter {
+            if user_ids.is_empty() {
+                return Ok(RevocationCancelReport::default());
+            }
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let select_sql = format!(
+            "SELECT {OP_SELECT_COLS} FROM pa_operations WHERE status IN ('accepted', 'running')"
+        );
+        let rows: Vec<PaOperationRow> = {
+            let mut stmt = tx.prepare(&select_sql).map_err(|e| e.to_string())?;
+            let iter = stmt.query_map([], read_op_row).map_err(|e| e.to_string())?;
+            iter.filter_map(Result::ok)
+                .filter(|r| filter.matches(&r.server_url, &r.host_id, &r.account_user_id))
+                .collect()
+        };
+
+        let ts = now_rfc3339();
+        let clean_reason = reason.trim();
+        let mut report = RevocationCancelReport::default();
+
+        for row in rows {
+            if row.status == "accepted" && !row.exec_started {
+                let summary = if clean_reason.is_empty() {
+                    "操作在执行前已取消".to_string()
+                } else {
+                    format!("操作在执行前已取消：{clean_reason}")
+                };
+                let payload_json = json!({
+                    "stopped": true,
+                    "canceled_before_start": true,
+                    "reason": (!clean_reason.is_empty()).then_some(clean_reason),
+                })
+                .to_string();
+                let changed = tx
+                    .execute(
+                        "UPDATE pa_operations
+                            SET status = 'canceled', cancel_requested = 1, result_summary = ?5,
+                                updated_at = ?6, finished_at = ?6
+                          WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3
+                            AND operation_id = ?4 AND status = 'accepted' AND exec_started = 0",
+                        params![
+                            row.server_url,
+                            row.host_id,
+                            row.account_user_id,
+                            row.operation_id,
+                            summary,
+                            ts,
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if changed > 0 {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pa_event_outbox (
+                             event_id, server_url, host_id, account_user_id, task_id, operation_id, kind,
+                             native_session_id, native_turn_id, summary, content, artifacts_json, payload_json,
+                             occurred_at, acked_at, attempts, last_sent_at, created_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'canceled', ?7, NULL, ?8, '', '[]', ?9, ?10, NULL, 0, NULL, ?10)",
+                        params![
+                            format!("pa:{}:final", row.operation_id),
+                            row.server_url,
+                            row.host_id,
+                            row.account_user_id,
+                            row.task_id,
+                            row.operation_id,
+                            row.native_session_id,
+                            summary,
+                            payload_json,
+                            ts,
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    report.canceled_immediately.push(row.operation_id);
+                }
+            } else {
+                tx.execute(
+                    "UPDATE pa_operations
+                        SET cancel_requested = 1, updated_at = ?5
+                      WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = ?3
+                        AND operation_id = ?4 AND status IN ('accepted', 'running')",
+                    params![
+                        row.server_url,
+                        row.host_id,
+                        row.account_user_id,
+                        row.operation_id,
+                        ts,
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                if row.executor == "antigravity" {
+                    let dispatched_in_db = row
+                        .result_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .and_then(|v| v.get("dispatched_to_native").and_then(|b| b.as_bool()))
+                        == Some(true);
+                    if is_handed_off(&row.operation_id) || dispatched_in_db {
+                        report.unstoppable_handed_off.push(row.operation_id);
+                    } else {
+                        report.stopping_local.push(row.operation_id);
+                    }
+                } else {
+                    report.stopping_local.push(row.operation_id);
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(report)
     }
 }

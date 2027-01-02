@@ -26,9 +26,18 @@ let accountGeneration = 0;
 async function change(command: string, args: Record<string, unknown> = {}) {
   const gen = session();
   const generation = accountGeneration;
-  const localMcp = await invoke<LocalMcpState>(command, { account: account(), ...args });
+  const acc = account();
+  if (!acc.user_id || gen !== session() || generation !== accountGeneration) return;
+  const localMcp = await invoke<LocalMcpState>(command, { account: acc, ...args });
   if (gen !== session() || generation !== accountGeneration) return;
-  if (localMcp.account?.user_id !== getState().me?.id || localMcp.account?.server_url !== getServer()) return;
+  if (
+    localMcp?.account?.user_id !== acc.user_id ||
+    localMcp?.account?.server_url !== acc.server_url ||
+    localMcp?.account?.user_id !== getState().me?.id ||
+    localMcp?.account?.server_url !== getServer()
+  ) {
+    return;
+  }
   setState({ localMcp, localMcpError: "" });
   syncHarnessBinding();
 }
@@ -47,8 +56,9 @@ export const localMcpApi = {
   remove: (machineId: string) => change("remove_binding", { machineId }),
   async register(name: string) {
     const gen = session();
+    const generation = accountGeneration;
     const { machine, token } = await harnessApi.createMachine(name);
-    if (gen !== session()) return;
+    if (gen !== session() || generation !== accountGeneration) return;
     setState((s) => applyHarnessEvent(s, "machine_upserted", { machine }));
     try {
       await change("save_binding", { binding: {
@@ -57,7 +67,9 @@ export const localMcpApi = {
       } });
     } catch (e) {
       // 创建时只返回一次凭据，本地保存失败则撤销这次注册。
-      if (gen === session()) await harnessApi.deleteMachine(machine.id);
+      if (gen === session() && generation === accountGeneration) {
+        await harnessApi.deleteMachine(machine.id);
+      }
       throw e;
     }
   },

@@ -60,9 +60,16 @@ impl HostCallbacks for TauriHostCallbacks {
     }
 }
 
+#[derive(Default)]
+struct AccountSwitchState {
+    session_seq: u64,
+    target: Option<LocalAccountScope>,
+}
+
 pub struct AcpHostState {
     runtime: OnceLock<HostRuntime>,
     callbacks_installed: Mutex<bool>,
+    account_switch_state: Mutex<AccountSwitchState>,
 }
 
 impl AcpHostState {
@@ -70,7 +77,26 @@ impl AcpHostState {
         Self {
             runtime: OnceLock::new(),
             callbacks_installed: Mutex::new(false),
+            account_switch_state: Mutex::new(AccountSwitchState::default()),
         }
+    }
+
+    pub fn begin_account_switch(&self, next_target: Option<LocalAccountScope>) -> u64 {
+        let mut state = self.account_switch_state.lock().unwrap();
+        if state.target != next_target {
+            state.session_seq += 1;
+            state.target = next_target;
+        }
+        state.session_seq
+    }
+
+    pub fn is_account_switch_current(
+        &self,
+        expected_seq: u64,
+        expected_scope: &Option<LocalAccountScope>,
+    ) -> bool {
+        let state = self.account_switch_state.lock().unwrap();
+        state.session_seq == expected_seq && state.target == *expected_scope
     }
 
     fn rt(&self) -> &HostRuntime {
@@ -129,6 +155,7 @@ impl AcpHostState {
             Some((server_url, user_id)) => Some(LocalAccountScope::new(server_url, user_id)?),
             None => None,
         };
+        let my_seq = self.begin_account_switch(scope.clone());
         if scope.is_none() && self.runtime.get().is_none() {
             return Ok(PairStatus::default());
         }
@@ -139,6 +166,9 @@ impl AcpHostState {
             }
             None => None,
         };
+        if !self.is_account_switch_current(my_seq, &scope) {
+            return Err("当前账号已切换".into());
+        }
         self.bind_app(app)
             .set_active_account_verified(scope, resolved_token.as_deref())
             .await
@@ -149,6 +179,7 @@ impl AcpHostState {
     }
 
     pub fn clear_active_account(&self) {
+        self.begin_account_switch(None);
         if let Some(rt) = self.runtime.get() {
             let _ = rt.set_active_account(None);
         }
@@ -1553,5 +1584,68 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn account_switch_seq_invalidates_stale_a_across_logout_and_shares_concurrent_same_target() {
+        let state = AcpHostState::new();
+        let server = "http://127.0.0.1:18082";
+        let scope_a = Some(LocalAccountScope::new(server, "user-a").unwrap());
+        let scope_b = Some(LocalAccountScope::new(server, "user-b").unwrap());
+
+        let seq_a1 = state.begin_account_switch(scope_a.clone());
+        assert_eq!(seq_a1, 1);
+        // Concurrent call targeting the exact same Some(A) shares session_seq.
+        let seq_a1_concurrent = state.begin_account_switch(scope_a.clone());
+        assert_eq!(seq_a1_concurrent, seq_a1);
+        assert!(state.is_account_switch_current(seq_a1, &scope_a));
+
+        // Logout clears active account and bumps session_seq to None.
+        state.clear_active_account();
+        assert!(!state.is_account_switch_current(seq_a1, &scope_a));
+        assert!(state.is_account_switch_current(2, &None));
+
+        // Re-login as A (A -> logout -> A) must get a fresh session_seq > seq_a1.
+        let seq_a2 = state.begin_account_switch(scope_a.clone());
+        assert_eq!(seq_a2, 3);
+        assert!(!state.is_account_switch_current(seq_a1, &scope_a));
+        assert!(state.is_account_switch_current(seq_a2, &scope_a));
+        assert_eq!(state.begin_account_switch(scope_a.clone()), seq_a2);
+
+        // Switching to B invalidates seq_a2.
+        let seq_b = state.begin_account_switch(scope_b.clone());
+        assert_eq!(seq_b, 4);
+        assert!(!state.is_account_switch_current(seq_a2, &scope_a));
+        assert!(state.is_account_switch_current(seq_b, &scope_b));
+    }
+
+    #[tokio::test]
+    async fn clear_active_account_bumps_session_seq_and_clears_initialized_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = HostRuntime::with_data_dir(
+            dir.path().join("host"),
+            HostRuntimeOptions {
+                desktop_account_scoped: true,
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        rt.set_cloud_control(false).unwrap();
+
+        let server = "http://127.0.0.1:18083";
+        let scope_a = LocalAccountScope::new(server, "user-a").unwrap();
+        rt.set_active_account(Some(scope_a.clone())).unwrap();
+        assert_eq!(rt.active_account(), Some(scope_a.clone()));
+
+        let state = AcpHostState::new();
+        let _ = state.runtime.set(rt.clone());
+        let seq_a = state.begin_account_switch(Some(scope_a.clone()));
+        assert!(state.is_account_switch_current(seq_a, &Some(scope_a.clone())));
+
+        state.clear_active_account();
+        assert!(!state.is_account_switch_current(seq_a, &Some(scope_a)));
+        assert!(rt.active_account().is_none());
+
+        rt.shutdown_all().await;
     }
 }

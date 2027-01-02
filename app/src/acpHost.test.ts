@@ -397,4 +397,148 @@ describe("Host-First acpHost bridge", () => {
     expect(getState().localPendingReplies).toEqual({});
     expect(getLocalAcpHostId()).toBeNull();
   });
+
+  it("serializes setCloudControlEnabled(false) against startAcpHost so stale disable never clears User B startedIdentity or drops host_status events", async () => {
+    const userA = { id: "user-a", username: "alice", display_name: "Alice", role: "user" as const, last_seen_at: null };
+    const userB = { id: "user-b", username: "bob", display_name: "Bob", role: "user" as const, last_seen_at: null };
+    const srv = "http://127.0.0.1:18080";
+
+    await stopAcpHost({ keepPaired: true });
+    await saveSession({ user: userA, access_token: "jwt-a", refresh_token: "ref-a", access_expires_in: 900 });
+    setState({ me: userA });
+
+    let eventHandler: ((ev: { payload: unknown }) => void) | null = null;
+    listenMock.mockImplementation(async (_event, cb) => {
+      eventHandler = cb as (ev: { payload: unknown }) => void;
+      return () => {
+        eventHandler = null;
+      };
+    });
+
+    let resolveDisable!: (v: unknown) => void;
+    const disablePending = new Promise((resolve) => {
+      resolveDisable = resolve;
+    });
+    let markDisableInvoked!: () => void;
+    const disableInvoked = new Promise<void>((resolve) => {
+      markDisableInvoked = resolve;
+    });
+    const order: string[] = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      order.push(cmd);
+      if (cmd === "acp_host_set_cloud_control") {
+        markDisableInvoked();
+        return disablePending;
+      }
+      if (cmd === "host_set_active_account") {
+        if (args?.accountUserId === "user-b") {
+          return { paired: true, host_id: "host-b", server_url: srv, host_name: "B-PC", online: false };
+        }
+        return { paired: false, host_id: null, server_url: srv, host_name: "", online: false };
+      }
+      if (cmd === "host_list_pending_replies") {
+        return [];
+      }
+      if (cmd === "acp_host_local_policy") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      if (cmd === "acp_host_start_embedded") {
+        return { paired: true, host_id: "host-b", server_url: srv, host_name: "B-PC", online: true };
+      }
+      return undefined;
+    });
+
+    const disablePromise = setCloudControlEnabled(false);
+    await disableInvoked;
+
+    await saveSession({ user: userB, access_token: "jwt-b", refresh_token: "ref-b", access_expires_in: 900 });
+    setState({
+      me: userB,
+      acpHosts: [
+        {
+          id: "host-b",
+          name: "B-PC",
+          os: "Windows",
+          ip: "127.0.0.1",
+          roots: [],
+          online: false,
+          latency_ms: 0,
+          last_seen: "2026-12-30T00:00:00Z",
+          my_role: "owner",
+        },
+      ],
+    });
+
+    const startPromise = startAcpHost(srv, userB.id);
+    // Serialization via enqueueLifecycle: User B's host_set_active_account must not run until disable completes.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(order).toEqual(["acp_host_set_cloud_control"]);
+
+    resolveDisable({ allow_all_local: false, cloud_control_enabled: false, approved_count: 0 });
+    await Promise.all([disablePromise, startPromise]);
+
+    expect(order).toContain("host_set_active_account");
+    expect(isLocalAcpHost("host-b")).toBe(true);
+    expect(eventHandler).not.toBeNull();
+    eventHandler!({ payload: { type: "host_status", online: true, host_id: "host-b" } });
+    expect(getState().acpHosts[0]?.online).toBe(true);
+
+    await stopAcpHost({ keepPaired: true });
+  });
+
+  it("pre-arms startedIdentity and host event listener before startEmbedded in setCloudControlEnabled(true)", async () => {
+    const userB = { id: "user-b", username: "bob", display_name: "Bob", role: "user" as const, last_seen_at: null };
+    const srv = "http://127.0.0.1:18080";
+
+    await stopAcpHost({ keepPaired: true });
+    await saveSession({ user: userB, access_token: "jwt-b", refresh_token: "ref-b", access_expires_in: 900 });
+    setState({
+      me: userB,
+      acpHosts: [
+        {
+          id: "host-b",
+          name: "B-PC",
+          os: "Windows",
+          ip: "127.0.0.1",
+          roots: [],
+          online: false,
+          latency_ms: 0,
+          last_seen: "2026-12-30T00:00:00Z",
+          my_role: "owner",
+        },
+      ],
+    });
+    setLocalAcpHostId("host-b", userB.id);
+
+    let eventHandler: ((ev: { payload: unknown }) => void) | null = null;
+    listenMock.mockImplementation(async (_event, cb) => {
+      eventHandler = cb as (ev: { payload: unknown }) => void;
+      return () => {
+        eventHandler = null;
+      };
+    });
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "acp_host_set_cloud_control") {
+        return { allow_all_local: false, cloud_control_enabled: true, approved_count: 0 };
+      }
+      if (cmd === "acp_host_pair_status") {
+        return { paired: true, host_id: "host-b", server_url: srv, host_name: "B-PC", online: false };
+      }
+      if (cmd === "acp_host_start_embedded") {
+        // Emit host_status synchronously inside startEmbedded before it resolves.
+        eventHandler?.({ payload: { type: "host_status", online: true, host_id: "host-b" } });
+        return { paired: true, host_id: "host-b", server_url: srv, host_name: "B-PC", online: true };
+      }
+      return undefined;
+    });
+
+    const policy = await setCloudControlEnabled(true);
+    expect(policy.cloud_control_enabled).toBe(true);
+    expect(getState().acpHosts[0]?.online).toBe(true);
+
+    await stopAcpHost({ keepPaired: true });
+  });
 });

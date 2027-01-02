@@ -108,6 +108,48 @@ pub enum PaCancelOutcome {
     CancelRequested(PaOperationRow),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaCancelScopeFilter {
+    All,
+    Host {
+        server_url: String,
+        host_id: String,
+    },
+    Accounts {
+        server_url: String,
+        host_id: String,
+        user_ids: Vec<String>,
+    },
+}
+
+impl PaCancelScopeFilter {
+    pub fn matches(&self, server_url: &str, host_id: &str, account_user_id: &str) -> bool {
+        match self {
+            PaCancelScopeFilter::All => true,
+            PaCancelScopeFilter::Host {
+                server_url: s,
+                host_id: h,
+            } => normalize_server_url(server_url) == normalize_server_url(s) && host_id == h.trim(),
+            PaCancelScopeFilter::Accounts {
+                server_url: s,
+                host_id: h,
+                user_ids,
+            } => {
+                normalize_server_url(server_url) == normalize_server_url(s)
+                    && host_id == h.trim()
+                    && user_ids.iter().any(|u| u.trim() == account_user_id)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevocationCancelReport {
+    pub canceled_immediately: Vec<String>,
+    pub stopping_local: Vec<String>,
+    pub unstoppable_handed_off: Vec<String>,
+}
+
 pub(crate) struct VerifiedPaRpcContext {
     pub scope: PersonalAgentScope,
     pub verified_role: String,
@@ -161,6 +203,15 @@ fn op_runtime_key(scope: &PersonalAgentScope, operation_id: &str) -> String {
         "{}|{}|{}|{}",
         scope.server_url, scope.host_id, scope.account_user_id, operation_id
     )
+}
+
+fn parse_op_runtime_key(key: &str) -> Option<(&str, &str, &str, &str)> {
+    let mut parts = key.rsplitn(4, '|');
+    let op_id = parts.next()?;
+    let user_id = parts.next()?;
+    let host_id = parts.next()?;
+    let server_url = parts.next()?;
+    Some((server_url, host_id, user_id, op_id))
 }
 
 fn validate_owner_approval(
@@ -354,6 +405,12 @@ impl HostRuntime {
             if active.user_id != requester_user_id {
                 return Err("unauthorized_host_role: 请求者与当前桌面端登录账号不一致".into());
             }
+        }
+        if self
+            .store
+            .is_account_revoked(&auth.server_url, &current_host_id, requester_user_id)?
+        {
+            return Err("unauthorized_host_role: 当前账号的宿主授权已撤销".into());
         }
 
         let (verified_role, verified_version) = match self.store.verify_personal_agent_grant(
@@ -1036,47 +1093,119 @@ impl HostRuntime {
             PaCancelOutcome::CancelRequested(row) => {
                 let key = op_runtime_key(&ctx.scope, operation_id);
                 let running_tx = self.running_pa_ops.lock().unwrap().get(&key).cloned();
+                if row.executor == "antigravity" {
+                    let dispatched_in_db = row
+                        .result_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| v.get("dispatched_to_native").and_then(Value::as_bool))
+                        == Some(true);
+                    let canceled_in_queue =
+                        self.sidecar_bridge().cancel_pending_job(operation_id);
+                    if !canceled_in_queue
+                        && (running_tx.is_none()
+                            || self.sidecar_bridge().is_handed_off(operation_id)
+                            || dispatched_in_db)
+                    {
+                        return Ok(json!({
+                            "ok": true,
+                            "found": true,
+                            "status": row.status,
+                            "stopped": false,
+                            "cancel_state": "unsupported_by_native",
+                            "cancel_supported": false,
+                            "cancel_requested": true,
+                            "message": "Antigravity 桌面端不支持远程中止正在运行的会话，请在桌面端手动停止",
+                            "task_id": row.task_id,
+                            "operation_id": row.operation_id,
+                        }));
+                    }
+                    if let Some(cancel_tx) = running_tx {
+                        let _ = cancel_tx.send(true);
+                    }
+                    return Ok(json!({
+                        "ok": true,
+                        "found": true,
+                        "status": row.status,
+                        "stopped": false,
+                        "cancel_state": "stopping",
+                        "cancel_supported": true,
+                        "cancel_requested": true,
+                        "task_id": row.task_id,
+                        "operation_id": row.operation_id,
+                    }));
+                }
                 if let Some(cancel_tx) = running_tx {
                     let _ = cancel_tx.send(true);
-                    Ok(json!({
-                        "ok": true,
-                        "found": true,
-                        "status": row.status,
-                        "stopped": false,
-                        "cancel_state": "stopping",
-                        "cancel_supported": true,
-                        "cancel_requested": true,
-                        "task_id": row.task_id,
-                        "operation_id": row.operation_id,
-                    }))
-                } else if row.executor == "antigravity" {
-                    Ok(json!({
-                        "ok": true,
-                        "found": true,
-                        "status": row.status,
-                        "stopped": false,
-                        "cancel_state": "unsupported_by_native",
-                        "cancel_supported": false,
-                        "cancel_requested": true,
-                        "message": "Antigravity 桌面端不支持远程中止正在运行的会话，请在桌面端手动停止",
-                        "task_id": row.task_id,
-                        "operation_id": row.operation_id,
-                    }))
-                } else {
-                    Ok(json!({
-                        "ok": true,
-                        "found": true,
-                        "status": row.status,
-                        "stopped": false,
-                        "cancel_state": "stopping",
-                        "cancel_supported": true,
-                        "cancel_requested": true,
-                        "task_id": row.task_id,
-                        "operation_id": row.operation_id,
-                    }))
+                }
+                Ok(json!({
+                    "ok": true,
+                    "found": true,
+                    "status": row.status,
+                    "stopped": false,
+                    "cancel_state": "stopping",
+                    "cancel_supported": true,
+                    "cancel_requested": true,
+                    "task_id": row.task_id,
+                    "operation_id": row.operation_id,
+                }))
+            }
+        }
+    }
+
+    pub fn cancel_active_pa_ops(
+        &self,
+        filter: PaCancelScopeFilter,
+        reason: &str,
+    ) -> RevocationCancelReport {
+        let matching_running: Vec<(String, watch::Sender<bool>)> = {
+            let guard = self.running_pa_ops.lock().unwrap();
+            guard
+                .iter()
+                .filter_map(|(key, tx)| {
+                    let (server_url, host_id, user_id, op_id) = parse_op_runtime_key(key)?;
+                    filter
+                        .matches(server_url, host_id, user_id)
+                        .then(|| (op_id.to_string(), tx.clone()))
+                })
+                .collect()
+        };
+
+        for (op_id, _) in &matching_running {
+            let _ = self.sidecar_bridge().cancel_pending_job(op_id);
+        }
+
+        let report = self
+            .store
+            .pa_cancel_active_operations_for_revocation(&filter, reason, |op_id| {
+                self.sidecar_bridge().is_handed_off(op_id)
+            })
+            .unwrap_or_default();
+
+        for op_id in &report.canceled_immediately {
+            crate::pa_attachments::cleanup_operation_attachments(&self.store, op_id);
+        }
+
+        if !report.stopping_local.is_empty() {
+            let stopping_set: std::collections::HashSet<&str> =
+                report.stopping_local.iter().map(String::as_str).collect();
+            for (op_id, tx) in matching_running {
+                if stopping_set.contains(op_id.as_str()) {
+                    let _ = tx.send(true);
                 }
             }
         }
+
+        if self.live_out_tx_clone().is_some()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let rt = self.clone();
+            tokio::spawn(async move {
+                rt.flush_pa_outbox().await;
+            });
+        }
+
+        report
     }
 
     pub(crate) fn spawn_pa_op_execution(&self, scope: PersonalAgentScope, op: PaOperationRow) {
@@ -1130,6 +1259,16 @@ impl HostRuntime {
                     ));
                 }
             }
+        }
+        if self
+            .store
+            .is_account_revoked(&scope.server_url, &scope.host_id, &scope.account_user_id)
+            .map_err(|e| ("grant_check_failed".into(), e))?
+        {
+            return Err((
+                "unauthorized_host_role".into(),
+                "当前账号的宿主授权已撤销，已阻止执行".into(),
+            ));
         }
         let role = self
             .store
@@ -1420,7 +1559,7 @@ impl HostRuntime {
             }
             "harness" => {
                 if op.executor == "antigravity" {
-                    self.execute_antigravity_operation(&scope, &op, &req_val, &settings)
+                    self.execute_antigravity_operation(&scope, &op, &req_val, &settings, cancel_rx)
                         .await;
                 } else if cli_resolve::is_cli_harness(&op.executor) {
                     self.execute_cli_harness_operation(&scope, &op, &req_val, &settings, cancel_rx)
@@ -2612,5 +2751,508 @@ mod tests {
             err_wrong_proj.starts_with("path_outside_task_scope:"),
             "{err_wrong_proj}"
         );
+    }
+
+    #[tokio::test]
+    async fn m22_revocation_cancels_accepted_staging_queued_ag_and_local_cli_while_preserving_uncertain_handed_off_and_reconnect() {
+        use crate::antigravity::SIDECAR_ID;
+        use crate::http_client_for_url;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        // 1. Mock attachment server that blocks on download until released (tests cli_exec cancel during stage_operation_attachments)
+        let att_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let att_base = format!("http://{}", att_listener.local_addr().unwrap());
+        let att_started = Arc::new(Notify::new());
+        let att_release = Arc::new(Notify::new());
+        let att_started_srv = att_started.clone();
+        let att_release_srv = att_release.clone();
+        let att_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = att_listener.accept().await else {
+                    break;
+                };
+                let started = att_started_srv.clone();
+                let release = att_release_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    started.notify_one();
+                    release.notified().await;
+                    let body = b"hello-attachment";
+                    let sha = hex::encode(Sha256::digest(body));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Attachment-Sha256: {sha}\r\nX-Attachment-Size: {}\r\nX-Attachment-Name: note.txt\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("host-data");
+        let sandbox = dir.path().join("sandbox");
+        let home_dir = dir.path().join("home");
+        let cli_bin = dir.path().join("cli-bin");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::fs::create_dir_all(sandbox.join(".git")).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&cli_bin).unwrap();
+        // Create dummy `codex` binary in isolated cli_bin so resolve_cli_program succeeds before staging attachments
+        #[cfg(windows)]
+        {
+            std::fs::write(cli_bin.join("codex.exe"), b"MZ").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = cli_bin.join("codex");
+            std::fs::write(&p, b"#!/bin/sh\nsleep 30\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Install controlled Antigravity Sidecar metadata on disk so antigravity_sidecar_status is "installed"
+        std::fs::create_dir_all(home_dir.join(".gemini").join("antigravity")).unwrap();
+        let rt = HostRuntime::with_data_dir(
+            data_dir.clone(),
+            HostRuntimeOptions {
+                home_dir_override: Some(home_dir.clone()),
+                cli_search_paths_override: Some(vec![cli_bin.clone()]),
+                ..HostRuntimeOptions::default()
+            },
+        )
+        .unwrap();
+        let auth = HostAuthStore {
+            server_url: att_base.clone(),
+            host_id: Some("host-m22".into()),
+            host_token: Some("chost_m22".into()),
+            access_token: String::new(),
+            refresh_token: None,
+            host_name: Some("M22Host".into()),
+            account_user_id: None,
+        };
+        rt.set_auth(auth.clone());
+        let (tx, mut rx) = mpsc::channel(64);
+        rt.handle_frame_for_test(
+            &json!({ "type": "host_ready", "host_id": "host-m22" }).to_string(),
+            &auth,
+            &tx,
+        )
+        .await;
+        rt.handle_frame_for_test(
+            &json!({
+                "type": "host_grants_sync",
+                "host_id": "host-m22",
+                "grants_version": 1,
+                "ttl_secs": 3600,
+                "grants": [
+                    { "user_id": "owner-1", "role": "owner" },
+                    { "user_id": "op-2", "role": "operator" }
+                ]
+            })
+            .to_string(),
+            &auth,
+            &tx,
+        )
+        .await;
+
+        let scope_owner = PersonalAgentScope::new(&att_base, "host-m22", "owner-1").unwrap();
+        let scope_op = PersonalAgentScope::new(&att_base, "host-m22", "op-2").unwrap();
+        for sc in [&scope_owner, &scope_op] {
+            rt.update_personal_agent_settings(
+                sc,
+                PersonalAgentLocalSettingsPatch {
+                    local_tools_enabled: Some(true),
+                    approval_mode: Some("allow_all".into()),
+                    allowed_roots: Some(vec![sandbox.to_string_lossy().into_owned()]),
+                    harnesses: Some(vec![
+                        HarnessTogglePatch {
+                            id: "codex".into(),
+                            enabled: Some(true),
+                            ..Default::default()
+                        },
+                        HarnessTogglePatch {
+                            id: "antigravity".into(),
+                            enabled: Some(true),
+                            ..Default::default()
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let _ = rx.try_recv();
+
+        // Start Antigravity Sidecar bridge & mark connected + agentapi available via heartbeat
+        let ag_port = rt.sidecar_bridge().ensure_started().await.unwrap();
+        rt.install_antigravity_sidecar(Some(&home_dir), Some(true))
+            .await
+            .unwrap();
+        let bridge_desc: Value = serde_json::from_str(
+            &std::fs::read_to_string(rt.sidecar_bridge().config_path()).unwrap(),
+        )
+        .unwrap();
+        let ag_secret = bridge_desc["secret"].as_str().unwrap().to_string();
+        let ag_client = http_client_for_url(&format!("http://127.0.0.1:{ag_port}"));
+        let hb_res = ag_client
+            .post(format!("http://127.0.0.1:{ag_port}/sidecar/heartbeat"))
+            .bearer_auth(&ag_secret)
+            .json(&json!({
+                "sidecar_id": SIDECAR_ID,
+                "sidecar_version": "1",
+                "agentapi_available": true,
+                "agentapi_mode": "direct"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb_res.status().as_u16(), 200);
+
+        // A. Same-account WS reconnect (`stop_ws_only` + `start_embedded`) MUST NOT kill active local run_command
+        let recon_task = Uuid::new_v4().to_string();
+        let recon_op = Uuid::new_v4().to_string();
+        let slow_cmd = if cfg!(windows) {
+            "Start-Sleep -Seconds 20"
+        } else {
+            "sleep 20"
+        };
+        rt.handle_rpc(
+            "pa_op_submit",
+            json!({
+                "protocol": "personal_agent_v1",
+                "host_id": "host-m22",
+                "requester_user_id": "owner-1",
+                "grants_version": 1,
+                "task_id": recon_task,
+                "operation_id": recon_op,
+                "kind": "create",
+                "task_kind": "local_tool",
+                "executor": "run_command",
+                "params": { "command": slow_cmd, "cwd": sandbox.to_string_lossy(), "timeout_secs": 30 }
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = wait_status(
+            &rt,
+            json!({
+                "protocol": "personal_agent_v1",
+                "host_id": "host-m22",
+                "requester_user_id": "owner-1",
+                "grants_version": 1,
+                "task_id": recon_task,
+                "operation_id": recon_op
+            }),
+            &["running"],
+        )
+        .await;
+        rt.stop_ws_only();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let still_running = rt.store.pa_get_operation(&scope_owner, &recon_op).unwrap().unwrap().0;
+        assert_eq!(still_running.status, "running");
+        assert!(!still_running.cancel_requested);
+
+        // Re-attach live out_tx via host_ready for partial host_grants_sync check
+        rt.handle_frame_for_test(
+            &json!({ "type": "host_ready", "host_id": "host-m22" }).to_string(),
+            &auth,
+            &tx,
+        )
+        .await;
+
+        // B. Create operations owned by `op-2`:
+        // 1) Accepted unstarted op (direct in store so it stays `accepted`)
+        let acc_task = Uuid::new_v4().to_string();
+        let acc_op = Uuid::new_v4().to_string();
+        let acc_req = json!({ "task_id": acc_task, "executor": "read_file" });
+        rt.store
+            .pa_submit_operation(
+                &scope_op,
+                &acc_op,
+                &acc_task,
+                "create",
+                "local_tool",
+                "read_file",
+                &compute_pa_request_hash(&acc_req),
+                &acc_req.to_string(),
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+
+        // 2) Uncertain op (must NEVER be touched by revocation cancel!)
+        let unc_task = Uuid::new_v4().to_string();
+        let unc_op = Uuid::new_v4().to_string();
+        let unc_req = json!({ "task_id": unc_task, "executor": "write_file" });
+        rt.store
+            .pa_submit_operation(
+                &scope_op,
+                &unc_op,
+                &unc_task,
+                "create",
+                "local_tool",
+                "write_file",
+                &compute_pa_request_hash(&unc_req),
+                &unc_req.to_string(),
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        rt.store.pa_claim_for_execution(&scope_op, &unc_op).unwrap();
+        let unc_ev = PaOutboxEvent {
+            event_id: format!("pa:{unc_op}:uncertain"),
+            server_url: scope_op.server_url.clone(),
+            host_id: scope_op.host_id.clone(),
+            account_user_id: scope_op.account_user_id.clone(),
+            task_id: unc_task.clone(),
+            operation_id: unc_op.clone(),
+            kind: "waiting".into(),
+            native_session_id: None,
+            native_turn_id: None,
+            summary: "uncertain".into(),
+            content: "uncertain".into(),
+            artifacts_json: "[]".into(),
+            payload_json: json!({ "uncertain": true }).to_string(),
+            occurred_at: now_rfc3339(),
+            acked_at: None,
+            attempts: 0,
+            last_sent_at: None,
+            created_at: now_rfc3339(),
+        };
+        rt.store
+            .pa_finish_operation_with_event(
+                &scope_op,
+                &unc_op,
+                "uncertain",
+                Some("uncertain"),
+                None,
+                Some("host_restarted_uncertain"),
+                Some("uncertain"),
+                &unc_ev,
+            )
+            .unwrap();
+
+        // 3) CLI operation stuck in stage_operation_attachments
+        let stage_task = Uuid::new_v4().to_string();
+        let stage_op = Uuid::new_v4().to_string();
+        let att_id = Uuid::new_v4().to_string();
+        rt.handle_rpc(
+            "pa_op_submit",
+            json!({
+                "protocol": "personal_agent_v1",
+                "host_id": "host-m22",
+                "requester_user_id": "op-2",
+                "grants_version": 1,
+                "task_id": stage_task,
+                "operation_id": stage_op,
+                "kind": "create",
+                "task_kind": "harness",
+                "executor": "codex",
+                "work_dir": sandbox.to_string_lossy(),
+                "instruction": "stage test",
+                "attachment_ids": [att_id]
+            }),
+        )
+        .await
+        .unwrap();
+        att_started.notified().await;
+
+        // 4) Queued un-polled Antigravity op (`pending_queue`, NOT polled yet)
+        let ag_q_task = Uuid::new_v4().to_string();
+        let ag_q_op = Uuid::new_v4().to_string();
+        rt.handle_rpc(
+            "pa_op_submit",
+            json!({
+                "protocol": "personal_agent_v1",
+                "host_id": "host-m22",
+                "requester_user_id": "op-2",
+                "grants_version": 1,
+                "task_id": ag_q_task,
+                "operation_id": ag_q_op,
+                "kind": "append",
+                "task_kind": "harness",
+                "executor": "antigravity",
+                "native_session_id": "conv-ag-queued",
+                "work_dir": sandbox.to_string_lossy(),
+                "instruction": "queued ag"
+            }),
+        )
+        .await
+        .unwrap();
+        // Wait until ag_q_op is queued in bridge (running in DB, not handed off)
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let row = rt.store.pa_get_operation(&scope_op, &ag_q_op).unwrap().unwrap().0;
+                if row.status == "running" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let _ = rx.try_recv();
+
+        // Trigger partial `host_grants_sync` revoking ONLY `op-2` (keeping `owner-1`)
+        let stop_ws = rt
+            .handle_frame_for_test(
+                &json!({
+                    "type": "host_grants_sync",
+                    "host_id": "host-m22",
+                    "grants_version": 2,
+                    "ttl_secs": 3600,
+                    "grants": [{ "user_id": "owner-1", "role": "owner" }]
+                })
+                .to_string(),
+                &auth,
+                &tx,
+            )
+            .await;
+        assert!(!stop_ws);
+
+        // Wait for stage_op and ag_q_op to settle as `canceled`
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s_acc = rt.store.pa_get_operation(&scope_op, &acc_op).unwrap().unwrap().0;
+                let s_stage = rt.store.pa_get_operation(&scope_op, &stage_op).unwrap().unwrap().0;
+                let s_ag_q = rt.store.pa_get_operation(&scope_op, &ag_q_op).unwrap().unwrap().0;
+                if s_acc.status == "canceled"
+                    && s_stage.status == "canceled"
+                    && s_ag_q.status == "canceled"
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("op-2 accepted, staging cli, and queued antigravity ops should cancel");
+
+        // Verify staging directory for stage_op was cleaned up
+        assert!(
+            !sandbox.join(".chat-pa-tmp").exists(),
+            "staging dir should be cleaned up after cancel"
+        );
+        // Verify uncertain op was NOT touched
+        let unc_after = rt.store.pa_get_operation(&scope_op, &unc_op).unwrap().unwrap().0;
+        assert_eq!(unc_after.status, "uncertain");
+        assert!(!unc_after.cancel_requested);
+
+        // Verify unaffected `owner-1` operation (`recon_op`) is STILL running!
+        let owner_after = rt
+            .store
+            .pa_get_operation(&scope_owner, &recon_op)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(owner_after.status, "running");
+        assert!(!owner_after.cancel_requested);
+
+        // Now submit `ag_h_op` for `owner-1` and poll it via Sidecar so `handed_to_sidecar == true`, then revoke `All`!
+        let ag_h_task = Uuid::new_v4().to_string();
+        let ag_h_op = Uuid::new_v4().to_string();
+        rt.handle_rpc(
+            "pa_op_submit",
+            json!({
+                "protocol": "personal_agent_v1",
+                "host_id": "host-m22",
+                "requester_user_id": "owner-1",
+                "grants_version": 2,
+                "task_id": ag_h_task,
+                "operation_id": ag_h_op,
+                "kind": "append",
+                "task_kind": "harness",
+                "executor": "antigravity",
+                "native_session_id": "conv-ag-handed",
+                "work_dir": sandbox.to_string_lossy(),
+                "instruction": "handed ag"
+            }),
+        )
+        .await
+        .unwrap();
+        let poll_resp: Value = ag_client
+            .post(format!("http://127.0.0.1:{ag_port}/sidecar/poll"))
+            .bearer_auth(&ag_secret)
+            .json(&json!({ "sidecar_id": SIDECAR_ID, "agentapi_available": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(poll_resp["job"]["operation_id"], ag_h_op);
+        assert!(rt.sidecar_bridge().is_handed_off(&ag_h_op));
+
+        // Revoke everything (`All`) — kills `owner-1`'s `recon_op` process tree, reports `ag_h_op` as `unstoppable_handed_off`!
+        let report = rt.cancel_active_pa_ops(PaCancelScopeFilter::All, "host_revoked");
+        assert!(
+            report.stopping_local.contains(&recon_op),
+            "expected recon_op in stopping_local: {report:?}"
+        );
+        assert!(
+            report.unstoppable_handed_off.contains(&ag_h_op),
+            "expected handed-off ag_h_op in unstoppable_handed_off: {report:?}"
+        );
+
+        // Verify `recon_op` terminates as `canceled` (process tree killed)
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = rt
+                    .store
+                    .pa_get_operation(&scope_owner, &recon_op)
+                    .unwrap()
+                    .unwrap()
+                    .0;
+                if row.status == "canceled" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("active run_command process tree should be killed on revocation");
+
+        // Verify `ag_h_op` is NOT falsely marked `canceled` or `stopped: true`
+        let (ag_h_row, ag_h_ev) = rt.store.pa_get_operation(&scope_owner, &ag_h_op).unwrap().unwrap();
+        assert_ne!(ag_h_row.status, "canceled");
+        assert!(ag_h_row.cancel_requested);
+        if let Some(ev) = ag_h_ev {
+            assert_ne!(ev.kind, "canceled");
+        }
+
+        // Verify verify_live_execution_auth blocks execution for revoked user
+        let revoked_exec = rt
+            .handle_rpc(
+                "pa_op_submit",
+                json!({
+                    "protocol": "personal_agent_v1",
+                    "host_id": "host-m22",
+                    "requester_user_id": "op-2",
+                    "grants_version": 2,
+                    "task_id": Uuid::new_v4().to_string(),
+                    "operation_id": Uuid::new_v4().to_string(),
+                    "kind": "create",
+                    "task_kind": "local_tool",
+                    "executor": "list_dir",
+                    "params": { "path": sandbox.to_string_lossy() }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(revoked_exec.starts_with("unauthorized_host_role:"), "{revoked_exec}");
+
+        att_release.notify_waiters();
+        att_srv.abort();
+        rt.shutdown_all().await;
     }
 }

@@ -399,6 +399,7 @@ CREATE TABLE IF NOT EXISTS pa_operations(server_url TEXT NOT NULL, host_id TEXT 
 CREATE TABLE IF NOT EXISTS pa_event_outbox(event_id TEXT PRIMARY KEY, server_url TEXT NOT NULL, host_id TEXT NOT NULL, account_user_id TEXT NOT NULL, task_id TEXT NOT NULL, operation_id TEXT NOT NULL, kind TEXT NOT NULL, native_session_id TEXT, native_turn_id TEXT, summary TEXT NOT NULL, content TEXT NOT NULL, artifacts_json TEXT NOT NULL DEFAULT '[]', payload_json TEXT NOT NULL DEFAULT '{}', occurred_at TEXT NOT NULL, acked_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, last_sent_at TEXT, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pa_staged_attachments(operation_id TEXT PRIMARY KEY, staging_dir TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pa_discovered_projects(server_url TEXT NOT NULL, host_id TEXT NOT NULL, account_user_id TEXT NOT NULL, candidate_key TEXT NOT NULL, candidate_json TEXT NOT NULL, last_seen_at TEXT NOT NULL, PRIMARY KEY(server_url, host_id, account_user_id, candidate_key));
+CREATE TABLE IF NOT EXISTS revoked_host_accounts(server_url TEXT NOT NULL, host_id TEXT NOT NULL, account_user_id TEXT NOT NULL, revoked_at TEXT NOT NULL, PRIMARY KEY(server_url, host_id, account_user_id));
 CREATE INDEX IF NOT EXISTS idx_brain_runs_conv ON brain_runs(conversation_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_replies_status ON pending_replies(status);
 CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
@@ -767,6 +768,106 @@ impl HostStore {
         )
         .optional()
         .map_err(|e| e.to_string())
+    }
+
+    // --- Persistent per-(server_url, host_id, account_user_id) revocation guard ---
+
+    pub fn mark_account_revoked(
+        &self,
+        server_url: &str,
+        host_id: &str,
+        user_id: Option<&str>,
+    ) -> Result<(), String> {
+        let norm_server = crate::personal_agent::normalize_server_url(server_url);
+        let hid = host_id.trim();
+        if norm_server.is_empty() || hid.is_empty() {
+            return Ok(());
+        }
+        let uid = user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*");
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO revoked_host_accounts(server_url, host_id, account_user_id, revoked_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(server_url, host_id, account_user_id)
+             DO UPDATE SET revoked_at = excluded.revoked_at",
+            params![norm_server, hid, uid, now()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_account_revoked(
+        &self,
+        server_url: &str,
+        host_id: &str,
+        user_id: Option<&str>,
+    ) -> Result<(), String> {
+        let norm_server = crate::personal_agent::normalize_server_url(server_url);
+        let hid = host_id.trim();
+        if norm_server.is_empty() || hid.is_empty() {
+            return Ok(());
+        }
+        let uid = user_id.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.conn.lock().unwrap();
+        match uid {
+            Some(u) => {
+                conn.execute(
+                    "DELETE FROM revoked_host_accounts
+                      WHERE server_url = ?1 AND host_id = ?2 AND account_user_id IN (?3, '*')",
+                    params![norm_server, hid, u],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM revoked_host_accounts
+                      WHERE server_url = ?1 AND host_id = ?2",
+                    params![norm_server, hid],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_account_revoked(
+        &self,
+        server_url: &str,
+        host_id: &str,
+        user_id: &str,
+    ) -> Result<bool, String> {
+        let norm_server = crate::personal_agent::normalize_server_url(server_url);
+        let hid = host_id.trim();
+        let uid = user_id.trim();
+        if norm_server.is_empty() || hid.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let exists: Option<i64> = if uid.is_empty() {
+            conn.query_row(
+                "SELECT 1 FROM revoked_host_accounts
+                  WHERE server_url = ?1 AND host_id = ?2 AND account_user_id = '*'
+                  LIMIT 1",
+                params![norm_server, hid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        } else {
+            conn.query_row(
+                "SELECT 1 FROM revoked_host_accounts
+                  WHERE server_url = ?1 AND host_id = ?2 AND account_user_id IN (?3, '*')
+                  LIMIT 1",
+                params![norm_server, hid, uid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        };
+        Ok(exists.is_some())
     }
 
     // --- Personal Agent isolated local settings & per-account host auth ---
@@ -2093,5 +2194,69 @@ mod tests {
         set_stale.api_base_url = "https://api-d.example.com/v1".into();
         let saved_d = store.set_config(set_stale).unwrap();
         assert_eq!(saved_d.api_key, "");
+    }
+
+    #[test]
+    fn persistent_account_revocation_survives_reopen_and_isolates_scopes() {
+        let dir = tempdir().unwrap();
+        {
+            let store = HostStore::open(dir.path()).unwrap();
+            assert!(!store
+                .is_account_revoked("https://chat.example.com", "host-1", "user-a")
+                .unwrap());
+
+            // Per-account revocation is scoped by (server_url, host_id, user_id)
+            store
+                .mark_account_revoked("https://chat.example.com/", "host-1", Some("user-a"))
+                .unwrap();
+            assert!(store
+                .is_account_revoked("https://chat.example.com", "host-1", "user-a")
+                .unwrap());
+            assert!(!store
+                .is_account_revoked("https://chat.example.com", "host-1", "user-b")
+                .unwrap());
+            assert!(!store
+                .is_account_revoked("https://chat.example.com", "host-2", "user-a")
+                .unwrap());
+            assert!(!store
+                .is_account_revoked("https://other.example.com", "host-1", "user-a")
+                .unwrap());
+
+            // Host-wide revocation (`*`) blocks any user on that host until cleared
+            store
+                .mark_account_revoked("https://chat.example.com", "host-2", None)
+                .unwrap();
+            assert!(store
+                .is_account_revoked("https://chat.example.com", "host-2", "user-b")
+                .unwrap());
+        }
+
+        // Reopening store preserves revocation markers across restart; clearing grant_cache does not clear them
+        let store2 = HostStore::open(dir.path()).unwrap();
+        store2.clear_grant_cache().unwrap();
+        assert!(store2
+            .is_account_revoked("https://chat.example.com", "host-1", "user-a")
+            .unwrap());
+        assert!(store2
+            .is_account_revoked("https://chat.example.com", "host-2", "user-b")
+            .unwrap());
+
+        // Clearing specific user clears that user (and `*`), leaving other revoked users intact
+        store2
+            .clear_account_revoked("https://chat.example.com", "host-2", Some("user-b"))
+            .unwrap();
+        assert!(!store2
+            .is_account_revoked("https://chat.example.com", "host-2", "user-b")
+            .unwrap());
+        assert!(store2
+            .is_account_revoked("https://chat.example.com", "host-1", "user-a")
+            .unwrap());
+
+        store2
+            .clear_account_revoked("https://chat.example.com", "host-1", Some("user-a"))
+            .unwrap();
+        assert!(!store2
+            .is_account_revoked("https://chat.example.com", "host-1", "user-a")
+            .unwrap());
     }
 }

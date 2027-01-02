@@ -23,6 +23,7 @@ use std::fs;
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,16 +45,19 @@ pub enum SidecarDispatchError {
     AlreadyDispatched,
     TimeoutAfterHandedOff,
     BridgeStopped,
+    Canceled,
 }
 
 struct InFlightJob {
     task_id: String,
     native_session_id: String,
-    handed_to_sidecar: bool,
+    handed_to_sidecar: Arc<AtomicBool>,
+    canceled: Arc<AtomicBool>,
     tx: Option<oneshot::Sender<SidecarJobResult>>,
 }
 
 struct BridgeState {
+    generation: u64,
     port: Option<u16>,
     secret: Option<String>,
     last_seen: Option<Instant>,
@@ -70,6 +74,7 @@ struct BridgeState {
 impl Default for BridgeState {
     fn default() -> Self {
         Self {
+            generation: 0,
             port: None,
             secret: None,
             last_seen: None,
@@ -110,9 +115,13 @@ impl AntigravitySidecarBridge {
 
     pub async fn ensure_started(&self) -> Result<u16, String> {
         let _guard = self.start_lock.lock().await;
-        if let Some(port) = self.state.lock().unwrap().port {
-            return Ok(port);
-        }
+        let pre_gen = {
+            let st = self.state.lock().unwrap();
+            if let Some(port) = st.port {
+                return Ok(port);
+            }
+            st.generation
+        };
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -122,20 +131,35 @@ impl AntigravitySidecarBridge {
             .map_err(|e| e.to_string())?
             .port();
 
+        if self.state.lock().unwrap().generation != pre_gen {
+            return Err("Antigravity Sidecar 桥接启动期间已停止".into());
+        }
+
         let mut secret_bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut secret_bytes);
         let secret = hex::encode(secret_bytes);
 
         write_bridge_descriptor(&self.config_path(), port, &secret)?;
 
-        {
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (my_gen, old_stop_tx) = {
             let mut st = self.state.lock().unwrap();
+            if st.generation != pre_gen {
+                if st.port.is_none() {
+                    let _ = fs::remove_file(self.config_path());
+                }
+                return Err("Antigravity Sidecar 桥接启动期间已停止".into());
+            }
+            st.generation = st.generation.wrapping_add(1);
+            let my_gen = st.generation;
             st.port = Some(port);
             st.secret = Some(secret.clone());
+            let old = self.stop_tx.lock().unwrap().replace(stop_tx);
+            (my_gen, old)
+        };
+        if let Some(old_tx) = old_stop_tx {
+            let _ = old_tx.send(true);
         }
-
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-        *self.stop_tx.lock().unwrap() = Some(stop_tx);
 
         let state = self.state.clone();
         let job_notify = self.job_notify.clone();
@@ -157,7 +181,7 @@ impl AntigravitySidecarBridge {
                                 let notify = job_notify.clone();
                                 let expected_secret = secret.clone();
                                 tokio::spawn(async move {
-                                    handle_connection(stream, port, expected_secret, st, notify).await;
+                                    handle_connection(stream, port, expected_secret, my_gen, st, notify).await;
                                 });
                             }
                             Err(_) => {
@@ -168,28 +192,80 @@ impl AntigravitySidecarBridge {
                 }
             }
             let mut st = state.lock().unwrap();
-            st.port = None;
-            st.secret = None;
-            st.pending_queue.clear();
-            st.inflight.clear();
+            if st.generation == my_gen {
+                st.port = None;
+                st.secret = None;
+                st.last_seen = None;
+                st.last_seen_at = None;
+                st.sidecar_version = None;
+                st.agentapi_available = false;
+                st.agentapi_mode = None;
+                st.agentapi_error = None;
+                st.pending_queue.clear();
+                st.inflight.clear();
+            }
         });
 
         Ok(port)
     }
 
     pub fn stop(&self) {
-        if let Some(tx) = self.stop_tx.lock().unwrap().take() {
-            let _ = tx.send(true);
-        }
-        {
+        let old_stop_tx = {
             let mut st = self.state.lock().unwrap();
+            st.generation = st.generation.wrapping_add(1);
             st.port = None;
             st.secret = None;
             st.last_seen = None;
+            st.last_seen_at = None;
+            st.sidecar_version = None;
+            st.agentapi_available = false;
+            st.agentapi_mode = None;
+            st.agentapi_error = None;
             st.pending_queue.clear();
             st.inflight.clear();
+            let tx = self.stop_tx.lock().unwrap().take();
+            let _ = fs::remove_file(self.config_path());
+            tx
+        };
+        if let Some(tx) = old_stop_tx {
+            let _ = tx.send(true);
         }
-        let _ = fs::remove_file(self.config_path());
+        self.job_notify.notify_waiters();
+    }
+
+    /// Cancels a queued Antigravity job if Sidecar has not polled it yet.
+    /// Returns `true` when removed pre-handoff, `false` if already handed off, settled, or absent.
+    pub fn cancel_pending_job(&self, operation_id: &str) -> bool {
+        let removed_entry = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(entry) = st.inflight.get(operation_id) {
+                if entry.handed_to_sidecar.load(Ordering::SeqCst) {
+                    return false;
+                }
+                entry.canceled.store(true, Ordering::SeqCst);
+            } else {
+                let in_queue = st
+                    .pending_queue
+                    .iter()
+                    .any(|j| j.operation_id == operation_id);
+                if !in_queue {
+                    return false;
+                }
+            }
+            st.pending_queue.retain(|j| j.operation_id != operation_id);
+            st.inflight.remove(operation_id)
+        };
+        drop(removed_entry);
+        true
+    }
+
+    /// Reports whether the given operation has been handed off to Sidecar or already settled.
+    pub fn is_handed_off(&self, operation_id: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.inflight
+            .get(operation_id)
+            .is_some_and(|e| e.handed_to_sidecar.load(Ordering::SeqCst))
+            || st.settled_results.contains_key(operation_id)
     }
 
     pub fn runtime_snapshot(&self) -> SidecarRuntimeSnapshot {
@@ -217,7 +293,9 @@ impl AntigravitySidecarBridge {
     pub async fn dispatch_job(&self, job: SidecarJob) -> Result<SidecarJobResult, SidecarDispatchError> {
         let op_id = job.operation_id.clone();
         let (tx, rx) = oneshot::channel();
-        {
+        let handed_flag = Arc::new(AtomicBool::new(false));
+        let canceled_flag = Arc::new(AtomicBool::new(false));
+        let dispatch_gen = {
             let mut st = self.state.lock().unwrap();
             if st.port.is_none() {
                 return Err(SidecarDispatchError::BridgeStopped);
@@ -251,25 +329,37 @@ impl AntigravitySidecarBridge {
                 InFlightJob {
                     task_id: job.task_id.clone(),
                     native_session_id: job.native_session_id.clone(),
-                    handed_to_sidecar: false,
+                    handed_to_sidecar: handed_flag.clone(),
+                    canceled: canceled_flag.clone(),
                     tx: Some(tx),
                 },
             );
             st.pending_queue.push_back(job);
-        }
+            st.generation
+        };
         self.job_notify.notify_one();
 
         match tokio::time::timeout(DISPATCH_WAIT_TIMEOUT, rx).await {
             Ok(Ok(res)) => Ok(res),
             Ok(Err(_)) | Err(_) => {
-                let handed_off = {
+                let (handed_off, canceled, bridge_stopped) = {
                     let mut st = self.state.lock().unwrap();
-                    st.pending_queue.retain(|j| j.operation_id != op_id);
-                    let entry = st.inflight.remove(&op_id);
-                    entry.is_some_and(|e| e.handed_to_sidecar)
+                    if st.generation == dispatch_gen {
+                        st.pending_queue.retain(|j| j.operation_id != op_id);
+                        st.inflight.remove(&op_id);
+                    }
+                    (
+                        handed_flag.load(Ordering::SeqCst),
+                        canceled_flag.load(Ordering::SeqCst),
+                        st.port.is_none() || st.generation != dispatch_gen,
+                    )
                 };
                 if handed_off {
                     Err(SidecarDispatchError::TimeoutAfterHandedOff)
+                } else if canceled {
+                    Err(SidecarDispatchError::Canceled)
+                } else if bridge_stopped {
+                    Err(SidecarDispatchError::BridgeStopped)
                 } else {
                     Err(SidecarDispatchError::NotConnected)
                 }
@@ -507,6 +597,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     port: u16,
     expected_secret: String,
+    my_gen: u64,
     state: Arc<Mutex<BridgeState>>,
     job_notify: Arc<Notify>,
 ) {
@@ -536,14 +627,23 @@ async fn handle_connection(
                 write_json_response(&mut stream, 403, json!({ "error": "unknown sidecar_id" })).await;
                 return;
             }
-            {
+            let current = {
                 let mut st = state.lock().unwrap();
-                st.last_seen = Some(Instant::now());
-                st.last_seen_at = Some(Utc::now().to_rfc3339());
-                st.sidecar_version = hb.sidecar_version.map(|s| s.chars().take(32).collect());
-                st.agentapi_available = hb.agentapi_available;
-                st.agentapi_mode = hb.agentapi_mode.map(|s| s.chars().take(64).collect());
-                st.agentapi_error = hb.agentapi_error.map(|s| s.chars().take(64).collect());
+                if st.generation != my_gen {
+                    false
+                } else {
+                    st.last_seen = Some(Instant::now());
+                    st.last_seen_at = Some(Utc::now().to_rfc3339());
+                    st.sidecar_version = hb.sidecar_version.map(|s| s.chars().take(32).collect());
+                    st.agentapi_available = hb.agentapi_available;
+                    st.agentapi_mode = hb.agentapi_mode.map(|s| s.chars().take(64).collect());
+                    st.agentapi_error = hb.agentapi_error.map(|s| s.chars().take(64).collect());
+                    true
+                }
+            };
+            if !current {
+                write_json_response(&mut stream, 409, json!({ "error": "stale bridge generation" })).await;
+                return;
             }
             write_json_response(&mut stream, 200, json!({ "ok": true })).await;
         }
@@ -556,38 +656,60 @@ async fn handle_connection(
                 write_json_response(&mut stream, 403, json!({ "error": "unknown sidecar_id" })).await;
                 return;
             }
-            let immediate = {
+            let immediate: Result<Option<SidecarJob>, ()> = {
                 let mut st = state.lock().unwrap();
-                st.last_seen = Some(Instant::now());
-                st.last_seen_at = Some(Utc::now().to_rfc3339());
-                if let Some(v) = poll.sidecar_version {
-                    st.sidecar_version = Some(v.chars().take(32).collect());
+                if st.generation != my_gen {
+                    Err(())
+                } else {
+                    st.last_seen = Some(Instant::now());
+                    st.last_seen_at = Some(Utc::now().to_rfc3339());
+                    if let Some(v) = poll.sidecar_version {
+                        st.sidecar_version = Some(v.chars().take(32).collect());
+                    }
+                    if let Some(avail) = poll.agentapi_available {
+                        st.agentapi_available = avail;
+                    }
+                    if poll.agentapi_mode.is_some() {
+                        st.agentapi_mode = poll.agentapi_mode.map(|s| s.chars().take(64).collect());
+                    }
+                    if poll.agentapi_error.is_some() || poll.agentapi_available == Some(true) {
+                        st.agentapi_error = poll.agentapi_error.map(|s| s.chars().take(64).collect());
+                    }
+                    Ok(pop_next_job(&mut st))
                 }
-                if let Some(avail) = poll.agentapi_available {
-                    st.agentapi_available = avail;
-                }
-                if poll.agentapi_mode.is_some() {
-                    st.agentapi_mode = poll.agentapi_mode.map(|s| s.chars().take(64).collect());
-                }
-                if poll.agentapi_error.is_some() || poll.agentapi_available == Some(true) {
-                    st.agentapi_error = poll.agentapi_error.map(|s| s.chars().take(64).collect());
-                }
-                pop_next_job(&mut st)
             };
-            if let Some(job) = immediate {
-                write_json_response(&mut stream, 200, json!({ "ok": true, "job": job })).await;
-                return;
+            match immediate {
+                Err(()) => {
+                    write_json_response(&mut stream, 409, json!({ "error": "stale bridge generation" })).await;
+                    return;
+                }
+                Ok(Some(job)) => {
+                    write_json_response(&mut stream, 200, json!({ "ok": true, "job": job })).await;
+                    return;
+                }
+                Ok(None) => {}
             }
 
             let notified = job_notify.notified();
             let _ = tokio::time::timeout(POLL_WAIT_TIMEOUT, notified).await;
-            let job = {
+            let job: Result<Option<SidecarJob>, ()> = {
                 let mut st = state.lock().unwrap();
-                st.last_seen = Some(Instant::now());
-                st.last_seen_at = Some(Utc::now().to_rfc3339());
-                pop_next_job(&mut st)
+                if st.generation != my_gen {
+                    Err(())
+                } else {
+                    st.last_seen = Some(Instant::now());
+                    st.last_seen_at = Some(Utc::now().to_rfc3339());
+                    Ok(pop_next_job(&mut st))
+                }
             };
-            write_json_response(&mut stream, 200, json!({ "ok": true, "job": job })).await;
+            match job {
+                Err(()) => {
+                    write_json_response(&mut stream, 409, json!({ "error": "stale bridge generation" })).await;
+                }
+                Ok(job) => {
+                    write_json_response(&mut stream, 200, json!({ "ok": true, "job": job })).await;
+                }
+            }
         }
         "/sidecar/result" => {
             let Ok(res) = serde_json::from_slice::<SidecarJobResult>(&req.body) else {
@@ -600,37 +722,41 @@ async fn handle_connection(
             }
             let outcome = {
                 let mut st = state.lock().unwrap();
-                st.last_seen = Some(Instant::now());
-                st.last_seen_at = Some(Utc::now().to_rfc3339());
-                if let Some(prev) = st.settled_results.get(&res.operation_id) {
-                    if prev.task_id == res.task_id
-                        && prev.native_session_id == res.native_session_id
-                        && prev.status == res.status
-                    {
-                        Ok(true)
-                    } else {
-                        Err((409, "conflicting duplicate result"))
-                    }
-                } else if let Some(entry) = st.inflight.remove(&res.operation_id) {
-                    if entry.task_id != res.task_id
-                        || entry.native_session_id != res.native_session_id
-                    {
-                        st.inflight.insert(res.operation_id.clone(), entry);
-                        Err((409, "result binding mismatch"))
-                    } else {
-                        if st.settled_results.len() >= 256 {
-                            if let Some(old_k) = st.settled_results.keys().next().cloned() {
-                                st.settled_results.remove(&old_k);
-                            }
-                        }
-                        st.settled_results.insert(res.operation_id.clone(), res.clone());
-                        if let Some(tx) = entry.tx {
-                            let _ = tx.send(res);
-                        }
-                        Ok(false)
-                    }
+                if st.generation != my_gen {
+                    Err((409, "stale bridge generation"))
                 } else {
-                    Err((404, "unknown operation_id"))
+                    st.last_seen = Some(Instant::now());
+                    st.last_seen_at = Some(Utc::now().to_rfc3339());
+                    if let Some(prev) = st.settled_results.get(&res.operation_id) {
+                        if prev.task_id == res.task_id
+                            && prev.native_session_id == res.native_session_id
+                            && prev.status == res.status
+                        {
+                            Ok(true)
+                        } else {
+                            Err((409, "conflicting duplicate result"))
+                        }
+                    } else if let Some(entry) = st.inflight.remove(&res.operation_id) {
+                        if entry.task_id != res.task_id
+                            || entry.native_session_id != res.native_session_id
+                        {
+                            st.inflight.insert(res.operation_id.clone(), entry);
+                            Err((409, "result binding mismatch"))
+                        } else {
+                            if st.settled_results.len() >= 256 {
+                                if let Some(old_k) = st.settled_results.keys().next().cloned() {
+                                    st.settled_results.remove(&old_k);
+                                }
+                            }
+                            st.settled_results.insert(res.operation_id.clone(), res.clone());
+                            if let Some(tx) = entry.tx {
+                                let _ = tx.send(res);
+                            }
+                            Ok(false)
+                        }
+                    } else {
+                        Err((404, "unknown operation_id"))
+                    }
                 }
             };
             match outcome {
@@ -650,9 +776,8 @@ async fn handle_connection(
 
 fn pop_next_job(st: &mut BridgeState) -> Option<SidecarJob> {
     while let Some(job) = st.pending_queue.pop_front() {
-        if let Some(entry) = st.inflight.get_mut(&job.operation_id) {
-            if !entry.handed_to_sidecar {
-                entry.handed_to_sidecar = true;
+        if let Some(entry) = st.inflight.get(&job.operation_id) {
+            if !entry.handed_to_sidecar.swap(true, Ordering::SeqCst) {
                 return Some(job);
             }
         }
@@ -817,5 +942,335 @@ mod tests {
 
         bridge.stop();
         assert!(!bridge.config_path().exists());
+    }
+
+    fn make_test_job(op_id: &str) -> SidecarJob {
+        SidecarJob {
+            job_id: op_id.into(),
+            task_id: format!("task-{op_id}"),
+            operation_id: op_id.into(),
+            kind: "append".into(),
+            native_session_id: "conv-test".into(),
+            expected_native_project_id: Some("ag-proj-1".into()),
+            expected_work_dir: Some("/repo/chat".into()),
+            ambiguous_work_dir: false,
+            authorized_project_ids: vec!["ag-proj-1".into()],
+            instruction: "hello".into(),
+            attachments: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_restart_fences_stale_listener_and_post_notified_poll() {
+        let dir = tempdir().unwrap();
+        let bridge = Arc::new(AntigravitySidecarBridge::new(dir.path().to_path_buf()));
+
+        // Start generation 1 and connect Sidecar.
+        let port1 = bridge.ensure_started().await.unwrap();
+        let desc1: Value =
+            serde_json::from_str(&fs::read_to_string(bridge.config_path()).unwrap()).unwrap();
+        let secret1 = desc1["secret"].as_str().unwrap().to_string();
+        assert_eq!(bridge.state.lock().unwrap().generation, 1);
+
+        let client = crate::http_client_for_url(&format!("http://127.0.0.1:{port1}/sidecar/heartbeat"));
+        let hb1 = client
+            .post(format!("http://127.0.0.1:{port1}/sidecar/heartbeat"))
+            .bearer_auth(&secret1)
+            .json(&json!({ "sidecar_id": SIDECAR_ID, "agentapi_available": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb1.status().as_u16(), 200);
+
+        // Start a real parked /sidecar/poll on gen 1 (woken by stop()) AND a controlled
+        // gen-1 handle_connection parked on its own Notify so we deterministically exercise
+        // the post-`notified` second state.lock() AFTER gen 2 is active with queued work.
+        let client_poll1 = client.clone();
+        let secret1_poll = secret1.clone();
+        let real_poll1_fut = tokio::spawn(async move {
+            client_poll1
+                .post(format!("http://127.0.0.1:{port1}/sidecar/poll"))
+                .bearer_auth(&secret1_poll)
+                .json(&json!({ "sidecar_id": SIDECAR_ID }))
+                .send()
+                .await
+                .unwrap()
+        });
+
+        let stale_notify = Arc::new(Notify::new());
+        let test_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let test_port = test_listener.local_addr().unwrap().port();
+        let stale_state = bridge.state.clone();
+        let stale_notify_srv = stale_notify.clone();
+        let secret1_srv = secret1.clone();
+        let stale_conn_fut = tokio::spawn(async move {
+            let (stream, _) = test_listener.accept().await.unwrap();
+            handle_connection(stream, test_port, secret1_srv, 1, stale_state, stale_notify_srv).await;
+        });
+
+        let stale_poll_client = crate::http_client_for_url(&format!("http://127.0.0.1:{test_port}/sidecar/poll"));
+        let secret1_cli = secret1.clone();
+        let stale_poll_resp_fut = tokio::spawn(async move {
+            stale_poll_client
+                .post(format!("http://127.0.0.1:{test_port}/sidecar/poll"))
+                .bearer_auth(&secret1_cli)
+                .json(&json!({ "sidecar_id": SIDECAR_ID }))
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // Give both poll requests time to enter `notified().await`.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Fast restart: stop() -> immediately ensure_started() gen 2 (gen 1 listener exit
+        // runs asynchronously while gen 2 is already active).
+        bridge.stop();
+        let port2 = bridge.ensure_started().await.unwrap();
+        assert_ne!(port1, port2);
+        let desc2: Value =
+            serde_json::from_str(&fs::read_to_string(bridge.config_path()).unwrap()).unwrap();
+        let secret2 = desc2["secret"].as_str().unwrap().to_string();
+        assert_ne!(secret1, secret2);
+        assert_eq!(desc2["port"], json!(port2));
+        let gen2 = bridge.state.lock().unwrap().generation;
+        assert_eq!(gen2, 3);
+
+        // Parked real gen-1 poll must fail with 409.
+        let real_poll1_resp = real_poll1_fut.await.unwrap();
+        assert_eq!(real_poll1_resp.status().as_u16(), 409);
+
+        // Connect gen 2 Sidecar and dispatch a job into gen 2.
+        let hb2 = client
+            .post(format!("http://127.0.0.1:{port2}/sidecar/heartbeat"))
+            .bearer_auth(&secret2)
+            .json(&json!({
+                "sidecar_id": SIDECAR_ID,
+                "sidecar_version": "2",
+                "agentapi_available": true,
+                "agentapi_mode": "direct"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb2.status().as_u16(), 200);
+
+        let b2 = bridge.clone();
+        let dispatch2_fut = tokio::spawn(async move {
+            b2.dispatch_job(make_test_job("op-gen2")).await
+        });
+
+        for _ in 0..50 {
+            if bridge.state.lock().unwrap().inflight.contains_key("op-gen2") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bridge.state.lock().unwrap().inflight.contains_key("op-gen2"));
+
+        // Now wake the stale gen-1 /sidecar/poll so it hits the post-`notified` second
+        // state.lock() while gen 2 has `pending_queue`, `inflight`, and `last_seen`.
+        stale_notify.notify_one();
+        let stale_poll_resp = stale_poll_resp_fut.await.unwrap();
+        assert_eq!(stale_poll_resp.status().as_u16(), 409);
+        stale_conn_fut.await.unwrap();
+
+        // Also verify stale gen-1 /sidecar/heartbeat and /sidecar/result return 409
+        // without mutating gen-2 state.
+        let hb_l_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let hb_port = hb_l_port.local_addr().unwrap().port();
+        let hb_state = bridge.state.clone();
+        let hb_notify = bridge.job_notify.clone();
+        let s1_hb = secret1.clone();
+        tokio::spawn(async move {
+            let (stream, _) = hb_l_port.accept().await.unwrap();
+            handle_connection(stream, hb_port, s1_hb, 1, hb_state, hb_notify).await;
+        });
+        let stale_hb = client
+            .post(format!("http://127.0.0.1:{hb_port}/sidecar/heartbeat"))
+            .bearer_auth(&secret1)
+            .json(&json!({ "sidecar_id": SIDECAR_ID, "agentapi_available": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_hb.status().as_u16(), 409);
+
+        let res_l_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let res_port = res_l_port.local_addr().unwrap().port();
+        let res_state = bridge.state.clone();
+        let res_notify = bridge.job_notify.clone();
+        let s1_res = secret1.clone();
+        tokio::spawn(async move {
+            let (stream, _) = res_l_port.accept().await.unwrap();
+            handle_connection(stream, res_port, s1_res, 1, res_state, res_notify).await;
+        });
+        let stale_res = client
+            .post(format!("http://127.0.0.1:{res_port}/sidecar/result"))
+            .bearer_auth(&secret1)
+            .json(&json!({
+                "job_id": "op-gen2",
+                "task_id": "task-op-gen2",
+                "operation_id": "op-gen2",
+                "native_session_id": "conv-test",
+                "status": "dispatched"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_res.status().as_u16(), 409);
+
+        // Let any async gen-1 listener exit settle, then confirm gen 2 is completely intact.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        {
+            let st = bridge.state.lock().unwrap();
+            assert_eq!(st.generation, gen2);
+            assert_eq!(st.port, Some(port2));
+            assert_eq!(st.secret.as_deref(), Some(secret2.as_str()));
+            assert!(st.last_seen.is_some());
+            assert!(st.agentapi_available);
+            assert_eq!(st.pending_queue.len(), 1);
+            assert!(st.inflight.contains_key("op-gen2"));
+        }
+        assert!(bridge.config_path().exists());
+
+        // Gen 2 Sidecar can still poll and settle `op-gen2`.
+        let poll2: Value = client
+            .post(format!("http://127.0.0.1:{port2}/sidecar/poll"))
+            .bearer_auth(&secret2)
+            .json(&json!({ "sidecar_id": SIDECAR_ID }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(poll2["job"]["operation_id"], "op-gen2");
+
+        let r2 = client
+            .post(format!("http://127.0.0.1:{port2}/sidecar/result"))
+            .bearer_auth(&secret2)
+            .json(&json!({
+                "job_id": "op-gen2",
+                "task_id": "task-op-gen2",
+                "operation_id": "op-gen2",
+                "native_session_id": "conv-test",
+                "status": "dispatched"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status().as_u16(), 200);
+        assert!(dispatch2_fut.await.unwrap().is_ok());
+
+        bridge.stop();
+    }
+
+    #[tokio::test]
+    async fn stop_mid_ensure_started_leaves_bridge_stopped() {
+        let dir = tempdir().unwrap();
+        let bridge = Arc::new(AntigravitySidecarBridge::new(dir.path().to_path_buf()));
+
+        for _ in 0..10 {
+            let b = bridge.clone();
+            let start_fut = tokio::spawn(async move { b.ensure_started().await });
+            tokio::task::yield_now().await;
+            bridge.stop();
+            let _ = start_fut.await.unwrap();
+            let st = bridge.state.lock().unwrap();
+            assert!(st.port.is_none(), "bridge port must remain None after stop()");
+            assert!(st.secret.is_none());
+            drop(st);
+            assert!(!bridge.config_path().exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_job_and_is_handed_off_distinguish_pre_and_post_poll() {
+        let dir = tempdir().unwrap();
+        let bridge = Arc::new(AntigravitySidecarBridge::new(dir.path().to_path_buf()));
+        let port = bridge.ensure_started().await.unwrap();
+        let desc: Value =
+            serde_json::from_str(&fs::read_to_string(bridge.config_path()).unwrap()).unwrap();
+        let secret = desc["secret"].as_str().unwrap().to_string();
+
+        let client = crate::http_client_for_url(&format!("http://127.0.0.1:{port}/sidecar/heartbeat"));
+        let hb = client
+            .post(format!("http://127.0.0.1:{port}/sidecar/heartbeat"))
+            .bearer_auth(&secret)
+            .json(&json!({ "sidecar_id": SIDECAR_ID, "agentapi_available": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hb.status().as_u16(), 200);
+
+        // 1. Pre-poll job can be canceled via cancel_pending_job while bridge stays active
+        // on the same generation, returning SidecarDispatchError::Canceled.
+        let gen_before = bridge.state.lock().unwrap().generation;
+        let b1 = bridge.clone();
+        let fut1 = tokio::spawn(async move { b1.dispatch_job(make_test_job("op-pre-cancel")).await });
+        for _ in 0..50 {
+            if bridge.state.lock().unwrap().inflight.contains_key("op-pre-cancel") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!bridge.is_handed_off("op-pre-cancel"));
+        assert!(bridge.cancel_pending_job("op-pre-cancel"));
+        assert!(!bridge.cancel_pending_job("op-pre-cancel"));
+        assert!(!bridge.is_handed_off("op-pre-cancel"));
+        assert!(matches!(
+            fut1.await.unwrap(),
+            Err(SidecarDispatchError::Canceled)
+        ));
+        {
+            let st = bridge.state.lock().unwrap();
+            assert_eq!(st.generation, gen_before);
+            assert_eq!(st.port, Some(port));
+        }
+
+        // 2. Post-poll job cannot be canceled; stop() yields TimeoutAfterHandedOff.
+        let b2 = bridge.clone();
+        let fut2 = tokio::spawn(async move { b2.dispatch_job(make_test_job("op-handed")).await });
+        for _ in 0..50 {
+            if bridge.state.lock().unwrap().inflight.contains_key("op-handed") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let poll_resp: Value = client
+            .post(format!("http://127.0.0.1:{port}/sidecar/poll"))
+            .bearer_auth(&secret)
+            .json(&json!({ "sidecar_id": SIDECAR_ID }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(poll_resp["job"]["operation_id"], "op-handed");
+        assert!(bridge.is_handed_off("op-handed"));
+        assert!(!bridge.cancel_pending_job("op-handed"));
+
+        // 3. Another pre-poll job stopped via bridge.stop() yields BridgeStopped,
+        // while the already-polled `op-handed` yields TimeoutAfterHandedOff even though
+        // stop() cleared `st.inflight`.
+        let b3 = bridge.clone();
+        let fut3 = tokio::spawn(async move { b3.dispatch_job(make_test_job("op-pre-stop")).await });
+        for _ in 0..50 {
+            if bridge.state.lock().unwrap().inflight.contains_key("op-pre-stop") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        bridge.stop();
+
+        assert!(matches!(
+            fut2.await.unwrap(),
+            Err(SidecarDispatchError::TimeoutAfterHandedOff)
+        ));
+        assert!(matches!(
+            fut3.await.unwrap(),
+            Err(SidecarDispatchError::BridgeStopped)
+        ));
     }
 }

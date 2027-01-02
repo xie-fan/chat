@@ -2414,3 +2414,312 @@ async function notify(harness, kind, payload, event = "") {
     assert_eq!(unmanaged_res[0].status, "error");
     assert_eq!(std::fs::read_to_string(&helper).unwrap(), "// user custom helper\n");
 }
+
+#[tokio::test]
+async fn local_mcp_set_account_rejects_stale_a_after_b_or_clear_post_acp() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalMcp::new(dir.path().join("local-mcp.json")).unwrap();
+    let user_a = Uuid::new_v4();
+    let user_b = Uuid::new_v4();
+    let acc_a = Account {
+        server_url: "http://127.0.0.1:18090".into(),
+        user_id: user_a,
+    };
+    let acc_b = Account {
+        server_url: "http://127.0.0.1:18090".into(),
+        user_id: user_b,
+    };
+    let service = McpService(Ok(state.clone()));
+
+    // 1. Slow set_account(A) paused in ACP sync while set_account(B) completes -> A must be rejected.
+    let (acp_a_entered_tx, acp_a_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (acp_a_release_tx, acp_a_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let svc_a = &service;
+    let acc_a_clone = acc_a.clone();
+    let task_a = tokio::spawn({
+        let service = McpService(Ok(state.clone()));
+        async move {
+            set_account_with_acp_sync(
+                &service,
+                acc_a_clone,
+                |_url_ok, _srv, _uid| async move {
+                    let _ = acp_a_entered_tx.send(());
+                    let _ = acp_a_release_rx.await;
+                },
+                |_, _| None,
+            )
+            .await
+        }
+    });
+    acp_a_entered_rx.await.unwrap();
+
+    // Switch to B concurrently while A is awaiting ACP sync.
+    let view_b = set_account_with_acp_sync(
+        svc_a,
+        acc_b.clone(),
+        |_url_ok, _srv, _uid| async {},
+        |_, _| None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(view_b["account"]["user_id"], json!(user_b));
+
+    let _ = acp_a_release_tx.send(());
+    let res_a = task_a.await.unwrap();
+    assert_eq!(res_a.unwrap_err(), "当前账号已切换");
+    assert_eq!(
+        state.inner.lock().unwrap().active.as_ref().map(|a| a.user_id),
+        Some(user_b)
+    );
+
+    // 2. Slow set_account(A) paused in ACP sync while clear_account runs -> A must be rejected & active remains None.
+    let (acp_a2_entered_tx, acp_a2_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (acp_a2_release_tx, acp_a2_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let task_a2 = tokio::spawn({
+        let service = McpService(Ok(state.clone()));
+        let acc_a_clone = acc_a.clone();
+        async move {
+            set_account_with_acp_sync(
+                &service,
+                acc_a_clone,
+                |_url_ok, _srv, _uid| async move {
+                    let _ = acp_a2_entered_tx.send(());
+                    let _ = acp_a2_release_rx.await;
+                },
+                |_, _| None,
+            )
+            .await
+        }
+    });
+    acp_a2_entered_rx.await.unwrap();
+    clear_account(&service).unwrap();
+    let _ = acp_a2_release_tx.send(());
+    let res_a2 = task_a2.await.unwrap();
+    assert_eq!(res_a2.unwrap_err(), "当前账号已切换");
+    assert!(state.inner.lock().unwrap().active.is_none());
+}
+
+#[tokio::test]
+async fn local_mcp_set_account_rejects_stale_a_after_b_or_clear_post_whoami() {
+    use axum::routing::get;
+
+    let entered_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>> = Default::default();
+    let release_rx: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<StatusCode>>>> =
+        Default::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = format!("http://{}", listener.local_addr().unwrap());
+
+    let entered_srv = entered_tx.clone();
+    let release_srv = release_rx.clone();
+    let api = Router::new().route(
+        "/v1/harness/client/whoami",
+        get(move |headers: HeaderMap| {
+            let entered_srv = entered_srv.clone();
+            let release_srv = release_srv.clone();
+            async move {
+                if headers["authorization"] == "Bearer ch_harn_slow_a" {
+                    if let Some(tx) = entered_srv.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release_srv.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let code = rx.await.unwrap_or(StatusCode::OK);
+                        return (code, Json(json!({})));
+                    }
+                }
+                (StatusCode::OK, Json(json!({})))
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalMcp::new(dir.path().join("local-mcp.json")).unwrap();
+    let user_a = Uuid::new_v4();
+    let user_b = Uuid::new_v4();
+    let machine_a = Uuid::new_v4();
+    let acc_a = Account {
+        server_url: remote.clone(),
+        user_id: user_a,
+    };
+    let acc_b = Account {
+        server_url: remote.clone(),
+        user_id: user_b,
+    };
+    {
+        let mut rt = state.inner.lock().unwrap();
+        rt.config.bindings.insert(
+            acc_a.key(),
+            AccountMachineBinding {
+                enabled: true,
+                machine_id: machine_a,
+                machine_name: "PC-A".into(),
+                machine_token: "ch_harn_slow_a".into(),
+                auto_present_on_focus: true,
+                auto_away_on_lock: true,
+                host_id: None,
+            },
+        );
+    }
+    let service = McpService(Ok(state.clone()));
+
+    // 1. Slow whoami(A) returning 401 after set_account(B) -> must fail with 当前账号已切换 and keep A's binding + B active.
+    let (e_tx, e_rx) = tokio::sync::oneshot::channel();
+    let (r_tx, r_rx) = tokio::sync::oneshot::channel();
+    *entered_tx.lock().unwrap() = Some(e_tx);
+    *release_rx.lock().unwrap() = Some(r_rx);
+    let task_a = tokio::spawn({
+        let service = McpService(Ok(state.clone()));
+        let acc_a = acc_a.clone();
+        async move {
+            set_account_with_acp_sync(&service, acc_a, |_, _, _| async {}, |_, _| None).await
+        }
+    });
+    e_rx.await.unwrap();
+
+    set_account_with_acp_sync(&service, acc_b.clone(), |_, _, _| async {}, |_, _| None)
+        .await
+        .unwrap();
+    let _ = r_tx.send(StatusCode::UNAUTHORIZED);
+    assert_eq!(task_a.await.unwrap().unwrap_err(), "当前账号已切换");
+    {
+        let rt = state.inner.lock().unwrap();
+        assert_eq!(rt.active.as_ref().map(|a| a.user_id), Some(user_b));
+        assert!(rt.config.bindings.contains_key(&acc_a.key()));
+    }
+
+    // 2. Slow whoami(A) returning after clear_account -> must fail with 当前账号已切换 and keep active = None.
+    let (e_tx, e_rx) = tokio::sync::oneshot::channel();
+    let (r_tx, r_rx) = tokio::sync::oneshot::channel();
+    *entered_tx.lock().unwrap() = Some(e_tx);
+    *release_rx.lock().unwrap() = Some(r_rx);
+    let task_a2 = tokio::spawn({
+        let service = McpService(Ok(state.clone()));
+        let acc_a = acc_a.clone();
+        async move {
+            set_account_with_acp_sync(&service, acc_a, |_, _, _| async {}, |_, _| None).await
+        }
+    });
+    e_rx.await.unwrap();
+
+    clear_account(&service).unwrap();
+    let _ = r_tx.send(StatusCode::OK);
+    assert_eq!(task_a2.await.unwrap().unwrap_err(), "当前账号已切换");
+    assert!(state.inner.lock().unwrap().active.is_none());
+
+    // 3. Binding generation bump during whoami(A) also rejects stale whoami without reverting host_id.
+    let new_host_id = Uuid::new_v4();
+    let (e_tx, e_rx) = tokio::sync::oneshot::channel();
+    let (r_tx, r_rx) = tokio::sync::oneshot::channel();
+    *entered_tx.lock().unwrap() = Some(e_tx);
+    *release_rx.lock().unwrap() = Some(r_rx);
+    let task_a3 = tokio::spawn({
+        let service = McpService(Ok(state.clone()));
+        let acc_a = acc_a.clone();
+        async move {
+            set_account_with_acp_sync(&service, acc_a, |_, _, _| async {}, |_, _| None).await
+        }
+    });
+    e_rx.await.unwrap();
+
+    service
+        .set_binding_host_id(&acc_a, machine_a, Some(new_host_id))
+        .unwrap();
+    let _ = r_tx.send(StatusCode::UNAUTHORIZED);
+    assert_eq!(task_a3.await.unwrap().unwrap_err(), "当前账号已切换");
+    assert_eq!(
+        state
+            .inner
+            .lock()
+            .unwrap()
+            .config
+            .bindings
+            .get(&acc_a.key())
+            .and_then(|b| b.host_id),
+        Some(new_host_id)
+    );
+}
+
+#[tokio::test]
+async fn local_mcp_set_account_corrupted_config_syncs_acp_and_queries_paired_host_after_whoami() {
+    use axum::routing::get;
+
+    let user_a = Uuid::new_v4();
+    let acc_corrupted = Account {
+        server_url: "http://127.0.0.1:18091".into(),
+        user_id: user_a,
+    };
+    let corrupted_service = McpService(Err("local-mcp.json 损坏".into()));
+    let acp_synced = Arc::new(Mutex::new(None::<(bool, String, String)>));
+    let acp_synced_clone = acp_synced.clone();
+    let err = set_account_with_acp_sync(
+        &corrupted_service,
+        acc_corrupted,
+        move |url_ok, srv, uid| {
+            let acp_synced_clone = acp_synced_clone.clone();
+            async move {
+                *acp_synced_clone.lock().unwrap() = Some((url_ok, srv, uid));
+            }
+        },
+        |_, _| None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "local-mcp.json 损坏");
+    assert_eq!(
+        *acp_synced.lock().unwrap(),
+        Some((true, "http://127.0.0.1:18091".into(), user_a.to_string()))
+    );
+
+    // Verify paired_host_lookup runs AFTER whoami completes so mid-whoami pairing is observed.
+    let machine_id = Uuid::new_v4();
+    let host_id = Uuid::new_v4();
+    let paired_during_whoami = Arc::new(Mutex::new(None::<Uuid>));
+    let paired_srv = paired_during_whoami.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = format!("http://{}", listener.local_addr().unwrap());
+    let api = Router::new().route(
+        "/v1/harness/client/whoami",
+        get(move || {
+            let paired_srv = paired_srv.clone();
+            async move {
+                *paired_srv.lock().unwrap() = Some(host_id);
+                Json(json!({ "machine_id": machine_id, "host_id": host_id }))
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = LocalMcp::new(dir.path().join("local-mcp.json")).unwrap();
+    let acc = Account {
+        server_url: remote,
+        user_id: user_a,
+    };
+    {
+        let mut rt = state.inner.lock().unwrap();
+        rt.config.bindings.insert(
+            acc.key(),
+            AccountMachineBinding {
+                enabled: true,
+                machine_id,
+                machine_name: "PC".into(),
+                machine_token: "ch_harn_ok".into(),
+                auto_present_on_focus: true,
+                auto_away_on_lock: true,
+                host_id: None,
+            },
+        );
+    }
+    let service = McpService(Ok(state.clone()));
+    let paired_lookup_ref = paired_during_whoami.clone();
+    let view = set_account_with_acp_sync(
+        &service,
+        acc,
+        |_, _, _| async {},
+        move |_, _| Some(*paired_lookup_ref.lock().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(view["binding"]["host_id"], json!(host_id));
+}
