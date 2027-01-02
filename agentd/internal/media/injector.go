@@ -11,6 +11,11 @@ import (
 	"github.com/xie-fan/agent/ai"
 )
 
+const (
+	defaultMaxTurnImages     = 16
+	defaultMaxTurnImageBytes = 32 << 20 // 32 MiB cumulative budget per turn
+)
+
 var (
 	_ ai.Model          = (*injectedModel)(nil)
 	_ ai.StreamingModel = (*streamingInjectedModel)(nil)
@@ -59,12 +64,15 @@ type TurnMedia struct {
 	inputRefs     []ImageRef
 	loader        ImageLoader
 
-	mu             sync.Mutex
-	inputsLoaded   bool
-	loadedInputs   []LoadedImage
-	inputLoadNotes []string
-	toolImages     map[string]LoadedImage
-	toolBindings   []ToolImageBinding
+	mu                sync.Mutex
+	maxImages         int
+	maxImageBytes     int64
+	inputsLoaded      bool
+	loadedInputs      []LoadedImage
+	inputLoadNotes    []string
+	inputBudgetNotice string
+	toolImages        map[string]LoadedImage
+	toolBindings      []ToolImageBinding
 }
 
 // NewTurnMedia constructs per-turn ephemeral image state.
@@ -74,8 +82,27 @@ func NewTurnMedia(visionEnabled bool, turnUserText string, inputRefs []ImageRef,
 		turnUserText:  turnUserText,
 		inputRefs:     slices.Clone(inputRefs),
 		loader:        loader,
+		maxImages:     defaultMaxTurnImages,
+		maxImageBytes: defaultMaxTurnImageBytes,
 		toolImages:    make(map[string]LoadedImage),
 	}
+}
+
+// WithBudget overrides per-turn cumulative image count and byte limits.
+// Non-positive values leave the corresponding current limit unchanged.
+func (tm *TurnMedia) WithBudget(maxImages int, maxBytes int64) *TurnMedia {
+	if tm == nil {
+		return nil
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if maxImages > 0 {
+		tm.maxImages = maxImages
+	}
+	if maxBytes > 0 {
+		tm.maxImageBytes = maxBytes
+	}
+	return tm
 }
 
 // WithTurnMedia attaches TurnMedia to ctx for the active turn.
@@ -101,15 +128,40 @@ func (tm *TurnMedia) VisionEnabled() bool {
 }
 
 // AddToolImage caches an image fetched by a Chat tool during the current turn.
-func (tm *TurnMedia) AddToolImage(img LoadedImage) {
+// Returns false if the turn's cumulative image count or byte budget would be exceeded.
+func (tm *TurnMedia) AddToolImage(img LoadedImage) bool {
 	if tm == nil || !tm.visionEnabled || img.AttachmentID == "" || len(img.Data) == 0 {
-		return
+		return false
 	}
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
+
+	totalCount := len(tm.loadedInputs) + len(tm.toolImages)
+	var totalBytes int64
+	for _, in := range tm.loadedInputs {
+		totalBytes += int64(len(in.Data))
+	}
+	for _, existing := range tm.toolImages {
+		totalBytes += int64(len(existing.Data))
+	}
+
+	if old, exists := tm.toolImages[img.AttachmentID]; exists {
+		newBytes := totalBytes - int64(len(old.Data)) + int64(len(img.Data))
+		if totalCount > tm.maxImages || newBytes > tm.maxImageBytes {
+			return false
+		}
+	} else {
+		newCount := totalCount + 1
+		newBytes := totalBytes + int64(len(img.Data))
+		if newCount > tm.maxImages || newBytes > tm.maxImageBytes {
+			return false
+		}
+	}
+
 	copied := img
 	copied.Data = slices.Clone(img.Data)
 	tm.toolImages[img.AttachmentID] = copied
+	return true
 }
 
 // BindToolCall links a completed tool execution in the current turn to an image loaded in this turn.
@@ -140,11 +192,19 @@ func (tm *TurnMedia) Close() {
 	}
 	tm.loadedInputs = nil
 	tm.inputLoadNotes = nil
+	tm.inputBudgetNotice = ""
 	for k, img := range tm.toolImages {
 		clear(img.Data)
 		delete(tm.toolImages, k)
 	}
 	tm.toolBindings = nil
+}
+
+func budgetLimitNotice(maxImages int, maxBytes int64) string {
+	if maxBytes >= 1<<20 && maxBytes%(1<<20) == 0 {
+		return fmt.Sprintf("[本轮图片数量或累计体积已达上限（最多 %d 张 / %d MiB），超出部分未附带]", maxImages, maxBytes/(1<<20))
+	}
+	return fmt.Sprintf("[本轮图片数量或累计体积已达上限（最多 %d 张 / %d bytes），超出部分未附带]", maxImages, maxBytes)
 }
 
 func sanitizeLoadError(err error) string {
@@ -159,30 +219,39 @@ func sanitizeLoadError(err error) string {
 	return out
 }
 
-func (tm *TurnMedia) ensureInputImagesLoaded(ctx context.Context) ([]LoadedImage, []string, error) {
+func (tm *TurnMedia) ensureInputImagesLoaded(ctx context.Context) ([]LoadedImage, []string, bool, error) {
 	if !tm.visionEnabled || len(tm.inputRefs) == 0 || tm.loader == nil {
-		return nil, nil, nil
+		return nil, nil, false, nil
 	}
 	tm.mu.Lock()
 	if tm.inputsLoaded {
 		imgs := slices.Clone(tm.loadedInputs)
 		notes := slices.Clone(tm.inputLoadNotes)
+		budgetTrunc := tm.inputBudgetNotice != ""
 		tm.mu.Unlock()
-		return imgs, notes, nil
+		return imgs, notes, budgetTrunc, nil
 	}
 	refs := slices.Clone(tm.inputRefs)
+	maxImages := tm.maxImages
+	maxBytes := tm.maxImageBytes
 	tm.mu.Unlock()
 
 	var loaded []LoadedImage
 	var notes []string
+	var loadedBytes int64
+	budgetTruncated := false
 	for _, ref := range refs {
+		if len(loaded) >= maxImages {
+			budgetTruncated = true
+			break
+		}
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		img, err := tm.loader(ctx, ref)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, nil, ctx.Err()
+				return nil, nil, false, ctx.Err()
 			}
 			notes = append(notes, fmt.Sprintf("[图片加载失败: attachment_id=%s, file_name=%s, reason=%s]",
 				ref.AttachmentID, ref.FileName, sanitizeLoadError(err)))
@@ -191,19 +260,45 @@ func (tm *TurnMedia) ensureInputImagesLoaded(ctx context.Context) ([]LoadedImage
 		if len(img.Data) == 0 {
 			continue
 		}
+		if len(loaded)+1 > maxImages || loadedBytes+int64(len(img.Data)) > maxBytes {
+			budgetTruncated = true
+			continue
+		}
 		loaded = append(loaded, img)
+		loadedBytes += int64(len(img.Data))
 	}
 
 	tm.mu.Lock()
 	if !tm.inputsLoaded {
-		tm.loadedInputs = loaded
+		toolCount := len(tm.toolImages)
+		var toolBytes int64
+		for _, timg := range tm.toolImages {
+			toolBytes += int64(len(timg.Data))
+		}
+		kept := make([]LoadedImage, 0, len(loaded))
+		var keptBytes int64
+		for _, img := range loaded {
+			if len(kept)+toolCount+1 > tm.maxImages || keptBytes+toolBytes+int64(len(img.Data)) > tm.maxImageBytes {
+				budgetTruncated = true
+				continue
+			}
+			kept = append(kept, img)
+			keptBytes += int64(len(img.Data))
+		}
+		tm.loadedInputs = kept
+		if budgetTruncated {
+			notice := budgetLimitNotice(tm.maxImages, tm.maxImageBytes)
+			tm.inputBudgetNotice = notice
+			notes = append(notes, notice)
+		}
 		tm.inputLoadNotes = notes
 		tm.inputsLoaded = true
 	}
 	imgs := slices.Clone(tm.loadedInputs)
 	outNotes := slices.Clone(tm.inputLoadNotes)
+	outBudgetTrunc := tm.inputBudgetNotice != ""
 	tm.mu.Unlock()
-	return imgs, outNotes, nil
+	return imgs, outNotes, outBudgetTrunc, nil
 }
 
 // PrepareRequest builds a request copy with ephemeral ImageParts injected for this call only.
@@ -217,6 +312,8 @@ func (tm *TurnMedia) PrepareRequest(ctx context.Context, req *ai.Request) (*ai.R
 	tm.mu.Lock()
 	hasToolImgs := len(tm.toolBindings) > 0 && len(tm.toolImages) > 0
 	hasInputRefs := len(tm.inputRefs) > 0
+	maxImages := tm.maxImages
+	maxBytes := tm.maxImageBytes
 	tm.mu.Unlock()
 
 	if !hasInputRefs && !hasToolImgs {
@@ -238,7 +335,7 @@ func (tm *TurnMedia) PrepareRequest(ctx context.Context, req *ai.Request) (*ai.R
 		return req, nil
 	}
 
-	inputImgs, inputNotes, err := tm.ensureInputImagesLoaded(ctx)
+	inputImgs, inputNotes, budgetNoted, err := tm.ensureInputImagesLoaded(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -246,21 +343,35 @@ func (tm *TurnMedia) PrepareRequest(ctx context.Context, req *ai.Request) (*ai.R
 		return req, nil
 	}
 
+	remainingImages := maxImages
+	remainingBytes := maxBytes
 	outMsgs := make([]ai.Message, 0, len(req.Messages)+2)
 	changed := false
 	var pendingToolMsgs []ai.Message
 	for i, msg := range req.Messages {
 		if i == turnUserIdx && (len(inputImgs) > 0 || len(inputNotes) > 0) {
-			parts := make([]ai.Part, 0, len(msg.Parts)+len(inputImgs)+len(inputNotes))
+			parts := make([]ai.Part, 0, len(msg.Parts)+len(inputImgs)+len(inputNotes)+1)
 			parts = append(parts, msg.Parts...)
 			for _, note := range inputNotes {
 				parts = append(parts, ai.TextPart{Text: "\n" + note})
 			}
+			reqTruncated := false
 			for _, img := range inputImgs {
+				imgSize := int64(len(img.Data))
+				if remainingImages < 1 || imgSize > remainingBytes {
+					reqTruncated = true
+					continue
+				}
 				parts = append(parts, ai.ImagePart{
 					Data:     img.Data,
 					MIMEType: img.MIMEType,
 				})
+				remainingImages--
+				remainingBytes -= imgSize
+			}
+			if reqTruncated && !budgetNoted {
+				parts = append(parts, ai.TextPart{Text: "\n" + budgetLimitNotice(maxImages, maxBytes)})
+				budgetNoted = true
 			}
 			outMsgs = append(outMsgs, ai.Message{Role: msg.Role, Parts: parts})
 			changed = true
@@ -275,7 +386,11 @@ func (tm *TurnMedia) PrepareRequest(ctx context.Context, req *ai.Request) (*ai.R
 		if i > turnUserIdx && msg.Role == ai.RoleTool && hasToolImgs {
 			pendingToolMsgs = append(pendingToolMsgs, msg)
 			if i+1 == len(req.Messages) || req.Messages[i+1].Role != ai.RoleTool {
-				if imgMsg, ok := tm.buildToolImagesMessage(pendingToolMsgs); ok {
+				imgMsg, ok, truncated := tm.buildToolImagesMessage(pendingToolMsgs, &remainingImages, &remainingBytes, !budgetNoted, maxImages, maxBytes)
+				if truncated {
+					budgetNoted = true
+				}
+				if ok {
 					outMsgs = append(outMsgs, imgMsg)
 					changed = true
 				}
@@ -292,7 +407,7 @@ func (tm *TurnMedia) PrepareRequest(ctx context.Context, req *ai.Request) (*ai.R
 	return &reqCopy, nil
 }
 
-func (tm *TurnMedia) buildToolImagesMessage(toolMsgs []ai.Message) (ai.Message, bool) {
+func (tm *TurnMedia) buildToolImagesMessage(toolMsgs []ai.Message, remainingImages *int, remainingBytes *int64, emitBudgetNote bool, maxImages int, maxBytes int64) (ai.Message, bool, bool) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
@@ -332,24 +447,51 @@ func (tm *TurnMedia) buildToolImagesMessage(toolMsgs []ai.Message) (ai.Message, 
 		}
 	}
 	if len(items) == 0 {
-		return ai.Message{}, false
+		return ai.Message{}, false, false
+	}
+
+	kept := make([]boundItem, 0, len(items))
+	truncated := false
+	for _, it := range items {
+		imgSize := int64(len(it.img.Data))
+		if *remainingImages < 1 || imgSize > *remainingBytes {
+			truncated = true
+			continue
+		}
+		kept = append(kept, it)
+		*remainingImages--
+		*remainingBytes -= imgSize
+	}
+
+	if len(kept) == 0 {
+		if truncated && emitBudgetNote {
+			return ai.Message{
+				Role:  ai.RoleUser,
+				Parts: []ai.Part{ai.TextPart{Text: budgetLimitNotice(maxImages, maxBytes)}},
+			}, true, true
+		}
+		return ai.Message{}, false, truncated
 	}
 
 	var caption strings.Builder
 	caption.WriteString("[系统按本轮授权附加的工具图片输入，仅供当前推理查看，不会写入对话历史]")
-	parts := make([]ai.Part, 0, len(items)+1)
-	for _, it := range items {
+	parts := make([]ai.Part, 0, len(kept)+1)
+	for _, it := range kept {
 		fmt.Fprintf(&caption, "\n- tool_call_id=%s attachment_id=%s file_name=%s mime=%s",
 			it.toolCallID, it.img.AttachmentID, it.img.FileName, it.img.MIMEType)
 	}
+	if truncated && emitBudgetNote {
+		caption.WriteByte('\n')
+		caption.WriteString(budgetLimitNotice(maxImages, maxBytes))
+	}
 	parts = append(parts, ai.TextPart{Text: caption.String()})
-	for _, it := range items {
+	for _, it := range kept {
 		parts = append(parts, ai.ImagePart{
 			Data:     it.img.Data,
 			MIMEType: it.img.MIMEType,
 		})
 	}
-	return ai.Message{Role: ai.RoleUser, Parts: parts}, true
+	return ai.Message{Role: ai.RoleUser, Parts: parts}, true, truncated
 }
 
 type injectedModel struct {

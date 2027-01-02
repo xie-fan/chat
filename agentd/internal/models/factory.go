@@ -27,6 +27,9 @@ const (
 	defaultRetryInitial    = 500 * time.Millisecond
 	defaultRetryMax        = 8 * time.Second
 	maxSameOriginRedirects = 3
+	defaultMaxIdleConns    = 128
+	defaultMaxIdlePerHost  = 32
+	defaultIdleConnTimeout = 90 * time.Second
 )
 
 var (
@@ -47,9 +50,10 @@ type FactoryOptions struct {
 
 // Factory builds SDK LLM and STT models from Rust's ResolvedModelConfig.
 type Factory struct {
-	timeout   time.Duration
-	retry     ai.RetryConfig
-	transport http.RoundTripper
+	timeout        time.Duration
+	retry          ai.RetryConfig
+	transport      http.RoundTripper
+	ownedTransport *http.Transport
 }
 
 // NewFactory creates a model factory with safe defaults.
@@ -69,10 +73,38 @@ func NewFactory(opts FactoryOptions) *Factory {
 		retry.MaxDelay = maxDelay
 		retry.Backoff = ai.WithJitter(ai.ExponentialBackoff(initial, maxDelay, 2.0), 0.2)
 	}
+	transport := opts.Transport
+	var ownedTransport *http.Transport
+	if transport == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			cloned := dt.Clone()
+			cloned.MaxIdleConns = defaultMaxIdleConns
+			cloned.MaxIdleConnsPerHost = defaultMaxIdlePerHost
+			cloned.IdleConnTimeout = defaultIdleConnTimeout
+			cloned.ResponseHeaderTimeout = timeout
+			ownedTransport = cloned
+		} else {
+			ownedTransport = &http.Transport{
+				MaxIdleConns:          defaultMaxIdleConns,
+				MaxIdleConnsPerHost:   defaultMaxIdlePerHost,
+				IdleConnTimeout:       defaultIdleConnTimeout,
+				ResponseHeaderTimeout: timeout,
+			}
+		}
+		transport = ownedTransport
+	}
 	return &Factory{
-		timeout:   timeout,
-		retry:     retry,
-		transport: opts.Transport,
+		timeout:        timeout,
+		retry:          retry,
+		transport:      transport,
+		ownedTransport: ownedTransport,
+	}
+}
+
+// Close closes idle connections on the shared HTTP transport owned by this Factory.
+func (f *Factory) Close() {
+	if f != nil && f.ownedTransport != nil {
+		f.ownedTransport.CloseIdleConnections()
 	}
 }
 
@@ -96,7 +128,7 @@ func (f *Factory) BuildLLM(ctx context.Context, cfg chatapi.ResolvedModelConfig)
 		client := f.buildOpenAIClient(cfg, extra)
 		model = client.ResponsesModel(cfg.ModelID)
 	case chatapi.ProtocolGemini:
-		client, err := f.buildGeminiClient(ctx, cfg, extra)
+		client, err := f.buildGeminiClient(ctx, cfg, extra, 0)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -124,7 +156,7 @@ func (f *Factory) BuildSTT(ctx context.Context, cfg chatapi.ResolvedModelConfig)
 		client := f.buildOpenAIClient(cfg, extra)
 		stt = client.STTModel(cfg.ModelID)
 	case chatapi.ProtocolGemini:
-		client, err := f.buildGeminiClient(ctx, cfg, extra)
+		client, err := f.buildGeminiClient(ctx, cfg, extra, f.timeout)
 		if err != nil {
 			return nil, err
 		}
@@ -142,7 +174,7 @@ func (f *Factory) buildOpenAIClient(cfg chatapi.ResolvedModelConfig, extra map[s
 		BaseURL:              strings.TrimSpace(cfg.BaseURL),
 		APIKey:               cfg.APIKey,
 		Timeout:              f.timeout,
-		HttpClient:           f.newSafeHTTPClient(),
+		HttpClient:           f.newSafeHTTPClient(f.timeout),
 		Headers:              extractSafeHeaders(extra),
 		ExtraBody:            extractExtraBody(extra),
 		ThinkingStyle:        openai.ThinkingStyle(stringField(extra, "thinking_style")),
@@ -151,7 +183,7 @@ func (f *Factory) buildOpenAIClient(cfg chatapi.ResolvedModelConfig, extra map[s
 	return openai.NewClient(ocfg)
 }
 
-func (f *Factory) buildGeminiClient(ctx context.Context, cfg chatapi.ResolvedModelConfig, extra map[string]any) (*gemini.Client, error) {
+func (f *Factory) buildGeminiClient(ctx context.Context, cfg chatapi.ResolvedModelConfig, extra map[string]any, httpTimeout time.Duration) (*gemini.Client, error) {
 	backend := gemini.BackendAIStudio
 	switch strings.ToLower(stringField(extra, "backend")) {
 	case "vertex", "googlecloud":
@@ -166,7 +198,7 @@ func (f *Factory) buildGeminiClient(ctx context.Context, cfg chatapi.ResolvedMod
 		Headers:    extractSafeHeaders(extra),
 		ExtraBody:  extractExtraBody(extra),
 		Timeout:    f.timeout,
-		HTTPClient: f.newSafeHTTPClient(),
+		HTTPClient: f.newSafeHTTPClient(httpTimeout),
 	}
 	if backend == gemini.BackendVertexAI {
 		gcfg.Project = stringField(extra, "project")
@@ -175,20 +207,10 @@ func (f *Factory) buildGeminiClient(ctx context.Context, cfg chatapi.ResolvedMod
 	return gemini.NewClient(ctx, gcfg)
 }
 
-func (f *Factory) newSafeHTTPClient() *http.Client {
-	tr := f.transport
-	if tr == nil {
-		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-			cloned := dt.Clone()
-			cloned.ResponseHeaderTimeout = f.timeout
-			tr = cloned
-		} else {
-			tr = &http.Transport{ResponseHeaderTimeout: f.timeout}
-		}
-	}
+func (f *Factory) newSafeHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout:       f.timeout,
-		Transport:     tr,
+		Timeout:       timeout,
+		Transport:     f.transport,
 		CheckRedirect: rejectCrossOriginRedirect,
 	}
 }

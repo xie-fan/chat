@@ -139,6 +139,13 @@ func ResolveAttachmentMIME(declared string, data []byte) string {
 //   - UTF-8 plain text / markup / config / source code -> KindText
 //   - all other binary/archive/PDF/audio/video formats -> KindUnsupported with explicit scope message
 func ExtractAttachment(fileName, declaredMIME string, data []byte, downloadTruncated bool, offsetRunes, maxRunes int) ExtractionResult {
+	return ExtractAttachmentWithinBytes(fileName, declaredMIME, data, downloadTruncated, offsetRunes, maxRunes, 0)
+}
+
+// ExtractAttachmentWithinBytes behaves like ExtractAttachment, and when maxOutputBytes > 0
+// bounds the returned UTF-8 Text slice to at most maxOutputBytes bytes on whole-rune boundaries
+// so Returned and OffsetRunes+Returned remain exact.
+func ExtractAttachmentWithinBytes(fileName, declaredMIME string, data []byte, downloadTruncated bool, offsetRunes, maxRunes, maxOutputBytes int) ExtractionResult {
 	mt := ResolveAttachmentMIME(declaredMIME, data)
 	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(fileName)))
 	if offsetRunes < 0 {
@@ -175,10 +182,13 @@ func ExtractAttachment(fileName, declaredMIME string, data []byte, downloadTrunc
 				Notice:   fmt.Sprintf("无法解析该 DOCX 文档：%v", err),
 			}
 		}
-		return sliceExtractedText(mt, fileName, text, false, offsetRunes, maxRunes)
+		return sliceExtractedText(mt, fileName, text, false, offsetRunes, maxRunes, maxOutputBytes)
 	}
 
 	if isAllowedTextType(mt, ext) {
+		if downloadTruncated {
+			data = TrimTrailingIncompleteUTF8(data)
+		}
 		if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
 			return ExtractionResult{
 				Kind:     KindUnsupported,
@@ -187,7 +197,7 @@ func ExtractAttachment(fileName, declaredMIME string, data []byte, downloadTrunc
 				Notice:   "该附件包含非 UTF-8 或二进制字节，无法按纯文本安全提取。",
 			}
 		}
-		return sliceExtractedText(mt, fileName, string(data), downloadTruncated, offsetRunes, maxRunes)
+		return sliceExtractedText(mt, fileName, string(data), downloadTruncated, offsetRunes, maxRunes, maxOutputBytes)
 	}
 
 	return ExtractionResult{
@@ -199,6 +209,30 @@ func ExtractAttachment(fileName, declaredMIME string, data []byte, downloadTrunc
 			mt, extLabel(ext),
 		),
 	}
+}
+
+// TrimTrailingIncompleteUTF8 removes 1–3 trailing bytes only when they form an
+// incomplete UTF-8 prefix split at a byte-limit cut boundary, preserving any
+// mid-stream invalid UTF-8 so validation still rejects binary/corrupt files.
+func TrimTrailingIncompleteUTF8(data []byte) []byte {
+	n := len(data)
+	if n == 0 || data[n-1] < utf8.RuneSelf {
+		return data
+	}
+	start := n - 1
+	for range 3 {
+		if start == 0 || (data[start]&0xC0) != 0x80 {
+			break
+		}
+		start--
+	}
+	if (data[start] & 0xC0) == 0x80 {
+		return data
+	}
+	if !utf8.FullRune(data[start:]) {
+		return data[:start]
+	}
+	return data
 }
 
 func isAllowedTextType(mt, ext string) bool {
@@ -218,7 +252,7 @@ func extLabel(ext string) string {
 	return ext
 }
 
-func sliceExtractedText(mt, fileName, full string, downloadTruncated bool, offsetRunes, maxRunes int) ExtractionResult {
+func sliceExtractedText(mt, fileName, full string, downloadTruncated bool, offsetRunes, maxRunes, maxOutputBytes int) ExtractionResult {
 	runes := []rune(full)
 	total := len(runes)
 	if offsetRunes >= total {
@@ -233,7 +267,23 @@ func sliceExtractedText(mt, fileName, full string, downloadTruncated bool, offse
 			Truncated:   downloadTruncated,
 		}
 	}
-	end := min(offsetRunes+maxRunes, total)
+	limit := min(offsetRunes+maxRunes, total)
+	end := limit
+	if maxOutputBytes > 0 {
+		end = offsetRunes
+		byteLen := 0
+		for end < limit {
+			rl := utf8.RuneLen(runes[end])
+			if rl < 0 {
+				rl = 1
+			}
+			if byteLen+rl > maxOutputBytes {
+				break
+			}
+			byteLen += rl
+			end++
+		}
+	}
 	return ExtractionResult{
 		Kind:        KindText,
 		MIMEType:    mt,
@@ -277,6 +327,7 @@ func extractDocxText(data []byte) (string, error) {
 
 	dec := xml.NewDecoder(bytes.NewReader(rawXML))
 	var out strings.Builder
+	skipDepth := 0
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -287,17 +338,30 @@ func extractDocxText(data []byte) (string, error) {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			if skipDepth > 0 {
+				skipDepth++
+				continue
+			}
 			switch t.Name.Local {
+			case "del", "delText", "instrText", "moveFrom":
+				skipDepth = 1
 			case "tab":
 				out.WriteByte('\t')
 			case "br", "cr":
 				out.WriteByte('\n')
 			}
 		case xml.EndElement:
+			if skipDepth > 0 {
+				skipDepth--
+				continue
+			}
 			if t.Name.Local == "p" || t.Name.Local == "tr" {
 				out.WriteByte('\n')
 			}
 		case xml.CharData:
+			if skipDepth > 0 {
+				continue
+			}
 			out.Write(t)
 		}
 	}

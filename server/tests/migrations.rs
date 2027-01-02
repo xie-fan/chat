@@ -2708,7 +2708,7 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
     let (v013, added) = expected.split_at(V013_MIGRATION_COUNT);
     assert_eq!(
         added.iter().map(|row| row.0).collect::<Vec<_>>(),
-        vec![54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68]
+        vec![54, 55, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69]
     );
 
     // 1) 空库直接使用候选版本迁移。
@@ -3016,6 +3016,197 @@ async fn upgrade_0057_message_ai_context_merged_0055_0057_0058() {
             "uq_agent_artifacts_attachment".to_string(),
             "uq_agent_artifacts_message".to_string(),
         ]
+    );
+
+    // 0069：agent_message_transcripts 主键升级为 (message_id, owner_id) 复合主键。
+    let mig69_pk_cols: Vec<String> = sqlx::query_scalar(
+        "SELECT a.attname
+           FROM pg_index i
+           JOIN pg_class c ON c.oid = i.indrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+           JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+          WHERE n.nspname = current_schema()
+            AND c.relname = 'agent_message_transcripts'
+            AND i.indisprimary
+          ORDER BY k.ord",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        mig69_pk_cols,
+        vec!["message_id".to_string(), "owner_id".to_string()]
+    );
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn upgrade_from_0068_isolates_transcripts_by_owner_pk() {
+    let options = PgConnectOptions::from_str(&testdb::admin_db_url()).unwrap();
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let pre69_guard = TempDirGuard(
+        std::env::temp_dir().join(format!("chat_mig_pre69_{}", Uuid::new_v4().simple())),
+    );
+    std::fs::create_dir_all(&pre69_guard.0).unwrap();
+
+    let src_dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"));
+    for entry in std::fs::read_dir(src_dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.ends_with(".sql") && name <= "0068_personal_agent_details_and_artifacts.sql" {
+            std::fs::copy(&path, pre69_guard.0.join(name)).unwrap();
+        }
+    }
+
+    let db = testdb::TempDb::create(&format!("chat_t_m69u_{}", Uuid::new_v4().simple())).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(options.database(db.name()))
+        .await
+        .unwrap();
+
+    sqlx::migrate::Migrator::new(pre69_guard.0.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    drop(pre69_guard);
+
+    let owner_a = Uuid::new_v4();
+    let owner_b = Uuid::new_v4();
+    let agent_a = Uuid::new_v4();
+    let agent_b = Uuid::new_v4();
+    let dm_a = Uuid::new_v4();
+    let dm_b = Uuid::new_v4();
+    let grp = Uuid::new_v4();
+
+    sqlx::query(
+        "INSERT INTO users (id, username, display_name, password_hash, account_kind)
+         VALUES ($1, 'u69a', 'U69A', 'x', 'human'),
+                ($2, 'u69b', 'U69B', 'x', 'human'),
+                ($3, 'pa_69a', 'PA69A', 'x', 'bot'),
+                ($4, 'pa_69b', 'PA69B', 'x', 'bot')",
+    )
+    .bind(owner_a)
+    .bind(owner_b)
+    .bind(agent_a)
+    .bind(agent_b)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO conversations (id, type, name, owner_id, last_seq)
+         VALUES ($1, 'dm', 'dm69a', $4, 0),
+                ($2, 'dm', 'dm69b', $5, 0),
+                ($3, 'group', 'grp69', $4, 1)",
+    )
+    .bind(dm_a)
+    .bind(dm_b)
+    .bind(grp)
+    .bind(owner_a)
+    .bind(owner_b)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO personal_agents (owner_id, agent_user_id, dm_id, enabled)
+         VALUES ($1, $3, $5, true), ($2, $4, $6, true)",
+    )
+    .bind(owner_a)
+    .bind(owner_b)
+    .bind(agent_a)
+    .bind(agent_b)
+    .bind(dm_a)
+    .bind(dm_b)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let msg_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO messages (conversation_id, seq, sender_id, content, kind)
+         VALUES ($1, 1, $2, '[语音]', 'audio')
+         RETURNING id",
+    )
+    .bind(grp)
+    .bind(owner_a)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // 0068 升级前已存在 owner_a 的语音转写
+    sqlx::query(
+        "INSERT INTO agent_message_transcripts (message_id, owner_id, transcript)
+         VALUES ($1, $2, 'owner A legacy transcript')",
+    )
+    .bind(msg_id)
+    .bind(owner_a)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 执行包含 0069 的最新迁移
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+    // 同一 message_id 可为 owner_b 独立写入转写，且不覆盖 owner_a
+    sqlx::query(
+        "INSERT INTO agent_message_transcripts (message_id, owner_id, transcript)
+         VALUES ($1, $2, 'owner B independent transcript')",
+    )
+    .bind(msg_id)
+    .bind(owner_b)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT owner_id, transcript
+           FROM agent_message_transcripts
+          WHERE message_id = $1
+          ORDER BY transcript ASC",
+    )
+    .bind(msg_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (owner_a, "owner A legacy transcript".to_string()),
+            (owner_b, "owner B independent transcript".to_string()),
+        ]
+    );
+
+    // 级联删除 owner_a 仅清理 owner_a 的转写，owner_b 的缓存转写完好保留
+    sqlx::query("DELETE FROM personal_agents WHERE owner_id = $1")
+        .bind(owner_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let remaining: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT owner_id, transcript
+           FROM agent_message_transcripts
+          WHERE message_id = $1",
+    )
+    .bind(msg_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining,
+        vec![(owner_b, "owner B independent transcript".to_string())]
     );
 
     pool.close().await;

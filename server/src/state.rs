@@ -187,6 +187,9 @@ pub struct AppState {
     /// 是否允许 `builtin_api`/`custom_http` 驱动访问 loopback/私网地址（默认 false 防 SSRF；
     /// 自托管 Ollama/vLLM 可通过 `SUPERVISOR_ALLOW_PRIVATE_URLS=true` 显式开启）。
     pub allow_private_driver_urls: AtomicBool,
+    /// 是否允许个人 Agent 模型供应商配置 loopback/私网地址（默认 true 兼容本地 Ollama/vLLM；
+    /// 多租户云端部署可通过 `PA_ALLOW_PRIVATE_MODEL_URLS=false` 禁用私网地址）。
+    pub allow_private_model_urls: AtomicBool,
     /// 当前服务端进程实例标识（重启后变化，用于使旧个人 Agent 租约失效）。
     pub instance_id: Uuid,
     /// 个人 Agent 独立运行配置（主密钥、内网服务令牌、租约 TTL），不修改 Config 字面量。
@@ -250,6 +253,9 @@ impl AppState {
                 std::env::var("SUPERVISOR_ALLOW_PRIVATE_URLS")
                     .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             ),
+            allow_private_model_urls: AtomicBool::new(parse_allow_private_model_urls(
+                std::env::var("PA_ALLOW_PRIVATE_MODEL_URLS").ok().as_deref(),
+            )),
             instance_id: Uuid::new_v4(),
             personal_agent: crate::personal_agent::PersonalAgentRuntime::from_env(),
             pa_dispatch_wake: tokio::sync::Notify::new(),
@@ -762,6 +768,13 @@ impl AppState {
     }
 }
 
+fn parse_allow_private_model_urls(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "0" || trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,5 +821,17 @@ mod tests {
         // 旧连接退出时 unregister_acp_host 返回 false；只有新连接退出才返回 true
         assert!(!st.unregister_acp_host(host_id, conn1));
         assert!(st.unregister_acp_host(host_id, conn2));
+    }
+
+    #[test]
+    fn allow_private_model_urls_defaults_true_and_parses_false_values() {
+        assert!(parse_allow_private_model_urls(None));
+        assert!(parse_allow_private_model_urls(Some("")));
+        assert!(parse_allow_private_model_urls(Some("1")));
+        assert!(parse_allow_private_model_urls(Some("true")));
+        assert!(!parse_allow_private_model_urls(Some("0")));
+        assert!(!parse_allow_private_model_urls(Some("false")));
+        assert!(!parse_allow_private_model_urls(Some("FALSE")));
+        assert!(!parse_allow_private_model_urls(Some(" false ")));
     }
 }

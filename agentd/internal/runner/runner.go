@@ -40,8 +40,10 @@ var errLeaseLost = errors.New("runner: input lease lost")
 
 // Options configures optional Runner dependencies and plugin extension points.
 type Options struct {
-	Logger       *slog.Logger
-	ExtraPlugins []agent.Plugin
+	Logger         *slog.Logger
+	ExtraPlugins   []agent.Plugin
+	MaxSessions    int
+	SessionIdleTTL time.Duration
 }
 
 type ownerGate struct {
@@ -110,7 +112,7 @@ func New(cfg config.Config, client *chatapi.Client, factory *models.Factory, opt
 		client:       client,
 		taskMgr:      task.NewManager(tasks.NewHTTPStore(client)),
 		factory:      factory,
-		sessions:     newSessionCache(),
+		sessions:     newSessionCacheWithOptions(opts.MaxSessions, opts.SessionIdleTTL),
 		logger:       logger,
 		extraPlugins: opts.ExtraPlugins,
 		ownerGates:   make(map[string]*ownerGate),
@@ -123,8 +125,24 @@ func New(cfg config.Config, client *chatapi.Client, factory *models.Factory, opt
 func (r *Runner) Run(ctx context.Context) error {
 	sem := make(chan struct{}, r.cfg.MaxConcurrency)
 	var wg sync.WaitGroup
+	var sweepWG sync.WaitGroup
 	runCtx, cancelRuns := context.WithCancel(ctx)
 	defer cancelRuns()
+
+	if interval := r.sessions.sweepInterval(); interval > 0 {
+		sweepWG.Go(func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+					r.sessions.SweepExpired()
+				}
+			}
+		})
+	}
 
 	backoff := r.cfg.PollMin
 	leaseSecs := uint64(max(int64(r.cfg.LeaseTTL/time.Second), 1))
@@ -192,6 +210,7 @@ shutdown:
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
+		sweepWG.Wait()
 		close(done)
 	}()
 	timer := time.NewTimer(r.cfg.ShutdownTimeout)
@@ -206,6 +225,7 @@ shutdown:
 		r.logger.Warn("graceful shutdown timeout reached before all sessions closed",
 			"timeout", r.cfg.ShutdownTimeout)
 	}
+	r.factory.Close()
 	return nil
 }
 
@@ -389,6 +409,7 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob, clai
 		}, secrets)
 		return
 	}
+	defer r.sessions.Release(sess)
 
 	// 5. Bind per-turn ephemeral image loader and authorized tool scope on ctx (never persisted in history).
 	tm := media.NewTurnMedia(

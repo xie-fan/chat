@@ -16,6 +16,8 @@ import (
 	"github.com/xie-fan/chat/agentd/internal/chatapi"
 )
 
+const maxInMemoryHistoryRecords = 512
+
 var (
 	_ agent.HistoryStore    = (*Store)(nil)
 	_ agent.CheckpointStore = (*Store)(nil)
@@ -27,6 +29,7 @@ var (
 // by the runner via Rust's /finish endpoint.
 type Store struct {
 	mu                sync.RWMutex
+	maxRecords        int
 	historyVersion    int64
 	lastSeq           int
 	records           []agent.HistoryRecord
@@ -166,6 +169,29 @@ func (s *Store) CommitTurn(newVersion, newLastSeq int64) {
 	s.historyVersion = newVersion
 	s.pendingAppend = nil
 	s.pendingCheckpoint = nil
+	s.pruneCompactedLocked()
+}
+
+func (s *Store) pruneCompactedLocked() {
+	limit := s.maxRecords
+	if limit <= 0 {
+		limit = maxInMemoryHistoryRecords
+	}
+	if s.checkpoint == nil || s.checkpoint.CompactedThroughSeq <= 0 || len(s.records) <= limit {
+		return
+	}
+	excess := len(s.records) - limit
+	compactedThrough := s.checkpoint.CompactedThroughSeq
+	pruned := 0
+	for pruned < excess && pruned < len(s.records) && s.records[pruned].Seq <= compactedThrough {
+		pruned++
+	}
+	if pruned == 0 {
+		return
+	}
+	remaining := make([]agent.HistoryRecord, len(s.records)-pruned)
+	copy(remaining, s.records[pruned:])
+	s.records = remaining
 }
 
 // StagedDelta encodes the buffered turn records and optional checkpoint for Rust /finish

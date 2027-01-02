@@ -21,9 +21,13 @@ import (
 
 const (
 	maxErrorBodyBytes           = 64 << 10
+	maxResponseDrainBytes       = 4096
 	defaultContextLimit         = 5000
 	defaultHTTPTimeout          = 30 * time.Second
 	defaultArtifactFetchTimeout = 75 * time.Second
+	defaultMaxIdleConns         = 128
+	defaultMaxIdleConnsPerHost  = 32
+	defaultIdleConnTimeout      = 90 * time.Second
 )
 
 var (
@@ -111,6 +115,24 @@ type Client struct {
 func NewClient(baseURL, serviceToken string, timeout time.Duration, transport http.RoundTripper) *Client {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
+	}
+	if transport == nil {
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			cloned := dt.Clone()
+			cloned.MaxIdleConns = defaultMaxIdleConns
+			cloned.MaxIdleConnsPerHost = defaultMaxIdleConnsPerHost
+			cloned.IdleConnTimeout = defaultIdleConnTimeout
+			transport = cloned
+		} else {
+			transport = &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				MaxIdleConns:          defaultMaxIdleConns,
+				MaxIdleConnsPerHost:   defaultMaxIdleConnsPerHost,
+				IdleConnTimeout:       defaultIdleConnTimeout,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+			}
+		}
 	}
 	checkRedirect := func(*http.Request, []*http.Request) error {
 		return ErrRedirectRejected
@@ -477,9 +499,11 @@ func (c *Client) doJSONWithClient(ctx context.Context, hc *http.Client, method, 
 	}
 	if out != nil {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrainBytes))
 			return fmt.Errorf("chatapi: decode %s %s (status=%d): %w", method, path, resp.StatusCode, err)
 		}
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrainBytes))
 	return nil
 }
 
@@ -686,6 +710,7 @@ func (c *Client) scrubSecrets(text string, extraTokens ...string) string {
 
 func parseAPIError(resp *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrainBytes))
 	var payload struct {
 		Error string `json:"error"`
 		Code  string `json:"code"`
@@ -716,16 +741,23 @@ func parseContentDispositionFilename(headerVal string) string {
 			return name
 		}
 	}
-	// Fallback for RFC 5987 filename*=UTF-8''... if mime.ParseMediaType did not decode it.
-	if idx := strings.Index(strings.ToLower(headerVal), "filename*="); idx >= 0 {
-		val := strings.TrimSpace(headerVal[idx+len("filename*="):])
-		if semi := strings.IndexByte(val, ';'); semi >= 0 {
-			val = val[:semi]
+	// Fallback for RFC 5987 filename*=charset'lang'value if mime.ParseMediaType did not decode it.
+	for part := range strings.SplitSeq(headerVal, ";") {
+		key, val, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
 		}
-		val = strings.Trim(val, `"`)
-		if _, encoded, ok := strings.Cut(val, "''"); ok {
-			if decoded, err := url.QueryUnescape(encoded); err == nil {
-				return strings.TrimSpace(decoded)
+		if !strings.EqualFold(strings.TrimSpace(key), "filename*") {
+			continue
+		}
+		val = strings.Trim(strings.TrimSpace(val), `"`)
+		if _, rest, ok := strings.Cut(val, "'"); ok {
+			if _, encoded, ok := strings.Cut(rest, "'"); ok {
+				if decoded, err := url.PathUnescape(encoded); err == nil {
+					if name := strings.TrimSpace(decoded); name != "" {
+						return name
+					}
+				}
 			}
 		}
 	}
