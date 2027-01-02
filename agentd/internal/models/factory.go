@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,6 +32,10 @@ const (
 var (
 	// ErrCrossOriginRedirect is returned when a model upstream tries to redirect to another origin.
 	ErrCrossOriginRedirect = errors.New("models: cross-origin redirect rejected")
+
+	urlUserinfoRegexp       = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#@"'<>]+)(@)`)
+	urlSensitiveQueryRegexp = regexp.MustCompile(`(?i)([?&])(key|api_key|apikey|token|access_token|secret|auth|sig|signature|x-goog-api-key|x-api-key)=(?:\[REDACTED\]|[^\s&#"'\}\],\)]+)`)
+	bearerTokenRegexp       = regexp.MustCompile(`(?i)\bBearer[ \t]+(?:\[REDACTED\]|[^\s"'\}\],\)]+)`)
 )
 
 // FactoryOptions tunes model client construction (timeout, retry policy, custom transport for tests).
@@ -237,14 +243,45 @@ func ConfigFingerprint(cfg *chatapi.ResolvedModelConfig) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// RedactSecrets replaces any non-empty secret strings in text with "[REDACTED]".
+// RedactSecrets replaces credentials, sensitive URL components, Bearer tokens, and
+// any non-empty secret strings (including URL-escaped forms) in text with "[REDACTED]".
 func RedactSecrets(text string, secrets ...string) string {
-	out := text
-	for _, s := range secrets {
-		s = strings.TrimSpace(s)
-		if len(s) >= 4 {
-			out = strings.ReplaceAll(out, s, "[REDACTED]")
+	if text == "" {
+		return ""
+	}
+	out := urlUserinfoRegexp.ReplaceAllString(text, "${1}[REDACTED]${3}")
+	out = urlSensitiveQueryRegexp.ReplaceAllString(out, "${1}${2}=[REDACTED]")
+	out = bearerTokenRegexp.ReplaceAllString(out, "Bearer [REDACTED]")
+
+	seen := make(map[string]struct{}, len(secrets)*3)
+	var needles []string
+	addNeedle := func(v string) {
+		if len(v) < 4 {
+			return
 		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		needles = append(needles, v)
+	}
+	for _, raw := range secrets {
+		s := strings.TrimSpace(raw)
+		if len(s) < 4 {
+			continue
+		}
+		addNeedle(s)
+		addNeedle(url.QueryEscape(s))
+		addNeedle(url.PathEscape(s))
+	}
+	slices.SortFunc(needles, func(a, b string) int {
+		if c := cmp.Compare(len(b), len(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	for _, s := range needles {
+		out = strings.ReplaceAll(out, s, "[REDACTED]")
 	}
 	return out
 }

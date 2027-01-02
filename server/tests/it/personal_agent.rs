@@ -3420,3 +3420,522 @@ async fn personal_agent_retry_marker_hydration_guards_and_ws_invalidation() {
         409
     );
 }
+
+/// M-01: finish_input 必须在检查停用状态并落库 failed 之前先完成全部租约所有权与新鲜度校验。
+#[tokio::test]
+async fn personal_agent_finish_checks_lease_before_disabled_mutation() {
+    let (_guard, base, st) = spawn_named_state(&format!("chat_it_pa_m01_{}", uniq())).await;
+    let internal = spawn_pa_internal(st.clone(), TEST_SERVICE_TOKEN).await;
+
+    let admin = register(&base, &format!("pm01adm_{}", uniq())).await;
+    let alice = register(&base, &format!("pm01a_{}", uniq())).await;
+    let (_p, m1) = create_provider_and_model(
+        &base,
+        &admin.access,
+        "P-M01",
+        "openai_chat",
+        "https://m01.example.com/v1",
+        "sk-m01",
+        "gpt-m01",
+        "llm",
+        64_000,
+    )
+    .await;
+    grant_models(&base, &admin.access, &alice.id, &[&m1]).await;
+    let dm = put_pa(
+        &base,
+        &alice.access,
+        json!({"enabled": true, "primary_model_id": &m1}),
+    )
+    .await
+    .1["dm_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ws = open_ws(&base, &alice).await;
+    ws_send(
+        &mut ws,
+        &dm,
+        json!({"client_msg_id": "m01-1", "content": "测试停用前租约校验"}),
+    )
+    .await;
+
+    let (code, claimed) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"owner_id": &alice.id})),
+    )
+    .await;
+    assert_eq!(code, 200, "{claimed}");
+    let in_id = claimed["job"]["lease"]["input_id"].as_str().unwrap().to_string();
+    let in_uuid = Uuid::parse_str(&in_id).unwrap();
+    let tok = claimed["job"]["lease"]["token"].as_str().unwrap().to_string();
+    let alice_uuid = Uuid::parse_str(&alice.id).unwrap();
+
+    // 模拟停用状态已生效但输入仍处于 claimed（例如 owner/agent 账号被禁用或停用并发竞态）
+    sqlx::query("UPDATE personal_agents SET enabled = false WHERE owner_id = $1")
+        .bind(alice_uuid)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+
+    // 1) 错误租约令牌：返回 lease_superseded，不将输入改为 failed
+    let (code, err) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some("pat_superseded"),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/finish"),
+        Some(json!({"base_history_version": 0, "reply": {"content": "x"}})),
+    )
+    .await;
+    assert_eq!(code, 409, "{err}");
+    assert_eq!(err["code"], "lease_superseded");
+
+    // 2) 陈旧服务端实例：返回 lease_stale_instance，不将输入改为 failed
+    let restarted_st = AppState::new(st.pool.clone(), st.cfg.clone());
+    let restarted_internal = spawn_pa_internal(restarted_st, TEST_SERVICE_TOKEN).await;
+    let (code, err) = internal_req(
+        &restarted_internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/finish"),
+        Some(json!({"base_history_version": 0, "reply": {"content": "x"}})),
+    )
+    .await;
+    assert_eq!(code, 409, "{err}");
+    assert_eq!(err["code"], "lease_stale_instance");
+
+    // 3) 陈旧恢复代次：返回 lease_stale_epoch，不将输入改为 failed
+    sqlx::query("UPDATE agent_inputs SET claim_restore_epoch = claim_restore_epoch - 1 WHERE id = $1")
+        .bind(in_uuid)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let (code, err) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/finish"),
+        Some(json!({"base_history_version": 0, "reply": {"content": "x"}})),
+    )
+    .await;
+    sqlx::query("UPDATE agent_inputs SET claim_restore_epoch = claim_restore_epoch + 1 WHERE id = $1")
+        .bind(in_uuid)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    assert_eq!(code, 409, "{err}");
+    assert_eq!(err["code"], "lease_stale_epoch");
+
+    // 4) 已过期租约：返回 lease_expired，不将输入改为 failed
+    sqlx::query("UPDATE agent_inputs SET lease_expires_at = now() - interval '5 seconds' WHERE id = $1")
+        .bind(in_uuid)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let (code, err) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/finish"),
+        Some(json!({"base_history_version": 0, "reply": {"content": "x"}})),
+    )
+    .await;
+    assert_eq!(code, 409, "{err}");
+    assert_eq!(err["code"], "lease_expired");
+
+    // 恢复租约有效期后：5) 历史版本冲突返回 history_version_conflict，仍不篡改 claimed 状态
+    sqlx::query("UPDATE agent_inputs SET lease_expires_at = now() + interval '60 seconds' WHERE id = $1")
+        .bind(in_uuid)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let (code, err) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/finish"),
+        Some(json!({"base_history_version": 99, "reply": {"content": "x"}})),
+    )
+    .await;
+    assert_eq!(code, 409, "{err}");
+    assert_eq!(err["code"], "history_version_conflict");
+
+    let status_before_valid: String =
+        sqlx::query_scalar("SELECT status FROM agent_inputs WHERE id = $1")
+            .bind(in_uuid)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+    assert_eq!(status_before_valid, "claimed");
+
+    // 6) 所有租约校验均通过且 PA 停用：拒绝并置为 failed / personal_agent_disabled
+    let (code, err) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/finish"),
+        Some(json!({"base_history_version": 0, "reply": {"content": "x"}})),
+    )
+    .await;
+    assert_eq!(code, 409, "{err}");
+    assert_eq!(err["code"], "agent_disabled");
+
+    let (status_after, last_err): (String, Option<String>) =
+        sqlx::query_as("SELECT status, last_error FROM agent_inputs WHERE id = $1")
+            .bind(in_uuid)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+    assert_eq!(status_after, "failed");
+    assert_eq!(last_err.as_deref(), Some("personal_agent_disabled"));
+}
+
+/// H-10: GET /internal/agent/inputs/{input_id} 可选校验 x-agent-lease-token 并返回 lease_matches。
+#[tokio::test]
+async fn personal_agent_get_input_status_lease_matches() {
+    let (_guard, base, st) = spawn_named_state(&format!("chat_it_pa_h10_{}", uniq())).await;
+    let internal = spawn_pa_internal(st.clone(), TEST_SERVICE_TOKEN).await;
+
+    let admin = register(&base, &format!("ph10adm_{}", uniq())).await;
+    let alice = register(&base, &format!("ph10a_{}", uniq())).await;
+    let (_p, m1) = create_provider_and_model(
+        &base,
+        &admin.access,
+        "P-H10",
+        "openai_chat",
+        "https://h10.example.com/v1",
+        "sk-h10",
+        "gpt-h10",
+        "llm",
+        64_000,
+    )
+    .await;
+    grant_models(&base, &admin.access, &alice.id, &[&m1]).await;
+    let dm = put_pa(
+        &base,
+        &alice.access,
+        json!({"enabled": true, "primary_model_id": &m1}),
+    )
+    .await
+    .1["dm_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ws = open_ws(&base, &alice).await;
+    ws_send(
+        &mut ws,
+        &dm,
+        json!({"client_msg_id": "h10-1", "content": "接管核对"}),
+    )
+    .await;
+
+    // Worker 1 领取
+    let (_, c1) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"worker_id": "w1", "owner_id": &alice.id})),
+    )
+    .await;
+    let in1 = c1["job"]["lease"]["input_id"].as_str().unwrap().to_string();
+    let tok1 = c1["job"]["lease"]["token"].as_str().unwrap().to_string();
+
+    // 1) claimed 状态：不传/空白头省略 lease_matches；传 tok1 为 true，传错误 token 为 false
+    let (code, no_hdr) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::GET,
+        &format!("/internal/agent/inputs/{in1}"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{no_hdr}");
+    assert!(no_hdr.get("lease_matches").is_none(), "{no_hdr}");
+
+    let (code, blank_hdr) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some("   "),
+        Method::GET,
+        &format!("/internal/agent/inputs/{in1}"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{blank_hdr}");
+    assert!(blank_hdr.get("lease_matches").is_none(), "{blank_hdr}");
+
+    let (code, match_c1) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok1),
+        Method::GET,
+        &format!("/internal/agent/inputs/{in1}"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{match_c1}");
+    assert_eq!(match_c1["lease_matches"], true);
+
+    let (code, mismatch_c1) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some("pat_other"),
+        Method::GET,
+        &format!("/internal/agent/inputs/{in1}"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200, "{mismatch_c1}");
+    assert_eq!(mismatch_c1["lease_matches"], false);
+
+    // 2) 租约过期后 Worker 2 接管并 finish，状态为 done：tok1 为 false，tok2 为 true，无头省略
+    sqlx::query("UPDATE agent_inputs SET lease_expires_at = now() - interval '2 seconds' WHERE id = $1")
+        .bind(Uuid::parse_str(&in1).unwrap())
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let (_, c2) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"worker_id": "w2", "owner_id": &alice.id})),
+    )
+    .await;
+    let tok2 = c2["job"]["lease"]["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        internal_req(
+            &internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(&tok2),
+            Method::POST,
+            &format!("/internal/agent/inputs/{in1}/finish"),
+            Some(json!({"base_history_version": 0, "reply": {"content": "Worker 2 完成"}})),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (code, done_no_hdr) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::GET,
+        &format!("/internal/agent/inputs/{in1}"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(done_no_hdr.get("lease_matches").is_none(), "{done_no_hdr}");
+
+    let (code, done_w1) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok1),
+        Method::GET,
+        &format!("/internal/agent/inputs/{in1}"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(done_w1["status"], "done");
+    assert_eq!(done_w1["lease_matches"], false);
+
+    let (code, done_w2) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok2),
+        Method::GET,
+        &format!("/internal/agent/inputs/{in1}"),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(done_w2["status"], "done");
+    assert_eq!(done_w2["lease_matches"], true);
+
+    // 3) failed 状态也校验 finished_token_hash
+    ws_send(
+        &mut ws,
+        &dm,
+        json!({"client_msg_id": "h10-2", "content": "失败核对"}),
+    )
+    .await;
+    let (_, c3) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"worker_id": "w3", "owner_id": &alice.id})),
+    )
+    .await;
+    let in2 = c3["job"]["lease"]["input_id"].as_str().unwrap().to_string();
+    let tok3 = c3["job"]["lease"]["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        internal_req(
+            &internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(&tok3),
+            Method::POST,
+            &format!("/internal/agent/inputs/{in2}/fail"),
+            Some(json!({"error_code": "upstream_err"})),
+        )
+        .await
+        .0,
+        200
+    );
+    let (_, fail_w3) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok3),
+        Method::GET,
+        &format!("/internal/agent/inputs/{in2}"),
+        None,
+    )
+    .await;
+    assert_eq!(fail_w3["status"], "failed");
+    assert_eq!(fail_w3["lease_matches"], true);
+    let (_, fail_w2) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok2),
+        Method::GET,
+        &format!("/internal/agent/inputs/{in2}"),
+        None,
+    )
+    .await;
+    assert_eq!(fail_w2["status"], "failed");
+    assert_eq!(fail_w2["lease_matches"], false);
+}
+
+/// H-04: 停用个人 Agent 时同时作废 pending 与 claimed 输入，重新启用后绝不消费停用前残留的 pending 输入。
+#[tokio::test]
+async fn personal_agent_disable_cancels_pending_inputs_across_reenable() {
+    let (_guard, base, st) = spawn_named_state(&format!("chat_it_pa_h04_{}", uniq())).await;
+    let internal = spawn_pa_internal(st.clone(), TEST_SERVICE_TOKEN).await;
+
+    let admin = register(&base, &format!("ph04adm_{}", uniq())).await;
+    let alice = register(&base, &format!("ph04a_{}", uniq())).await;
+    let (_p, m1) = create_provider_and_model(
+        &base,
+        &admin.access,
+        "P-H04",
+        "openai_chat",
+        "https://h04.example.com/v1",
+        "sk-h04",
+        "gpt-h04",
+        "llm",
+        64_000,
+    )
+    .await;
+    grant_models(&base, &admin.access, &alice.id, &[&m1]).await;
+    let dm = put_pa(
+        &base,
+        &alice.access,
+        json!({"enabled": true, "primary_model_id": &m1}),
+    )
+    .await
+    .1["dm_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let alice_uuid = Uuid::parse_str(&alice.id).unwrap();
+
+    let mut ws = open_ws(&base, &alice).await;
+    ws_send(
+        &mut ws,
+        &dm,
+        json!({"client_msg_id": "h04-1", "content": "停用前待处理消息"}),
+    )
+    .await;
+    assert_eq!(count_inputs(&st.pool, alice_uuid, None).await, 1);
+
+    // 停用个人 Agent：pending 输入立即标记为 failed / personal_agent_disabled
+    assert_eq!(
+        put_pa(&base, &alice.access, json!({"enabled": false}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(count_inputs(&st.pool, alice_uuid, None).await, 1);
+    let (in1_id, st1, err1): (Uuid, String, Option<String>) = sqlx::query_as(
+        "SELECT id, status, last_error FROM agent_inputs WHERE owner_id = $1",
+    )
+    .bind(alice_uuid)
+    .fetch_one(&st.pool)
+    .await
+    .unwrap();
+    assert_eq!(st1, "failed");
+    assert_eq!(err1.as_deref(), Some("personal_agent_disabled"));
+
+    // 重新启用个人 Agent：/claim 不得领取停用前遗留输入，且该输入禁止 retry
+    assert_eq!(
+        put_pa(&base, &alice.access, json!({"enabled": true}))
+            .await
+            .0,
+        200
+    );
+    let (code, empty_claim) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"owner_id": &alice.id})),
+    )
+    .await;
+    assert_eq!(code, 200, "{empty_claim}");
+    assert_eq!(empty_claim["claimed"], false);
+    assert!(empty_claim["job"].is_null());
+    assert_eq!(
+        api_req(
+            &base,
+            Some(&alice.access),
+            Method::POST,
+            &format!("/v1/personal-agent/inputs/{in1_id}/retry"),
+            None,
+        )
+        .await
+        .0,
+        409
+    );
+
+    // 重新启用后的新消息正常入队与领取
+    ws_send(
+        &mut ws,
+        &dm,
+        json!({"client_msg_id": "h04-2", "content": "重开后新消息"}),
+    )
+    .await;
+    let (code, new_claim) = internal_req(
+        &internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({"owner_id": &alice.id})),
+    )
+    .await;
+    assert_eq!(code, 200, "{new_claim}");
+    assert_eq!(new_claim["claimed"], true);
+    assert_ne!(new_claim["job"]["lease"]["input_id"], in1_id.to_string());
+    assert_eq!(count_inputs(&st.pool, alice_uuid, None).await, 2);
+}

@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/xie-fan/agent/agent"
 	"github.com/xie-fan/agent/ai"
@@ -41,6 +44,14 @@ type ownerSession struct {
 	agent     *agent.Agent
 	session   *agent.Session
 	compactor *compaction.AsyncSummary
+	secrets   *secretStore
+}
+
+func (s *ownerSession) SetExtraSecrets(secrets []string) {
+	if s == nil || s.secrets == nil {
+		return
+	}
+	s.secrets.Set(secrets)
 }
 
 func (s *ownerSession) Close() {
@@ -102,6 +113,7 @@ func (c *sessionCache) GetOrOpen(
 	c.mu.Lock()
 	existing := c.sessions[ownerID]
 	if existing != nil && existing.fp == want {
+		existing.SetExtraSecrets(collectJobSecrets(cfg.ServiceToken, job))
 		c.mu.Unlock()
 		return existing, nil
 	}
@@ -129,11 +141,8 @@ func (c *sessionCache) GetOrOpen(
 	}
 	wrappedPrimary := media.WrapModel(primaryLLM)
 
-	sessionSecrets := []string{job.Models.Primary.APIKey}
-	if job.Models.Summary != nil {
-		sessionSecrets = append(sessionSecrets, job.Models.Summary.APIKey)
-	}
-	sdkLog := sdkLoggerAdapter{logger: logger, secrets: sessionSecrets}
+	secretSt := newSecretStore(collectJobSecrets(cfg.ServiceToken, job))
+	sdkLog := sdkLoggerAdapter{logger: logger, store: secretSt}
 
 	var compactor *compaction.AsyncSummary
 	if job.Models.Summary != nil {
@@ -143,7 +152,7 @@ func (c *sessionCache) GetOrOpen(
 			if err != nil {
 				logger.Warn("summary model init failed; continuing without compaction",
 					"owner_id", ownerID, "summary_model_id", job.Models.Summary.ID,
-					"err", models.RedactSecrets(err.Error(), sessionSecrets...))
+					"err", models.RedactSecrets(err.Error(), secretSt.Get()...))
 				summaryLLM = nil
 			}
 		}
@@ -151,7 +160,7 @@ func (c *sessionCache) GetOrOpen(
 			compactor, err = buildCompactor(summaryLLM, job.Models.Primary, cfg, sdkLog)
 			if err != nil {
 				logger.Warn("compactor init failed; continuing without compaction",
-					"owner_id", ownerID, "err", models.RedactSecrets(err.Error(), sessionSecrets...))
+					"owner_id", ownerID, "err", models.RedactSecrets(err.Error(), secretSt.Get()...))
 				compactor = nil
 			}
 		}
@@ -194,6 +203,7 @@ func (c *sessionCache) GetOrOpen(
 		agent:     ag,
 		session:   sess,
 		compactor: compactor,
+		secrets:   secretSt,
 	}
 
 	c.mu.Lock()
@@ -245,12 +255,62 @@ func (c *sessionCache) CloseAll() {
 	}
 }
 
+func (c *sessionCache) CloseAllWithTimeout(timeout time.Duration) bool {
+	c.mu.Lock()
+	all := make([]*ownerSession, 0, len(c.sessions))
+	for _, s := range c.sessions {
+		all = append(all, s)
+	}
+	clear(c.sessions)
+	c.mu.Unlock()
+	if len(all) == 0 {
+		return true
+	}
+
+	var wg sync.WaitGroup
+	for _, s := range all {
+		wg.Go(s.Close)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	if timeout <= 0 {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
 func buildPlugins(client *chatapi.Client, taskMgr *task.Manager, compactor *compaction.AsyncSummary, allowTools bool, extra []agent.Plugin) []agent.Plugin {
 	if !allowTools {
-		if compactor == nil {
+		capHint := len(extra)
+		if compactor != nil {
+			capHint++
+		}
+		if capHint == 0 {
 			return nil
 		}
-		return []agent.Plugin{agent.HooksPlugin("compaction", agent.CompactionHooks(compactor))}
+		plugins := make([]agent.Plugin, 0, capHint)
+		if compactor != nil {
+			plugins = append(plugins, agent.HooksPlugin("compaction", agent.CompactionHooks(compactor)))
+		}
+		plugins = append(plugins, extra...)
+		return plugins
 	}
 	var c agent.Compactor
 	if compactor != nil {
@@ -297,23 +357,53 @@ func buildCompactor(summaryModel ai.Model, primary chatapi.ResolvedModelConfig, 
 	})
 }
 
+type secretStore struct {
+	secrets atomic.Pointer[[]string]
+}
+
+func newSecretStore(secrets []string) *secretStore {
+	s := &secretStore{}
+	s.Set(secrets)
+	return s
+}
+
+func (s *secretStore) Set(secrets []string) {
+	if s == nil {
+		return
+	}
+	cloned := slices.Clone(secrets)
+	s.secrets.Store(&cloned)
+}
+
+func (s *secretStore) Get() []string {
+	if s == nil {
+		return nil
+	}
+	p := s.secrets.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
 // sdkLoggerAdapter bridges *slog.Logger to agent.Logger while redacting provider secrets.
 type sdkLoggerAdapter struct {
-	logger  *slog.Logger
-	secrets []string
+	logger *slog.Logger
+	store  *secretStore
 }
 
 func (a sdkLoggerAdapter) sanitize(args []any) []any {
-	if len(a.secrets) == 0 || len(args) == 0 {
+	secrets := a.store.Get()
+	if len(secrets) == 0 || len(args) == 0 {
 		return args
 	}
 	out := make([]any, len(args))
 	for i, v := range args {
 		switch tv := v.(type) {
 		case string:
-			out[i] = models.RedactSecrets(tv, a.secrets...)
+			out[i] = models.RedactSecrets(tv, secrets...)
 		case error:
-			out[i] = models.RedactSecrets(tv.Error(), a.secrets...)
+			out[i] = models.RedactSecrets(tv.Error(), secrets...)
 		default:
 			out[i] = v
 		}
@@ -323,21 +413,21 @@ func (a sdkLoggerAdapter) sanitize(args []any) []any {
 
 func (a sdkLoggerAdapter) Debug(msg string, args ...any) {
 	if a.logger != nil {
-		a.logger.Debug(models.RedactSecrets(msg, a.secrets...), a.sanitize(args)...)
+		a.logger.Debug(models.RedactSecrets(msg, a.store.Get()...), a.sanitize(args)...)
 	}
 }
 func (a sdkLoggerAdapter) Info(msg string, args ...any) {
 	if a.logger != nil {
-		a.logger.Info(models.RedactSecrets(msg, a.secrets...), a.sanitize(args)...)
+		a.logger.Info(models.RedactSecrets(msg, a.store.Get()...), a.sanitize(args)...)
 	}
 }
 func (a sdkLoggerAdapter) Warn(msg string, args ...any) {
 	if a.logger != nil {
-		a.logger.Warn(models.RedactSecrets(msg, a.secrets...), a.sanitize(args)...)
+		a.logger.Warn(models.RedactSecrets(msg, a.store.Get()...), a.sanitize(args)...)
 	}
 }
 func (a sdkLoggerAdapter) Error(msg string, args ...any) {
 	if a.logger != nil {
-		a.logger.Error(models.RedactSecrets(msg, a.secrets...), a.sanitize(args)...)
+		a.logger.Error(models.RedactSecrets(msg, a.store.Get()...), a.sanitize(args)...)
 	}
 }

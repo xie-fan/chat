@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -31,6 +32,8 @@ const (
 	maxRenewInterval     = 30 * time.Second
 	maxCommitAttempts    = 3
 	maxUsageRecordsLimit = 200
+	maxTranscriptRunes   = 32000
+	maxLanguageRunes     = 32
 )
 
 var errLeaseLost = errors.New("runner: input lease lost")
@@ -167,6 +170,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 
 		job := *resp.Job
+		claimedAtLocal := time.Now()
 		backoff = r.cfg.PollMin
 		wg.Go(func() {
 			defer func() {
@@ -178,12 +182,13 @@ func (r *Runner) Run(ctx context.Context) error {
 				return
 			}
 			defer release()
-			r.handleJob(runCtx, job)
+			r.handleJob(runCtx, job, claimedAtLocal)
 		})
 	}
 
 shutdown:
 	cancelRuns()
+	shutdownDeadline := time.Now().Add(r.cfg.ShutdownTimeout)
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -197,7 +202,10 @@ shutdown:
 		r.logger.Warn("graceful shutdown timeout reached before all workers exited",
 			"timeout", r.cfg.ShutdownTimeout)
 	}
-	r.sessions.CloseAll()
+	if !r.sessions.CloseAllWithTimeout(max(time.Until(shutdownDeadline), 0)) {
+		r.logger.Warn("graceful shutdown timeout reached before all sessions closed",
+			"timeout", r.cfg.ShutdownTimeout)
+	}
 	return nil
 }
 
@@ -252,7 +260,7 @@ func (r *Runner) sleepOrWake(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
+func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob, claimedAtLocal time.Time) {
 	secrets := collectJobSecrets(r.cfg.ServiceToken, job)
 	turnCtx, cancelTurn := context.WithCancelCause(parentCtx)
 	defer cancelTurn(nil)
@@ -260,7 +268,7 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 	renewCtx, stopRenew := context.WithCancel(turnCtx)
 	var renewWG sync.WaitGroup
 	renewWG.Go(func() {
-		r.runLeaseRenewer(renewCtx, job.Lease, func(cause error) {
+		r.runLeaseRenewer(renewCtx, job.Lease, claimedAtLocal, func(cause error) {
 			cancelTurn(cause)
 		})
 	})
@@ -476,32 +484,38 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 	replyText := strings.TrimSpace(res.Output)
 
 	// If this is a pending offline_reconnect turn and the primary model replied without calling
-	// resolve_recovery_operation, give it one bounded reminder and fall back safely if still unresolved.
+	// resolve_recovery_operation, give it one bounded reminder (if tools are enabled) and fall back safely if still unresolved.
+	var fallbackUpdated bool
 	if isPendingOfflineReconnectScope(scope) && scope.ReconcileUsed != nil && !scope.ReconcileUsed.Load() {
-		remRes, remErr := sess.session.SendMessage(execCtx, ai.UserText(buildOfflineReconcileReminder(scope.Reconcile)), onAgentEvent)
-		allUsage = append(allUsage, collectUsageRecords(nil, remRes, job.Models)...)
-		if remErr != nil {
-			sess.store.DiscardTurn()
-			r.sessions.Evict(job.Lease.OwnerID)
-			if chatapi.IsLeaseLostError(remErr) {
-				onLeaseLost(remErr)
+		if job.Models.Primary.Capabilities.Tools {
+			remRes, remErr := sess.session.SendMessage(execCtx, ai.UserText(buildOfflineReconcileReminder(scope.Reconcile)), onAgentEvent)
+			allUsage = append(allUsage, collectUsageRecords(nil, remRes, job.Models)...)
+			if len(allUsage) > maxUsageRecordsLimit {
+				allUsage = allUsage[:maxUsageRecordsLimit]
 			}
-			if r.checkAborted(parentCtx, turnCtx, job.Lease.OwnerID) {
+			if remErr != nil {
+				sess.store.DiscardTurn()
+				r.sessions.Evict(job.Lease.OwnerID)
+				if chatapi.IsLeaseLostError(remErr) {
+					onLeaseLost(remErr)
+				}
+				if r.checkAborted(parentCtx, turnCtx, job.Lease.OwnerID) {
+					return
+				}
+				stopRenewer()
+				code, notice := classifyModelError(remErr)
+				r.commitFailWithRetry(parentCtx, job.Lease.InputID, job.Lease.Token, chatapi.FailReq{
+					ErrorCode:    code,
+					ErrorMessage: remErr.Error(),
+					UserNotice:   new(notice),
+					Retryable:    true,
+					Usage:        allUsage,
+				}, secrets)
 				return
 			}
-			stopRenewer()
-			code, notice := classifyModelError(remErr)
-			r.commitFailWithRetry(parentCtx, job.Lease.InputID, job.Lease.Token, chatapi.FailReq{
-				ErrorCode:    code,
-				ErrorMessage: remErr.Error(),
-				UserNotice:   new(notice),
-				Retryable:    true,
-				Usage:        allUsage,
-			}, secrets)
-			return
-		}
-		if trimmed := strings.TrimSpace(remRes.Output); trimmed != "" {
-			replyText = trimmed
+			if trimmed := strings.TrimSpace(remRes.Output); trimmed != "" {
+				replyText = trimmed
+			}
 		}
 		if !scope.ReconcileUsed.Load() {
 			fallbackReply, fbErr := r.fallbackPendingOfflineReconcile(execCtx, scope, job, replyText)
@@ -524,6 +538,9 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 				}, secrets)
 				return
 			}
+			if fallbackReply != replyText {
+				fallbackUpdated = true
+			}
 			replyText = fallbackReply
 		}
 	}
@@ -545,6 +562,9 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 		return
 	}
 	replyText = truncateReply(replyText, maxReplyRunes)
+	if fallbackUpdated && replyText != "" {
+		sess.store.ReplaceFinalAssistantText(replyText)
+	}
 
 	historyAppend, checkpoint, err := sess.store.StagedDelta()
 	if err != nil {
@@ -591,7 +611,11 @@ func (r *Runner) handleJob(parentCtx context.Context, job chatapi.ClaimJob) {
 		return
 	}
 
-	r.sessions.UpdateCommitted(job.Lease.OwnerID, sess, finResp.HistoryVersion, finResp.LastHistorySeq, finResp.CompactedThroughSeq)
+	if fallbackUpdated {
+		r.sessions.Evict(job.Lease.OwnerID)
+	} else {
+		r.sessions.UpdateCommitted(job.Lease.OwnerID, sess, finResp.HistoryVersion, finResp.LastHistorySeq, finResp.CompactedThroughSeq)
+	}
 	r.logger.Info("input turn finished",
 		"owner_id", job.Lease.OwnerID,
 		"input_id", job.Lease.InputID,
@@ -901,6 +925,9 @@ func (r *Runner) transcribeVoiceMessages(
 			}, false
 		}
 
+		text = truncateRunesSimple(text, maxTranscriptRunes)
+		lang = truncateRunesSimple(lang, maxLanguageRunes)
+
 		_, err = r.client.SaveTranscript(turnCtx, job.Lease.InputID, job.Lease.Token, msg.ID, chatapi.SaveTranscriptReq{
 			Transcript:    text,
 			Language:      lang,
@@ -928,8 +955,10 @@ func (r *Runner) transcribeVoiceMessages(
 	return usage, nil, false
 }
 
-func (r *Runner) runLeaseRenewer(ctx context.Context, lease chatapi.LeaseView, onLost func(error)) {
-	claimNow := time.Now()
+func (r *Runner) runLeaseRenewer(ctx context.Context, lease chatapi.LeaseView, claimedAtLocal time.Time, onLost func(error)) {
+	if claimedAtLocal.IsZero() {
+		claimedAtLocal = time.Now()
+	}
 	ttl := lease.ExpiresAt.Sub(lease.ClaimedAt)
 	if ttl <= 0 {
 		ttl = r.cfg.LeaseTTL
@@ -937,13 +966,18 @@ func (r *Runner) runLeaseRenewer(ctx context.Context, lease chatapi.LeaseView, o
 	hasServerClock := !lease.ClaimedAt.IsZero()
 	var serverOffset time.Duration
 	if hasServerClock {
-		serverOffset = lease.ClaimedAt.Sub(claimNow)
+		serverOffset = lease.ClaimedAt.Sub(claimedAtLocal)
 	}
-	localDeadline := claimNow.Add(ttl)
+	localDeadline := claimedAtLocal.Add(ttl)
+	if time.Until(localDeadline) <= 0 {
+		onLost(errLeaseLost)
+		return
+	}
 	interval := min(max(ttl/3, minRenewInterval), maxRenewInterval)
 	leaseSecs := uint64(max(int64(r.cfg.LeaseTTL/time.Second), 1))
 
-	timer := time.NewTimer(interval)
+	initialDelay := max(interval-time.Since(claimedAtLocal), 0)
+	timer := time.NewTimer(initialDelay)
 	defer timer.Stop()
 
 	for {
@@ -1046,14 +1080,23 @@ func (r *Runner) commitFinishWithRecovery(
 	// Fallback: response may have been lost after Rust committed the transaction.
 	statusCtx, cancel := context.WithTimeout(parentCtx, r.cfg.HTTPTimeout)
 	defer cancel()
-	status, err := r.client.GetInputStatus(statusCtx, inputID)
-	if err == nil && status.Status == "done" && len(status.Result) > 0 {
-		var recovered chatapi.FinishResp
-		if json.Unmarshal(status.Result, &recovered) == nil &&
-			recovered.InputID == inputID &&
-			recovered.Status == "done" &&
-			recovered.HistoryVersion == req.BaseHistoryVersion+1 {
-			return recovered, nil
+	status, err := r.client.GetInputStatus(statusCtx, inputID, leaseToken)
+	if err == nil && status.Status == "done" {
+		if status.LeaseMatches == nil || !*status.LeaseMatches {
+			return chatapi.FinishResp{}, &chatapi.APIError{
+				StatusCode: http.StatusConflict,
+				Code:       "lease_superseded",
+				Message:    "input already finished by another lease",
+			}
+		}
+		if len(status.Result) > 0 {
+			var recovered chatapi.FinishResp
+			if json.Unmarshal(status.Result, &recovered) == nil &&
+				recovered.InputID == inputID &&
+				recovered.Status == "done" &&
+				recovered.HistoryVersion == req.BaseHistoryVersion+1 {
+				return recovered, nil
+			}
 		}
 	}
 	return chatapi.FinishResp{}, lastErr
@@ -1082,13 +1125,28 @@ func (r *Runner) commitFailWithRetry(
 			return
 		}
 		if apiErr, ok := errors.AsType[*chatapi.APIError](err); ok && !apiErr.IsTransient() {
+			r.logger.Warn("fail commit rejected permanently",
+				"input_id", inputID,
+				"attempt", attempt+1,
+				"status", apiErr.StatusCode,
+				"code", apiErr.Code,
+				"error_code", req.ErrorCode,
+				"error_message", req.ErrorMessage,
+				"err", models.RedactSecrets(err.Error(), secrets...))
 			return
 		}
 		if attempt+1 < maxCommitAttempts {
 			if !sleepCtx(parentCtx, r.cfg.InternalRetryDelay*time.Duration(attempt+1)) {
 				return
 			}
+			continue
 		}
+		r.logger.Error("fail commit exhausted retries",
+			"input_id", inputID,
+			"attempts", maxCommitAttempts,
+			"error_code", req.ErrorCode,
+			"error_message", req.ErrorMessage,
+			"err", models.RedactSecrets(err.Error(), secrets...))
 	}
 }
 

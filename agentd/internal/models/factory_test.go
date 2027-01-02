@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -162,5 +163,67 @@ func TestFactoryBuildsProvidersAndBlocksCrossOriginRedirect(t *testing.T) {
 	}
 	if got := RedactSecrets("failed with "+secretKey, secretKey); strings.Contains(got, secretKey) {
 		t.Fatalf("RedactSecrets leaked key: %s", got)
+	}
+}
+
+func TestRedactSecretsComprehensive(t *testing.T) {
+	const (
+		rawSecret     = "sk/abc+123=xyz 99"
+		shortSecret   = "abc"
+		prefixSecret  = "tok-1234"
+		longerSecret  = "tok-12345678"
+		bearerSecret  = "bearer-secret-999"
+		queryTokenVal = "AIzaSySecretValue"
+	)
+
+	in := fmt.Sprintf(
+		`raw=%s q=%s p=%s short=%s long=%s url=https://alice:s3cr3t@api.example.com/v1?X-Goog-Api-Key=%s&foo=bar&Token=abc#frag safe=https://api.example.com/u/@me?email=a@b.com&monkey=123 json={"Authorization":"Bearer %s","ok":true} paren=(bearer %s)`,
+		rawSecret,
+		url.QueryEscape(rawSecret),
+		url.PathEscape(rawSecret),
+		shortSecret,
+		longerSecret,
+		queryTokenVal,
+		bearerSecret,
+		"tok-paren",
+	)
+
+	got := RedactSecrets(in, rawSecret, shortSecret, prefixSecret, longerSecret)
+
+	for _, forbidden := range []string{
+		rawSecret,
+		url.QueryEscape(rawSecret),
+		url.PathEscape(rawSecret),
+		longerSecret,
+		prefixSecret,
+		"alice:s3cr3t",
+		"s3cr3t",
+		queryTokenVal,
+		"Token=abc",
+		bearerSecret,
+		"tok-paren",
+	} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("RedactSecrets leaked %q in %q", forbidden, got)
+		}
+	}
+
+	for _, mustKeep := range []string{
+		"short=" + shortSecret, // len < 4 must not be redacted
+		"long=[REDACTED]",      // longest-first avoids "[REDACTED]5678"
+		"https://[REDACTED]@api.example.com/v1",
+		"X-Goog-Api-Key=[REDACTED]&foo=bar&Token=[REDACTED]#frag",
+		"https://api.example.com/u/@me?email=a@b.com&monkey=123",
+		`"Authorization":"Bearer [REDACTED]","ok":true`,
+		"paren=(Bearer [REDACTED])",
+	} {
+		if !strings.Contains(got, mustKeep) {
+			t.Fatalf("RedactSecrets missing expected substring %q in %q", mustKeep, got)
+		}
+	}
+
+	// Idempotent across repeated calls.
+	if second := RedactSecrets(got, rawSecret, prefixSecret, longerSecret); second != got {
+		t.Fatalf("RedactSecrets not idempotent:\nfirst:  %s\nsecond: %s", got, second)
 	}
 }

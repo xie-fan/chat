@@ -247,6 +247,7 @@ type InputStatusResp struct {
 	HistoryVersion      int64           `json:"history_version"`
 	LastHistorySeq      int64           `json:"last_history_seq"`
 	CompactedThroughSeq int64           `json:"compacted_through_seq"`
+	LeaseMatches        *bool           `json:"lease_matches,omitempty"`
 	ReplyMessageID      *string         `json:"reply_message_id"`
 	LastError           *string         `json:"last_error"`
 	Result              json.RawMessage `json:"result"`

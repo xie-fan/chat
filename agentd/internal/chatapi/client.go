@@ -2,6 +2,7 @@ package chatapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,8 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +28,10 @@ var (
 	ErrRedirectRejected = errors.New("chatapi: redirect rejected to protect service credentials")
 	// ErrAttachmentTooLarge is returned when an attachment exceeds the configured byte cap.
 	ErrAttachmentTooLarge = errors.New("chatapi: attachment exceeds size limit")
+
+	urlUserinfoRegexp       = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#@"'<>]+)(@)`)
+	urlSensitiveQueryRegexp = regexp.MustCompile(`(?i)([?&])(key|api_key|apikey|token|access_token|secret|auth|sig|signature|x-goog-api-key|x-api-key)=(?:\[REDACTED\]|[^\s&#"'\}\],\)]+)`)
+	bearerTokenRegexp       = regexp.MustCompile(`(?i)\bBearer[ \t]+(?:\[REDACTED\]|[^\s"'\}\],\)]+)`)
 )
 
 // APIError represents an HTTP error returned by the Rust internal personal-agent API.
@@ -123,10 +130,11 @@ func (c *Client) Claim(ctx context.Context, req ClaimReq) (ClaimResp, error) {
 }
 
 // GetInputStatus calls GET /internal/agent/inputs/{input_id}.
-func (c *Client) GetInputStatus(ctx context.Context, inputID string) (InputStatusResp, error) {
+// When leaseToken is non-empty, it sends x-agent-lease-token so the server evaluates lease_matches.
+func (c *Client) GetInputStatus(ctx context.Context, inputID, leaseToken string) (InputStatusResp, error) {
 	var resp InputStatusResp
 	path := "/internal/agent/inputs/" + url.PathEscape(inputID)
-	err := c.doJSON(ctx, http.MethodGet, path, "", nil, &resp)
+	err := c.doJSON(ctx, http.MethodGet, path, leaseToken, nil, &resp)
 	return resp, err
 }
 
@@ -251,13 +259,13 @@ func (c *Client) DownloadAttachment(ctx context.Context, inputID, leaseToken, at
 	path := "/internal/agent/inputs/" + url.PathEscape(inputID) + "/attachments/" + url.PathEscape(attachmentID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
-		return DownloadedAttachment{}, fmt.Errorf("chatapi: create download request: %w", err)
+		return DownloadedAttachment{}, c.sanitizeTransportErr("create download request", err, leaseToken)
 	}
 	c.applyAuth(req, leaseToken)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return DownloadedAttachment{}, c.sanitizeTransportErr("download attachment", err)
+		return DownloadedAttachment{}, c.sanitizeTransportErr("download attachment", err, leaseToken)
 	}
 	defer resp.Body.Close()
 
@@ -274,7 +282,7 @@ func (c *Client) DownloadAttachment(ctx context.Context, inputID, leaseToken, at
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return DownloadedAttachment{}, fmt.Errorf("chatapi: read attachment body: %w", err)
+		return DownloadedAttachment{}, c.sanitizeTransportErr("read attachment body", err, leaseToken)
 	}
 	truncated := false
 	if int64(len(data)) > maxBytes {
@@ -395,7 +403,7 @@ func (c *Client) doJSON(ctx context.Context, method, path, leaseToken string, bo
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
-		return fmt.Errorf("chatapi: create %s %s: %w", method, path, err)
+		return c.sanitizeTransportErr("create "+method+" "+path, err, leaseToken)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -405,7 +413,7 @@ func (c *Client) doJSON(ctx context.Context, method, path, leaseToken string, bo
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return c.sanitizeTransportErr(method+" "+path, err)
+		return c.sanitizeTransportErr(method+" "+path, err, leaseToken)
 	}
 	defer resp.Body.Close()
 
@@ -429,14 +437,102 @@ func (c *Client) applyAuth(req *http.Request, leaseToken string) {
 	}
 }
 
-func (c *Client) sanitizeTransportErr(op string, err error) error {
+type sanitizedInnerErr struct {
+	msg     string
+	timeout bool
+}
+
+func (e sanitizedInnerErr) Error() string { return e.msg }
+func (e sanitizedInnerErr) Timeout() bool { return e.timeout }
+
+func (c *Client) sanitizeTransportErr(op string, err error, extraTokens ...string) error {
 	if errors.Is(err, ErrRedirectRejected) {
 		return fmt.Errorf("chatapi: %s: %w", op, ErrRedirectRejected)
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
+	if errors.Is(err, context.Canceled) {
+		if err == context.Canceled {
+			return err
+		}
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			return fmt.Errorf("chatapi: %s: %w", op, &url.Error{
+				Op:  c.scrubSecrets(urlErr.Op, extraTokens...),
+				URL: c.scrubSecrets(urlErr.URL, extraTokens...),
+				Err: context.Canceled,
+			})
+		}
+		return fmt.Errorf("chatapi: %s (%s): %w", op, c.scrubSecrets(err.Error(), extraTokens...), context.Canceled)
 	}
-	return fmt.Errorf("chatapi: %s: %w", op, err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		if err == context.DeadlineExceeded {
+			return err
+		}
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			return fmt.Errorf("chatapi: %s: %w", op, &url.Error{
+				Op:  c.scrubSecrets(urlErr.Op, extraTokens...),
+				URL: c.scrubSecrets(urlErr.URL, extraTokens...),
+				Err: context.DeadlineExceeded,
+			})
+		}
+		return fmt.Errorf("chatapi: %s (%s): %w", op, c.scrubSecrets(err.Error(), extraTokens...), context.DeadlineExceeded)
+	}
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		cleanInnerMsg := ""
+		if urlErr.Err != nil {
+			cleanInnerMsg = c.scrubSecrets(urlErr.Err.Error(), extraTokens...)
+		}
+		cleanURLErr := &url.Error{
+			Op:  c.scrubSecrets(urlErr.Op, extraTokens...),
+			URL: c.scrubSecrets(urlErr.URL, extraTokens...),
+			Err: sanitizedInnerErr{msg: cleanInnerMsg, timeout: urlErr.Timeout()},
+		}
+		return fmt.Errorf("chatapi: %s: %w", op, cleanURLErr)
+	}
+	return errors.New("chatapi: " + op + ": " + c.scrubSecrets(err.Error(), extraTokens...))
+}
+
+func (c *Client) scrubSecrets(text string, extraTokens ...string) string {
+	if text == "" {
+		return ""
+	}
+	out := urlUserinfoRegexp.ReplaceAllString(text, "${1}[REDACTED]${3}")
+	out = urlSensitiveQueryRegexp.ReplaceAllString(out, "${1}${2}=[REDACTED]")
+	out = bearerTokenRegexp.ReplaceAllString(out, "Bearer [REDACTED]")
+
+	seen := make(map[string]struct{}, (len(extraTokens)+1)*3)
+	var needles []string
+	addNeedle := func(v string) {
+		if len(v) < 4 {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		needles = append(needles, v)
+	}
+	addRawSecret := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if len(s) < 4 {
+			return
+		}
+		addNeedle(s)
+		addNeedle(url.QueryEscape(s))
+		addNeedle(url.PathEscape(s))
+	}
+	addRawSecret(c.serviceToken)
+	for _, tok := range extraTokens {
+		addRawSecret(tok)
+	}
+	slices.SortFunc(needles, func(a, b string) int {
+		if d := cmp.Compare(len(b), len(a)); d != 0 {
+			return d
+		}
+		return cmp.Compare(a, b)
+	})
+	for _, s := range needles {
+		out = strings.ReplaceAll(out, s, "[REDACTED]")
+	}
+	return out
 }
 
 func parseAPIError(resp *http.Response) error {
