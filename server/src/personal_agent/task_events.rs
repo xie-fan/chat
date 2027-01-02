@@ -186,7 +186,8 @@ fn sanitize_delivered_attachments(val: Option<&Value>) -> Value {
 
 /// 按原生回合/审批/子会话阶段计算稳定去重键：
 /// - 同一审批请求 (`kind=waiting` + `approval_id`) 无论跨通道重生多少次 `event_id`，归并到同一条事件；
-/// - 同一原生回合 (`native_turn_id` + 可选 `child_conversation_id`) 的终态/等待/进展阶段各自归并；
+/// - 同一原生回合 (`native_turn_id` + 可选 `child_conversation_id`) 的终态/等待阶段各自归并；
+/// - `"progress"` 不参与 `native_dedup_key` 归并，保留同回合内多条独立进展事件（仍受 `(host_id, external_event_id)` 精确重试去重）；
 /// - 无 `turn_id` 且无 `approval_id` 时返回 `None`，绝不按目录/正文/最近一条误吞不同回合。
 pub(crate) fn compute_native_dedup_key(
     kind: &str,
@@ -207,11 +208,59 @@ pub(crate) fn compute_native_dedup_key(
     let phase = match kind {
         "completed" | "failed" | "canceled" => "terminal",
         "waiting" => "waiting",
-        "progress" => "progress",
         _ => return None,
     };
     let digest = sha256_hex_json(&json!({ "turn": tid, "child": child }));
     Some(format!("turn:{phase}:{}", &digest[..32]))
+}
+
+async fn event_summary_already_settled_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    existing: &EventRow,
+) -> AppResult<bool> {
+    if existing.reply_message_id.is_some() {
+        return Ok(true);
+    }
+    let Some(iid) = existing.input_id else {
+        return Ok(true);
+    };
+    let status = sqlx::query_scalar::<_, String>("SELECT status FROM agent_inputs WHERE id = $1")
+        .bind(iid)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(!matches!(status.as_deref(), Some("pending" | "claimed")))
+}
+
+async fn resolve_artifact_reply_target_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    existing: &EventRow,
+) -> AppResult<Option<Uuid>> {
+    if let Some(rm) = existing.reply_message_id {
+        return Ok(Some(rm));
+    }
+    if let Some(oid) = existing.operation_id {
+        if let Some(rm) = sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT reply_message_id FROM agent_operations WHERE id = $1 AND owner_id = $2",
+        )
+        .bind(oid)
+        .bind(owner_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten()
+        {
+            return Ok(Some(rm));
+        }
+    }
+    let task_rm = sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT reply_message_id FROM agent_tasks WHERE id = $1 AND owner_id = $2",
+    )
+    .bind(existing.task_id)
+    .bind(owner_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
+    Ok(task_rm)
 }
 
 pub(crate) fn merge_artifact_arrays(existing: &Value, incoming: &Value) -> (Value, bool) {
@@ -548,38 +597,46 @@ pub async fn ingest_host_task_event(
         .execute(&mut *tx)
         .await?;
 
-    let (pa_enabled, owner_disabled, agent_disabled) = sqlx::query_as::<_, (bool, bool, bool)>(
-        "SELECT pa.enabled, (ou.disabled_at IS NOT NULL), (au.disabled_at IS NOT NULL)
-           FROM personal_agents pa
-           JOIN users ou ON ou.id = pa.owner_id
-           JOIN users au ON au.id = pa.agent_user_id
-          WHERE pa.owner_id = $1
-          FOR UPDATE OF pa",
-    )
-    .bind(owner_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let (agent_user_id, pa_enabled, owner_disabled, agent_disabled) =
+        sqlx::query_as::<_, (Uuid, bool, bool, bool)>(
+            "SELECT pa.agent_user_id, pa.enabled, (ou.disabled_at IS NOT NULL), (au.disabled_at IS NOT NULL)
+               FROM personal_agents pa
+               JOIN users ou ON ou.id = pa.owner_id
+               JOIN users au ON au.id = pa.agent_user_id
+              WHERE pa.owner_id = $1
+              FOR UPDATE OF pa",
+        )
+        .bind(owner_id)
+        .fetch_one(&mut *tx)
+        .await?;
 
-    let (result, should_wake) = ingest_host_task_event_in_tx(
-        st,
-        &mut tx,
-        owner_id,
-        dm_id,
-        authenticated_host_id,
-        pa_enabled,
-        owner_disabled,
-        agent_disabled,
-        req,
-        true,
-    )
-    .await?;
+    let (result, should_wake, late_posteds, artifacts_merged) =
+        ingest_host_task_event_with_late_in_tx(
+            st,
+            &mut tx,
+            owner_id,
+            dm_id,
+            Some(agent_user_id),
+            authenticated_host_id,
+            pa_enabled,
+            owner_disabled,
+            agent_disabled,
+            req,
+            true,
+        )
+        .await?;
 
     tx.commit().await?;
-    if !result.duplicate {
-        let emitted = if matches!(
-            result.event.kind.as_str(),
-            "completed" | "failed" | "canceled" | "waiting"
-        ) {
+    for p in &late_posteds {
+        crate::ws::broadcast_posted(st, dm_id, p).await;
+    }
+    if !result.duplicate || !late_posteds.is_empty() || artifacts_merged {
+        let emitted = if !late_posteds.is_empty()
+            || artifacts_merged
+            || matches!(
+                result.event.kind.as_str(),
+                "completed" | "failed" | "canceled" | "waiting"
+            ) {
             detail::emit_task_updated(
                 st,
                 owner_id,
@@ -615,6 +672,37 @@ pub(crate) async fn ingest_host_task_event_in_tx(
     req: HostTaskEventIn,
     allow_enqueue: bool,
 ) -> AppResult<(IngestTaskEventResult, bool)> {
+    let (result, should_wake, _, _) = ingest_host_task_event_with_late_in_tx(
+        st,
+        tx,
+        owner_id,
+        dm_id,
+        None,
+        authenticated_host_id,
+        pa_enabled,
+        owner_disabled,
+        agent_disabled,
+        req,
+        allow_enqueue,
+    )
+    .await?;
+    Ok((result, should_wake))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ingest_host_task_event_with_late_in_tx(
+    st: &SharedState,
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    dm_id: Uuid,
+    agent_user_id: Option<Uuid>,
+    authenticated_host_id: Uuid,
+    pa_enabled: bool,
+    owner_disabled: bool,
+    agent_disabled: bool,
+    req: HostTaskEventIn,
+    allow_enqueue: bool,
+) -> AppResult<(IngestTaskEventResult, bool, Vec<crate::domain::Posted>, bool)> {
     let external_event_id = req.external_event_id.trim();
     if external_event_id.is_empty()
         || external_event_id.chars().count() > MAX_EXTERNAL_EVENT_ID_CHARS
@@ -802,6 +890,8 @@ pub(crate) async fn ingest_host_task_event_in_tx(
                     enqueued_input_id: enqueued,
                 },
                 false,
+                Vec::new(),
+                false,
             ));
         }
         return Err(AppError::coded(
@@ -814,6 +904,7 @@ pub(crate) async fn ingest_host_task_event_in_tx(
     // 1b. 按 (task_id, native_dedup_key) 做原生回合/审批阶段幂等：
     //     跨通道重生的 event_id 或迟到的旧轮回执合并到既有事件，绝不误关下一轮或重复汇报。
     if let Some(existing) = existing_by_dedup {
+        let newly_added_artifacts = !verified_artifact_ids.is_empty();
         let merged = merge_duplicate_event_enrichment_in_tx(
             tx,
             existing,
@@ -832,6 +923,33 @@ pub(crate) async fn ingest_host_task_event_in_tx(
             &verified_artifact_ids,
         )
         .await?;
+        let mut late_posteds = Vec::new();
+        if newly_added_artifacts {
+            if let Some(au_id) =
+                agent_user_id.filter(|_| pa_enabled && !owner_disabled && !agent_disabled)
+            {
+                if event_summary_already_settled_in_tx(tx, &merged).await? {
+                    let reply_to =
+                        resolve_artifact_reply_target_in_tx(tx, owner_id, &merged).await?;
+                    late_posteds = artifacts::deliver_pending_event_artifacts_in_tx(
+                        tx,
+                        owner_id,
+                        dm_id,
+                        au_id,
+                        merged.id,
+                        reply_to,
+                    )
+                    .await?;
+                    if late_posteds.is_empty() {
+                        artifacts::sync_event_artifacts_json_in_tx(tx, owner_id, merged.id).await?;
+                    }
+                } else {
+                    artifacts::sync_event_artifacts_json_in_tx(tx, owner_id, merged.id).await?;
+                }
+            } else {
+                artifacts::sync_event_artifacts_json_in_tx(tx, owner_id, merged.id).await?;
+            }
+        }
         let merged_id = merged.id;
         let task_view = load_task_view_in_tx(st, tx, owner_id, req.task_id).await?;
         let event_view = task_view
@@ -848,6 +966,8 @@ pub(crate) async fn ingest_host_task_event_in_tx(
                 enqueued_input_id: None,
             },
             false,
+            late_posteds,
+            newly_added_artifacts,
         ));
     }
 
@@ -1384,6 +1504,39 @@ pub(crate) async fn ingest_host_task_event_in_tx(
     .bind(event_row_id)
     .fetch_one(&mut **tx)
     .await?;
+
+    let mut late_posteds = Vec::new();
+    let mut artifacts_merged = false;
+    if !verified_artifact_ids.is_empty() {
+        if let Some(au_id) =
+            agent_user_id.filter(|_| pa_enabled && !owner_disabled && !agent_disabled)
+        {
+            if enqueued_input_id.is_none()
+                && event_summary_already_settled_in_tx(tx, &event_row).await?
+            {
+                let reply_to =
+                    resolve_artifact_reply_target_in_tx(tx, owner_id, &event_row).await?;
+                late_posteds = artifacts::deliver_pending_event_artifacts_in_tx(
+                    tx,
+                    owner_id,
+                    dm_id,
+                    au_id,
+                    event_row_id,
+                    reply_to,
+                )
+                .await?;
+                if late_posteds.is_empty() {
+                    artifacts::sync_event_artifacts_json_in_tx(tx, owner_id, event_row_id).await?;
+                }
+            } else {
+                artifacts::sync_event_artifacts_json_in_tx(tx, owner_id, event_row_id).await?;
+            }
+        } else {
+            artifacts::sync_event_artifacts_json_in_tx(tx, owner_id, event_row_id).await?;
+        }
+        artifacts_merged = true;
+    }
+
     let task_view = load_task_view_in_tx(st, tx, owner_id, req.task_id).await?;
     let event_view = task_view
         .events
@@ -1401,6 +1554,8 @@ pub(crate) async fn ingest_host_task_event_in_tx(
             enqueued_input_id,
         },
         should_wake,
+        late_posteds,
+        artifacts_merged,
     ))
 }
 

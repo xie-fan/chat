@@ -46,6 +46,7 @@ pub use hook_ingest::{
     check_harness_preflight_route, ingest_harness_notify, HarnessNotifyIn,
     HarnessNotifyRouteOutcome, HookNativeMeta,
 };
+pub(crate) use hook_ingest::try_settle_revoked_pa_hook_without_host_binding;
 pub(crate) use input::{register_message_in_tx, validate_batch_for_message};
 pub use internal::{build_internal_router, spawn_internal_listener, LEASE_TOKEN_HEADER};
 pub use models::{

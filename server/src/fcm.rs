@@ -372,7 +372,11 @@ async fn dispatch_reminder(
            JOIN memberships m ON m.user_id = s.user_id AND m.conversation_id = $2
            JOIN conversations c ON c.id = m.conversation_id AND c.type = 'dm'
            JOIN messages msg ON msg.id = $3 AND msg.conversation_id = $2 AND msg.deleted_at IS NULL
+           LEFT JOIN conversation_preferences p
+             ON p.conversation_id = m.conversation_id AND p.user_id = m.user_id
           WHERE d.token IS NOT NULL AND s.user_id = $1
+            AND NOT COALESCE(p.mute_forever, false)
+            AND (p.muted_until IS NULL OR p.muted_until <= now())
             AND EXISTS (
                  SELECT 1 FROM refresh_tokens r WHERE r.session_id = s.id
                    AND r.revoked_at IS NULL AND r.expires_at > now())",

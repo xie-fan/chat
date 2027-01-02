@@ -943,31 +943,41 @@ pub async fn bind_host_harness(
     )
     .await?;
 
-    let owns_machine = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(
-             SELECT 1 FROM harness_tokens
-              WHERE id = $1 AND user_id = $2
-         )",
+    let prev_host_id: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT host_id
+           FROM harness_tokens
+          WHERE id = $1 AND user_id = $2
+          FOR UPDATE",
     )
     .bind(req.machine_id)
     .bind(owner_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if !owns_machine {
+    let Some(prev_host_id) = prev_host_id else {
         return Err(AppError::not_found("机器不存在"));
-    }
+    };
 
-    // 保证同一用户在同一宿主上只有唯一有效归属：先解绑旧记录再写入目标记录。
-    sqlx::query(
+    // 保证同一用户在同一宿主上只有唯一有效归属：先解绑旧记录再写入目标记录，
+    // 并立即收敛被顶替机器及原宿主关联的待补提醒，避免后续离开时误提醒。
+    let displaced_ids = sqlx::query_scalar::<_, Uuid>(
         "UPDATE harness_tokens
             SET host_id = NULL, host_bound_at = NULL
-          WHERE user_id = $1 AND host_id = $2 AND id <> $3",
+          WHERE user_id = $1 AND host_id = $2 AND id <> $3
+         RETURNING id",
     )
     .bind(owner_id)
     .bind(host_id)
     .bind(req.machine_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    for displaced_id in displaced_ids {
+        super::notifications::resolve_machine_reminders_in_tx(&mut tx, owner_id, displaced_id)
+            .await?;
+    }
+    if prev_host_id.is_some_and(|old_hid| old_hid != host_id) {
+        super::notifications::resolve_machine_reminders_in_tx(&mut tx, owner_id, req.machine_id)
+            .await?;
+    }
 
     let (machine_name, bound_at): (String, DateTime<Utc>) = sqlx::query_as(
         "UPDATE harness_tokens

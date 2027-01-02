@@ -12,8 +12,34 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::Path;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use uuid::Uuid;
+
+#[cfg(test)]
+fn test_discovery_delays() -> &'static std::sync::Mutex<HashMap<Uuid, Duration>> {
+    static DELAYS: std::sync::OnceLock<std::sync::Mutex<HashMap<Uuid, Duration>>> =
+        std::sync::OnceLock::new();
+    DELAYS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+pub(super) fn set_test_discovery_delay(user_id: Uuid, delay: Option<Duration>) {
+    let mut guard = test_discovery_delays().lock().unwrap();
+    match delay {
+        Some(d) => {
+            guard.insert(user_id, d);
+        }
+        None => {
+            guard.remove(&user_id);
+        }
+    }
+}
+
+#[cfg(test)]
+fn get_test_discovery_delay(user_id: Uuid) -> Option<Duration> {
+    test_discovery_delays().lock().unwrap().get(&user_id).copied()
+}
 
 const SESSION: &str = "mcp-session-id";
 const MAX_CONTENT_CHARS: usize = 16_000;
@@ -756,6 +782,10 @@ async fn maybe_record_hook_project_discovery(
     body: &Value,
     args: &Notification,
 ) {
+    #[cfg(test)]
+    if let Some(delay) = get_test_discovery_delay(target.user_id) {
+        tokio::time::sleep(delay).await;
+    }
     let Some(host_id) = target.binding.host_id else {
         return;
     };
@@ -874,7 +904,6 @@ async fn hook(
         Ok(args) => args,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e),
     };
-    maybe_record_hook_project_discovery(&state, &target, &body, &args).await;
     if args.kind == Kind::Done && !args.force && !args.has_native_identity() {
         let (harness, project) = args.dedup_key();
         let mut rt = state.inner.lock().unwrap();
@@ -882,7 +911,14 @@ async fn hook(
             return Json(json!({"skipped":true,"reason":"recent_mcp_notify"})).into_response();
         }
     }
-    match notify(&state, &target, &args).await {
+    let (_, notify_result) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            maybe_record_hook_project_discovery(&state, &target, &body, &args),
+        ),
+        notify(&state, &target, &args),
+    );
+    match notify_result {
         Ok(value) => Json(value).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, &message),
     }
@@ -890,6 +926,7 @@ async fn hook(
 
 async fn send(req: reqwest::RequestBuilder) -> Result<Value, String> {
     let response = req
+        .timeout(Duration::from_millis(2800))
         .send()
         .await
         .map_err(|e| format!("连接 Chat 失败，{e}"))?;

@@ -359,16 +359,43 @@ async fn rotate_host_token(
     .bind(host_id)
     .execute(&mut *tx)
     .await?;
+    let cleared_owners: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE harness_tokens SET host_id = NULL, host_bound_at = NULL
+          WHERE host_id = $1
+         RETURNING user_id",
+    )
+    .bind(host_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM agent_host_snapshots WHERE host_id = $1")
+        .bind(host_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
-        "UPDATE harness_tokens SET host_id = NULL, host_bound_at = NULL WHERE host_id = $1",
+        "UPDATE agent_events
+            SET deferred_reminder_state = 'resolved'
+          WHERE host_id = $1 AND deferred_reminder_state = 'pending'",
     )
     .bind(host_id)
     .execute(&mut *tx)
     .await?;
+    let grant_owners: Vec<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM acp_host_grants WHERE host_id = $1")
+            .bind(host_id)
+            .fetch_all(&mut *tx)
+            .await?;
     let bundle =
         auth::issue_host_credential(&mut tx, &st.cfg, host_id, Some(uid), "rotated").await?;
     tx.commit().await?;
+    let mut affected_owners: Vec<Uuid> = grant_owners;
+    affected_owners.extend(cleared_owners);
+    affected_owners.sort_unstable();
+    affected_owners.dedup();
+    if !affected_owners.is_empty() {
+        crate::api::notify(&st, &affected_owners, "personal_agent");
+    }
     st.kick_acp_hosts_for_host(host_id, "token_rotated", |c| c.token_id.is_some());
+    crate::supervisor::relay::push_host_grants_sync(&st, host_id, true).await;
     Ok(Json(
         json!({"host_id":bundle.host_id,"host_token":bundle.host_token,"access_token":bundle.access_token,"access_expires_in":bundle.access_expires_in}),
     ))
@@ -470,9 +497,21 @@ async fn upsert_host_grant(
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "UPDATE agent_events
+                SET deferred_reminder_state = 'resolved'
+              WHERE owner_id = $1 AND host_id = $2 AND deferred_reminder_state = 'pending'",
+        )
+        .bind(user_id)
+        .bind(host_id)
+        .execute(&mut *tx)
+        .await?;
     }
     let grants = query_host_grants_with(&mut *tx, host_id).await?;
     tx.commit().await?;
+    if role < HostRole::Operator {
+        crate::api::notify(&st, &[user_id], "personal_agent");
+    }
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
     authz::broadcast_host_acp(
         &st,
@@ -510,8 +549,18 @@ async fn delete_host_grant(
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "UPDATE agent_events
+            SET deferred_reminder_state = 'resolved'
+          WHERE owner_id = $1 AND host_id = $2 AND deferred_reminder_state = 'pending'",
+    )
+    .bind(user_id)
+    .bind(host_id)
+    .execute(&mut *tx)
+    .await?;
     let grants = query_host_grants_with(&mut *tx, host_id).await?;
     tx.commit().await?;
+    crate::api::notify(&st, &[user_id], "personal_agent");
     let payload = serde_json::to_value(&grants).unwrap_or_else(|_| json!([]));
     st.send_to_user(
         user_id,
@@ -551,6 +600,7 @@ async fn delete_host(
     let uid = uid_of(&headers, &st).await?;
     authz::require_host_role(&st.pool, uid, host_id, HostRole::Owner).await?;
     let _lifecycle = st.lock_acp_host(host_id).await;
+    let mut tx = st.pool.begin().await?;
     let running_sessions: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT s.id, w.acp_host_id
            FROM acp_sessions s
@@ -559,7 +609,7 @@ async fn delete_host(
     )
     .bind(host_id)
     .bind(uid)
-    .fetch_all(&st.pool)
+    .fetch_all(&mut *tx)
     .await?;
 
     let att_paths: Vec<String> = sqlx::query_scalar(
@@ -571,24 +621,56 @@ async fn delete_host(
     )
     .bind(host_id)
     .bind(uid)
-    .fetch_all(&st.pool)
+    .fetch_all(&mut *tx)
     .await?;
 
-    sqlx::query(
-        "UPDATE harness_tokens SET host_id = NULL, host_bound_at = NULL WHERE host_id = $1",
+    let grant_owners: Vec<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM acp_host_grants WHERE host_id = $1")
+            .bind(host_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+    let unbound_owners: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE harness_tokens SET host_id = NULL, host_bound_at = NULL
+          WHERE host_id = $1
+         RETURNING user_id",
     )
     .bind(host_id)
-    .execute(&st.pool)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM agent_host_snapshots WHERE host_id = $1")
+        .bind(host_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        "UPDATE agent_events
+            SET deferred_reminder_state = 'resolved'
+          WHERE host_id = $1 AND deferred_reminder_state = 'pending'",
+    )
+    .bind(host_id)
+    .execute(&mut *tx)
     .await?;
 
     let deleted_grant_version: Option<i64> =
         sqlx::query_scalar("DELETE FROM acp_hosts WHERE id = $1 RETURNING grant_version")
             .bind(host_id)
-            .fetch_optional(&st.pool)
+            .fetch_optional(&mut *tx)
             .await?;
     let Some(deleted_grant_version) = deleted_grant_version else {
         return Err(AppError::not_found("host not found"));
     };
+    tx.commit().await?;
+
+    let mut affected_owners: Vec<Uuid> = grant_owners;
+    affected_owners.extend(unbound_owners);
+    affected_owners.sort_unstable();
+    affected_owners.dedup();
+    if !affected_owners.is_empty() {
+        crate::api::notify(&st, &affected_owners, "personal_agent");
+    }
+
     cancel_sessions_on_hosts(&st, uid, &running_sessions);
     if let Some((_, conn)) = st.acp_hosts.remove(&host_id) {
         conn.push_control(ConnMsg::Shutdown(

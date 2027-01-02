@@ -4407,6 +4407,7 @@ struct MockRpcReq {
 struct MockPaHost {
     out_tx: tokio::sync::mpsc::UnboundedSender<WsMsg>,
     rpc_rx: tokio::sync::mpsc::UnboundedReceiver<MockRpcReq>,
+    ack_rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -4420,6 +4421,32 @@ impl MockPaHost {
         host_name: &str,
         wait_reconciled: bool,
         caps_data: Value,
+    ) -> Self {
+        Self::connect_with_hello_extras(
+            base,
+            st,
+            host_id,
+            install_id,
+            host_token,
+            host_name,
+            wait_reconciled,
+            caps_data,
+            json!({}),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_with_hello_extras(
+        base: &str,
+        st: &chat_server::state::SharedState,
+        host_id: Uuid,
+        install_id: Uuid,
+        host_token: &str,
+        host_name: &str,
+        wait_reconciled: bool,
+        caps_data: Value,
+        hello_extras: Value,
     ) -> Self {
         let tick: Value = http()
             .post(format!("{base}/v1/acp/hosts/ws-ticket"))
@@ -4436,26 +4463,27 @@ impl MockPaHost {
         let ws_base = base.replacen("http://", "ws://", 1);
         let url = format!("{ws_base}/v1/ws?ticket={ticket}&role=host");
         let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        ws.send(WsMsg::Text(
-            json!({
-                "type": "host_hello",
-                "install_id": install_id,
-                "name": host_name,
-                "os": "Linux",
-                "ip": "127.0.0.1",
-                "roots": ["/srv/work"],
-                "run_ids": true,
-                "capabilities": ["personal_agent_v1"],
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
+        let mut hello = json!({
+            "type": "host_hello",
+            "install_id": install_id,
+            "name": host_name,
+            "os": "Linux",
+            "ip": "127.0.0.1",
+            "roots": ["/srv/work"],
+            "run_ids": true,
+            "capabilities": ["personal_agent_v1"],
+        });
+        if let (Some(dst), Some(src)) = (hello.as_object_mut(), hello_extras.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        ws.send(WsMsg::Text(hello.to_string().into())).await.unwrap();
         let _ready = next_of(&mut ws, "host_ready").await;
 
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<WsMsg>();
         let (rpc_tx, rpc_rx) = tokio::sync::mpsc::unbounded_channel::<MockRpcReq>();
+        let (ack_tx, ack_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -4477,24 +4505,30 @@ impl MockPaHost {
                         match incoming {
                             Some(Ok(WsMsg::Text(txt))) => {
                                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                    if v["type"].as_str() == Some("rpc_call") {
-                                        let req_id = v["req_id"].as_str().unwrap_or("").to_string();
-                                        let method = v["method"].as_str().unwrap_or("").to_string();
-                                        let params = v["params"].clone();
-                                        if method == "pa_get_capabilities" {
-                                            let _ = ws.send(WsMsg::Text(
-                                                json!({
-                                                    "type": "rpc_result",
-                                                    "req_id": req_id,
-                                                    "ok": true,
-                                                    "data": caps_data,
-                                                })
-                                                .to_string()
-                                                .into(),
-                                            )).await;
-                                        } else {
-                                            let _ = rpc_tx.send(MockRpcReq { req_id, method, params });
+                                    match v["type"].as_str() {
+                                        Some("rpc_call") => {
+                                            let req_id = v["req_id"].as_str().unwrap_or("").to_string();
+                                            let method = v["method"].as_str().unwrap_or("").to_string();
+                                            let params = v["params"].clone();
+                                            if method == "pa_get_capabilities" {
+                                                let _ = ws.send(WsMsg::Text(
+                                                    json!({
+                                                        "type": "rpc_result",
+                                                        "req_id": req_id,
+                                                        "ok": true,
+                                                        "data": caps_data,
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                )).await;
+                                            } else {
+                                                let _ = rpc_tx.send(MockRpcReq { req_id, method, params });
+                                            }
                                         }
+                                        Some("pa_task_event_ack") => {
+                                            let _ = ack_tx.send(v);
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -4509,6 +4543,7 @@ impl MockPaHost {
         let me = Self {
             out_tx,
             rpc_rx,
+            ack_rx,
             task,
         };
         if wait_reconciled {
@@ -4528,6 +4563,25 @@ impl MockPaHost {
             .expect("mock host did not finish pa_reconciled");
         }
         me
+    }
+
+    async fn send_task_event(&mut self, mut ev: Value) -> Value {
+        ev["type"] = json!("pa_task_event");
+        let eid = ev["event_id"].as_str().unwrap().to_string();
+        self.out_tx
+            .send(WsMsg::Text(ev.to_string().into()))
+            .unwrap();
+        let deadline = std::time::Instant::now() + Dur::from_secs(6);
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            let ack = tokio::time::timeout(rem, self.ack_rx.recv())
+                .await
+                .expect("timed out waiting for pa_task_event_ack")
+                .expect("mock host ack channel closed");
+            if ack["event_id"].as_str() == Some(eid.as_str()) {
+                return ack;
+            }
+        }
     }
 
     async fn next_rpc(&mut self) -> MockRpcReq {
@@ -6155,4 +6209,877 @@ async fn personal_agent_m11_stale_grants_backoff_and_reconcile_lock_deferral() {
     );
     host_g.disconnect(&fx2.st, host2_id).await;
 }
+
+/// Batch 05 M-09:
+/// 1) 同一 (task, native_turn_id, child_conversation_id) 下不同 external_event_id 的 "progress" 事件
+///    不得被 native_dedup_key 折叠，均独立入库并出现在 task.events 中；同 external_event_id 仍幂等去重。
+/// 2) Host WS pa_task_event 命中的重复事件 (native_dedup_key) 若携带迟到有效产物，
+///    必须自动静默发送到 DM（仅一次，已投递产物不重发）、广播 WS message 并推送 personal_agent_task_updated；
+///    不触发主模型的 "progress" Host WS 事件携带产物时也立即投递并广播。
+#[tokio::test]
+async fn personal_agent_m09_progress_distinct_and_late_artifact_ws_delivery() {
+    let fx = TaskFixture::new("m09").await;
+    let (host_id, host_token, install_id) = fx.pair_host_with_creds(&fx.alice, "M09Box").await;
+    let caps = json!({
+        "local_tools_enabled": false,
+        "approval_mode": "ask",
+        "default_harness": "codex",
+        "allowed_roots": ["/srv/work"],
+        "harnesses": [{ "id": "codex", "enabled": true }]
+    });
+    fx.put_snapshot(host_id, &fx.alice.id, caps.clone()).await;
+
+    let mut host = MockPaHost::connect(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "M09Box",
+        true,
+        caps.clone(),
+    )
+    .await;
+    let mut ws_a = open_ws(&fx.base, &fx.alice).await;
+
+    let (task_id, op1, in_id, tok) =
+        create_harness_task_via_claim(&fx, host_id, "M09 进度与迟到产物").await;
+    let (c, fin0) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/finish"),
+        Some(json!({
+            "base_history_version": 0,
+            "history_append": [],
+            "reply": { "content": "M09 任务已建" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fin0}");
+
+    record_host_operation_receipt(
+        &fx.st,
+        host_id,
+        HostOperationReceiptIn {
+            task_id,
+            operation_id: op1,
+            receipt_id: Some("rcpt-m09-op1".into()),
+            status: "accepted".into(),
+            native_session_id: Some("sess-m09".into()),
+            payload: json!({}),
+            received_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. 两条同 (task, native_turn_id, child_conversation_id) 的 progress 事件必须独立保留
+    let p1 = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op1),
+            external_event_id: "ev-m09-prog-1".into(),
+            kind: "progress".into(),
+            native_session_id: Some("sess-m09".into()),
+            native_turn_id: Some("turn-m09-p".into()),
+            summary: "阶段一完成".into(),
+            content: "step 1".into(),
+            artifacts: json!([]),
+            payload: json!({ "child_conversation_id": "child-1" }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!p1.duplicate);
+
+    let p2 = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op1),
+            external_event_id: "ev-m09-prog-2".into(),
+            kind: "progress".into(),
+            native_session_id: Some("sess-m09".into()),
+            native_turn_id: Some("turn-m09-p".into()),
+            summary: "阶段二完成".into(),
+            content: "step 2".into(),
+            artifacts: json!([]),
+            payload: json!({ "child_conversation_id": "child-1" }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!p2.duplicate);
+
+    // 精确重试 ev-m09-prog-1 仍按 (host_id, external_event_id) 幂等去重
+    let p1_rep = ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id,
+            operation_id: Some(op1),
+            external_event_id: "ev-m09-prog-1".into(),
+            kind: "progress".into(),
+            native_session_id: Some("sess-m09".into()),
+            native_turn_id: Some("turn-m09-p".into()),
+            summary: "阶段一完成".into(),
+            content: "step 1".into(),
+            artifacts: json!([]),
+            payload: json!({ "child_conversation_id": "child-1" }),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(p1_rep.duplicate);
+
+    let (c, tv_mid) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks/{task_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{tv_mid}");
+    let prog_evs: Vec<&Value> = tv_mid["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "progress")
+        .collect();
+    assert_eq!(prog_evs.len(), 2, "distinct progress events must not collapse: {tv_mid}");
+
+    // 2. Host WS 终态事件先到、主模型 finish_turn 写出摘要后，再经 Host WS 补发同回合迟到产物
+
+    let ack_done1 = host
+        .send_task_event(json!({
+            "event_id": "ev-m09-done-1",
+            "task_id": task_id,
+            "operation_id": op1,
+            "kind": "completed",
+            "native_session_id": "sess-m09",
+            "native_turn_id": "turn-m09-done",
+            "summary": "代码已改完",
+            "content": "all done",
+            "artifacts": [],
+            "payload": {}
+        }))
+        .await;
+    assert_eq!(ack_done1["status"], "persisted");
+    assert_eq!(ack_done1["duplicate"], false);
+
+    let job_ev = fx.claim_for(&fx.alice).await;
+    let ev_in = job_ev["lease"]["input_id"].as_str().unwrap();
+    let ev_tok = job_ev["lease"]["token"].as_str().unwrap();
+    let hv = job_ev["lease"]["history_version"].as_i64().unwrap();
+    let (c, fin_ev) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(ev_tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{ev_in}/finish"),
+        Some(json!({
+            "base_history_version": hv,
+            "history_append": [],
+            "reply": { "content": "M09 已完成汇报" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fin_ev}");
+    let summary_msg_id = fin_ev["reply_message_id"].as_str().unwrap().to_string();
+
+    // 消费已存在的 WS 帧，确保接下来捕获迟到产物触发的新广播
+    while let Ok(Some(Ok(WsMsg::Text(_)))) =
+        tokio::time::timeout(Dur::from_millis(120), ws_a.next()).await
+    {}
+
+    // 宿主预上传迟到产物 (deliver_message=false)
+    let form = reqwest::multipart::Form::new()
+        .text("operation_id", op1.to_string())
+        .text("deliver_message", "false")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(png_bytes())
+                .file_name("late_result.png")
+                .mime_str("image/png")
+                .unwrap(),
+        );
+    let up_resp = http()
+        .post(format!("{}/v1/personal-agent/host-ops/{task_id}/artifacts", fx.base))
+        .header("authorization", authz(&host_token))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status().as_u16(), 200);
+    let up_json: Value = up_resp.json().await.unwrap();
+    let late_att_id = up_json["attachment_id"].as_str().unwrap().to_string();
+    let late_size = up_json["size"].as_i64().unwrap();
+
+    // Host WS 发送同一回合的新 event_id 携带迟到产物 -> 命中 native_dedup_key 合并并静默投递 DM + 广播
+    let ack_done2 = host
+        .send_task_event(json!({
+            "event_id": "ev-m09-done-2",
+            "task_id": task_id,
+            "operation_id": op1,
+            "kind": "completed",
+            "native_session_id": "sess-m09",
+            "native_turn_id": "turn-m09-done",
+            "summary": "代码已改完",
+            "content": "all done",
+            "artifacts": [{
+                "attachment_id": &late_att_id,
+                "file_name": "late_result.png",
+                "mime": "image/png",
+                "size": late_size
+            }],
+            "payload": {}
+        }))
+        .await;
+    assert_eq!(ack_done2["status"], "persisted");
+    assert_eq!(ack_done2["duplicate"], true);
+
+    let mut saw_late_msg = false;
+    let mut saw_task_updated = false;
+    let deadline = std::time::Instant::now() + Dur::from_secs(5);
+    while (!saw_late_msg || !saw_task_updated) && std::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if let Ok(Some(Ok(WsMsg::Text(txt)))) = tokio::time::timeout(rem, ws_a.next()).await {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "message"
+                && v["message"]["attachment"]["id"].as_str() == Some(late_att_id.as_str())
+            {
+                assert_eq!(v["message"]["reply_to_id"], summary_msg_id);
+                assert_eq!(v["message"]["notify_silent"], true);
+                saw_late_msg = true;
+            }
+            if v["type"] == "personal_agent_task_updated"
+                && v["task_id"].as_str() == Some(task_id.to_string().as_str())
+            {
+                saw_task_updated = true;
+            }
+        }
+    }
+    assert!(saw_late_msg, "late artifact must broadcast WS message");
+    assert!(
+        saw_task_updated,
+        "late artifact merge must emit personal_agent_task_updated"
+    );
+
+    // 再次以新 event_id 重复上报同产物 -> 绝不二次投递（message_id IS NOT NULL 保护）
+    let ack_done3 = host
+        .send_task_event(json!({
+            "event_id": "ev-m09-done-3",
+            "task_id": task_id,
+            "operation_id": op1,
+            "kind": "completed",
+            "native_session_id": "sess-m09",
+            "native_turn_id": "turn-m09-done",
+            "summary": "代码已改完",
+            "content": "all done",
+            "artifacts": [{
+                "attachment_id": &late_att_id,
+                "file_name": "late_result.png",
+                "mime": "image/png",
+                "size": late_size
+            }],
+            "payload": {}
+        }))
+        .await;
+    assert_eq!(ack_done3["status"], "persisted");
+    assert_eq!(ack_done3["duplicate"], true);
+
+    let (c, hist) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/conversations/{}/messages?limit=30", fx.alice_dm),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200);
+    let late_msgs: Vec<&Value> = hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["attachment"]["id"].as_str() == Some(late_att_id.as_str()))
+        .collect();
+    assert_eq!(late_msgs.len(), 1, "late artifact must deliver exactly once");
+
+    // 3. 新建任务上的 Host WS "progress" 事件自带新产物 -> 立即静默发送并广播
+    let _ = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "M09 progress 产物" }),
+    )
+    .await;
+    let job2 = fx.claim_for(&fx.alice).await;
+    let in2 = job2["lease"]["input_id"].as_str().unwrap().to_string();
+    let tok2 = job2["lease"]["token"].as_str().unwrap().to_string();
+    let hv2 = job2["lease"]["history_version"].as_i64().unwrap();
+    let (task2, op2) =
+        create_harness_task_with_lease(&fx, host_id, &in2, &tok2, "M09 progress 产物").await;
+    assert_eq!(
+        internal_req(
+            &fx.internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(&tok2),
+            Method::POST,
+            &format!("/internal/agent/inputs/{in2}/finish"),
+            Some(json!({
+                "base_history_version": hv2,
+                "history_append": [],
+                "reply": { "content": "M09-2 已建" }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    record_host_operation_receipt(
+        &fx.st,
+        host_id,
+        HostOperationReceiptIn {
+            task_id: task2,
+            operation_id: op2,
+            receipt_id: Some("rcpt-m09-op2".into()),
+            status: "accepted".into(),
+            native_session_id: Some("sess-m09-2".into()),
+            payload: json!({}),
+            received_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    while let Ok(Some(Ok(WsMsg::Text(_)))) =
+        tokio::time::timeout(Dur::from_millis(120), ws_a.next()).await
+    {}
+
+    let form2 = reqwest::multipart::Form::new()
+        .text("operation_id", op2.to_string())
+        .text("deliver_message", "false")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(png_bytes())
+                .file_name("prog_shot.png")
+                .mime_str("image/png")
+                .unwrap(),
+        );
+    let up2: Value = http()
+        .post(format!("{}/v1/personal-agent/host-ops/{task2}/artifacts", fx.base))
+        .header("authorization", authz(&host_token))
+        .multipart(form2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prog_att_id = up2["attachment_id"].as_str().unwrap().to_string();
+    let prog_size = up2["size"].as_i64().unwrap();
+
+    let ack_prog = host
+        .send_task_event(json!({
+            "event_id": "ev-m09-prog-art",
+            "task_id": task2,
+            "operation_id": op2,
+            "kind": "progress",
+            "native_session_id": "sess-m09-2",
+            "native_turn_id": "turn-m09-pa",
+            "summary": "中间产物已就绪",
+            "content": "screenshot attached",
+            "artifacts": [{
+                "attachment_id": &prog_att_id,
+                "file_name": "prog_shot.png",
+                "mime": "image/png",
+                "size": prog_size
+            }],
+            "payload": {}
+        }))
+        .await;
+    assert_eq!(ack_prog["status"], "persisted");
+    assert_eq!(ack_prog["duplicate"], false);
+
+    let mut saw_prog_msg = false;
+    let deadline2 = std::time::Instant::now() + Dur::from_secs(5);
+    while !saw_prog_msg && std::time::Instant::now() < deadline2 {
+        let rem = deadline2.saturating_duration_since(std::time::Instant::now());
+        if let Ok(Some(Ok(WsMsg::Text(txt)))) = tokio::time::timeout(rem, ws_a.next()).await {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "message"
+                && v["message"]["attachment"]["id"].as_str() == Some(prog_att_id.as_str())
+            {
+                saw_prog_msg = true;
+            }
+        }
+    }
+    assert!(saw_prog_msg, "progress Host WS event with artifact must broadcast DM message");
+
+    host.disconnect(&fx.st, host_id).await;
+}
+
+/// Batch 05 M-12:
+/// 1) Hook 显式指定 native.managed_op_id 时：
+///    - 不属于目标任务或不存在的 op_id -> 409 Conflict（绝不回退到其他在途 op 或 None）；
+///    - 已终态 op1 收到非终态 Hook（progress/waiting）-> 安全幂等空操作（保留 Some(op1)，绝不触发 is_desktop_hook_turn=true 且绝不抢占在途 op2）；
+///    - 非终态 queued op3（receipt_at IS NULL）收到 Hook -> 直接归属 Some(op3)，绝不回退到 None 或其他 op。
+/// 2) detail.rs 中 host_online 严格遵守 desktop_account_scoped 与 active_account_user_id 账号归属。
+#[tokio::test]
+async fn personal_agent_m12_managed_op_isolation_and_host_online_account_scoping() {
+    let fx = TaskFixture::new("m12").await;
+    let (host_id, host_token, install_id) = fx.pair_host_with_creds(&fx.alice, "M12Box").await;
+    let caps = json!({
+        "local_tools_enabled": false,
+        "approval_mode": "ask",
+        "default_harness": "antigravity",
+        "allowed_roots": ["/srv/work"],
+        "harnesses": [{ "id": "antigravity", "enabled": true }],
+        "projects": [{
+            "id": "p-m12",
+            "name": "ChatM12",
+            "directories": ["/srv/work"],
+            "native_harness": "antigravity",
+            "native_project_id": "ag-m12",
+            "preferred_harness": "antigravity",
+            "source": "manual"
+        }]
+    });
+    fx.put_snapshot(host_id, &fx.alice.id, caps.clone()).await;
+
+    // 绑定 Harness machine 到 host_id
+    let (c, m_resp) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/machines",
+        Some(json!({ "name": "M12Machine" })),
+    )
+    .await;
+    assert_eq!(c, 201, "{m_resp}");
+    let machine_id = Uuid::parse_str(m_resp["machine"]["id"].as_str().unwrap()).unwrap();
+    let machine_tok = m_resp["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            &format!("/v1/personal-agent/hosts/{host_id}/binding"),
+            Some(json!({ "machine_id": machine_id, "host_token": &host_token, "install_id": install_id })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 建立受控任务 t1（antigravity, native_session_id = conv-m12），包含：
+    // op1 (completed + 终态事件), op2 (running + receipt_at), op3 (queued + receipt_at=NULL)
+    let mut ws_a = open_ws(&fx.base, &fx.alice).await;
+    let _ = ws_send(
+        &mut ws_a,
+        &fx.alice_dm,
+        json!({ "client_msg_id": uniq(), "content": "M12 隔离测试" }),
+    )
+    .await;
+    let job = fx.claim_for(&fx.alice).await;
+    let in_id = job["lease"]["input_id"].as_str().unwrap().to_string();
+    let tok = job["lease"]["token"].as_str().unwrap().to_string();
+
+    let t1 = Uuid::new_v4();
+    let op1 = Uuid::new_v4();
+    let op2 = Uuid::new_v4();
+    let op3 = Uuid::new_v4();
+    for body in [
+        json!({
+            "kind": "create", "task_id": t1, "op_id": op1, "task_kind": "harness",
+            "host_id": host_id, "executor": "antigravity", "work_dir": "/srv/work", "instruction": "op1"
+        }),
+        json!({ "kind": "append", "task_id": t1, "op_id": op2, "instruction": "op2" }),
+        json!({ "kind": "append", "task_id": t1, "op_id": op3, "instruction": "op3" }),
+    ] {
+        let (c, r) = internal_req(
+            &fx.internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(&tok),
+            Method::POST,
+            &format!("/internal/agent/inputs/{in_id}/tasks/operate"),
+            Some(body),
+        )
+        .await;
+        assert_eq!(c, 200, "{r}");
+    }
+    let (c, fin0) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(&tok),
+        Method::POST,
+        &format!("/internal/agent/inputs/{in_id}/finish"),
+        Some(json!({
+            "base_history_version": 0,
+            "history_append": [],
+            "reply": { "content": "M12 已建任务" }
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{fin0}");
+    let reply_msg_id = fin0["reply_message_id"].as_str().unwrap().to_string();
+
+    record_host_operation_receipt(
+        &fx.st,
+        host_id,
+        HostOperationReceiptIn {
+            task_id: t1,
+            operation_id: op1,
+            receipt_id: Some("rcpt-m12-op1".into()),
+            status: "accepted".into(),
+            native_session_id: Some("conv-m12".into()),
+            payload: json!({}),
+            received_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: t1,
+            operation_id: Some(op1),
+            external_event_id: "ev-m12-op1-done".into(),
+            kind: "completed".into(),
+            native_session_id: Some("conv-m12".into()),
+            native_turn_id: Some("turn-m12-op1".into()),
+            summary: "op1 done".into(),
+            content: "op1 done".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    let j_op1 = fx.claim_for(&fx.alice).await;
+    assert_eq!(
+        internal_req(
+            &fx.internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(j_op1["lease"]["token"].as_str().unwrap()),
+            Method::POST,
+            &format!("/internal/agent/inputs/{}/finish", j_op1["lease"]["input_id"].as_str().unwrap()),
+            Some(json!({
+                "base_history_version": j_op1["lease"]["history_version"],
+                "history_append": [],
+                "reply": { "content": "op1 完成" }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 让 op2 进入 running + receipt_at IS NOT NULL；op3 保持 queued + receipt_at IS NULL
+    record_host_operation_receipt(
+        &fx.st,
+        host_id,
+        HostOperationReceiptIn {
+            task_id: t1,
+            operation_id: op2,
+            receipt_id: Some("rcpt-m12-op2".into()),
+            status: "accepted".into(),
+            native_session_id: Some("conv-m12".into()),
+            payload: json!({}),
+            received_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: t1,
+            operation_id: Some(op2),
+            external_event_id: "ev-m12-op2-run".into(),
+            kind: "running".into(),
+            native_session_id: Some("conv-m12".into()),
+            native_turn_id: Some("turn-m12-op2".into()),
+            summary: "op2 running".into(),
+            content: String::new(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1) 不存在/不匹配的 managed_op_id -> 409 Conflict，不抢占 op2
+    let bogus_op = Uuid::new_v4();
+    let (c_bad, err_bad) = api_req(
+        &fx.base,
+        Some(&machine_tok),
+        Method::POST,
+        "/v1/harness/client/notify",
+        Some(json!({
+            "project": "ChatM12", "title": "M12 bad op", "content": "bad",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-m12",
+                "conversation_id": "conv-m12",
+                "project_id": "ag-m12",
+                "workspace_paths": ["/srv/work"],
+                "managed_task_id": t1,
+                "managed_op_id": bogus_op,
+                "turn_id": "turn-m12-bad",
+                "event_id": "ev-m12-bad-op"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(c_bad, 409, "{err_bad}");
+
+    // 2) 已终态 op1 + 非终态 Hook ("waiting" / "progress") -> 安全幂等空操作于 Some(op1)，绝不回退 None、绝不抢占 op2、绝不唤醒主模型
+    for (kind, eid) in [("question", "ev-m12-op1-q"), ("approval", "ev-m12-op1-apr")] {
+        let (c_noop, noop_res) = api_req(
+            &fx.base,
+            Some(&machine_tok),
+            Method::POST,
+            "/v1/harness/client/notify",
+            Some(json!({
+                "project": "ChatM12", "title": "M12 term noop", "content": "stale update",
+                "harness": "Antigravity", "kind": kind,
+                "native": {
+                    "root_conversation_id": "conv-m12",
+                    "conversation_id": "conv-m12",
+                    "project_id": "ag-m12",
+                    "workspace_paths": ["/srv/work"],
+                    "managed_task_id": t1,
+                    "managed_op_id": op1,
+                    "turn_id": "turn-m12-op1",
+                    "event_id": eid
+                }
+            })),
+        )
+        .await;
+        assert_eq!(c_noop, 200, "kind={kind} resp={noop_res}");
+        assert_eq!(noop_res["routed"], "personal_agent");
+        assert_eq!(noop_res["duplicate"], true);
+        assert_eq!(noop_res["operation_id"], op1.to_string());
+    }
+
+    let (c, tv_mid) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks/{t1}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{tv_mid}");
+    assert_eq!(tv_mid["status"], "running", "terminal op1 waiting hook must not flip task to waiting");
+    let op2_mid = tv_mid["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == op2.to_string())
+        .unwrap();
+    assert_eq!(op2_mid["status"], "running");
+    assert!(
+        !tv_mid["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["operation_id"].is_null()),
+        "must never fall back to operation_id=None: {tv_mid}"
+    );
+    let (c, claim_check) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({ "worker_id": "it-m12", "owner_id": fx.alice.id })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    assert_eq!(claim_check["claimed"], false);
+
+    // 3) 非终态 queued op3（receipt_at IS NULL）+ managed_op_id=op3 -> 直接归属 Some(op3)，不抢占 op2
+    let (c_op3, op3_res) = api_req(
+        &fx.base,
+        Some(&machine_tok),
+        Method::POST,
+        "/v1/harness/client/notify",
+        Some(json!({
+            "project": "ChatM12", "title": "M12 op3 direct", "content": "op3 done",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-m12",
+                "conversation_id": "conv-m12",
+                "project_id": "ag-m12",
+                "workspace_paths": ["/srv/work"],
+                "managed_task_id": t1,
+                "managed_op_id": op3,
+                "turn_id": "turn-m12-op3",
+                "event_id": "ev-m12-op3-done"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(c_op3, 200, "{op3_res}");
+    assert_eq!(op3_res["operation_id"], op3.to_string());
+    let (c, tv_op3) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks/{t1}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200);
+    let op2_after = tv_op3["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == op2.to_string())
+        .unwrap();
+    let op3_after = tv_op3["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == op3.to_string())
+        .unwrap();
+    assert_eq!(op2_after["status"], "running");
+    assert_eq!(op3_after["status"], "completed");
+
+    // 完结 op2 以便后续 MockPaHost 重连即时完成 pa_reconciled
+    ingest_host_task_event(
+        &fx.st,
+        host_id,
+        HostTaskEventIn {
+            task_id: t1,
+            operation_id: Some(op2),
+            external_event_id: "ev-m12-op2-done".into(),
+            kind: "completed".into(),
+            native_session_id: Some("conv-m12".into()),
+            native_turn_id: Some("turn-m12-op2".into()),
+            summary: "op2 done".into(),
+            content: "op2 done".into(),
+            artifacts: json!([]),
+            payload: json!({}),
+            occurred_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 4) detail.rs host_online 账号隔离检查 (desktop_account_scoped + active_account_user_id)
+    // Case A: desktop_account_scoped = true, active_account_user_id = null -> host_online = false
+    let host_none = MockPaHost::connect_with_hello_extras(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "M12Box",
+        true,
+        caps.clone(),
+        json!({ "desktop_account_scoped": true, "active_account_user_id": null }),
+    )
+    .await;
+    let (c, d_none) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{reply_msg_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d_none}");
+    assert_eq!(d_none["target"]["host_online"], false);
+    host_none.disconnect(&fx.st, host_id).await;
+
+    // Case B: desktop_account_scoped = true, active_account_user_id = Bob -> Alice 视角 host_online = false
+    let host_bob = MockPaHost::connect_with_hello_extras(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "M12Box",
+        true,
+        caps.clone(),
+        json!({ "desktop_account_scoped": true, "active_account_user_id": fx.bob.id }),
+    )
+    .await;
+    let (c, d_bob) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{reply_msg_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d_bob}");
+    assert_eq!(d_bob["target"]["host_online"], false);
+    host_bob.disconnect(&fx.st, host_id).await;
+
+    // Case C: desktop_account_scoped = true, active_account_user_id = Alice -> host_online = true
+    let host_alice = MockPaHost::connect_with_hello_extras(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "M12Box",
+        true,
+        caps.clone(),
+        json!({ "desktop_account_scoped": true, "active_account_user_id": fx.alice.id }),
+    )
+    .await;
+    let (c, d_alice) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{reply_msg_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d_alice}");
+    assert_eq!(d_alice["target"]["host_online"], true);
+    host_alice.disconnect(&fx.st, host_id).await;
+
+    // Case D: desktop_account_scoped = false -> host_online = true
+    let host_unscoped = MockPaHost::connect_with_hello_extras(
+        &fx.base,
+        &fx.st,
+        host_id,
+        install_id,
+        &host_token,
+        "M12Box",
+        true,
+        caps,
+        json!({ "desktop_account_scoped": false }),
+    )
+    .await;
+    let (c, d_unscoped) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::GET,
+        &format!("/v1/personal-agent/messages/{reply_msg_id}/detail"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{d_unscoped}");
+    assert_eq!(d_unscoped["target"]["host_online"], true);
+    host_unscoped.disconnect(&fx.st, host_id).await;
+}
+
 

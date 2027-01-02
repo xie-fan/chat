@@ -3757,3 +3757,1590 @@ async fn personal_agent_antigravity_delivered_instruction_short_hook_and_late_ar
     sidecar.stop();
     host.stop();
 }
+
+/// Batch 05 H-05:
+/// 三类撤权/停用场景（1: 单 Harness 禁用；2: 个人 Agent 全量停用；3: 宿主授权撤回 & 宿主删除解绑）
+/// 均能且仅能收口一次在途已接单操作（settled_after_revoke = true，空 content/artifacts），
+/// 携带 attachment_id 重放返回 duplicate = true（绝不 409），且绝不向 agent_inputs 或旧 harness_messages 泄漏任何内容。
+#[tokio::test]
+async fn personal_agent_h05_three_scenario_revocation_settlement_and_duplicate_replay() {
+    let fx = AntigravityE2EFixture::new("h05").await;
+    let repo_str = fx.repo_dir.to_string_lossy().to_string();
+    let alice_uid = Uuid::parse_str(&fx.alice.id).unwrap();
+
+    let proj_json = json!({
+        "id": "proj-h05",
+        "name": "ChatH05",
+        "directories": [&repo_str],
+        "native_harness": "antigravity",
+        "native_project_id": "ag-proj-h05",
+        "preferred_harness": "antigravity",
+        "source": "manual"
+    })
+    .to_string();
+
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-allow-root",
+        &repo_str,
+        "--pa-harness",
+        "antigravity=on",
+        "--pa-project",
+        &proj_json,
+        "--install-antigravity-sidecar",
+    ])
+    .await;
+
+    let mut host = fx.start_host();
+    fx.wait_host_ready().await;
+    let mut sidecar = fx.start_sidecar();
+    fx.wait_sidecar_state(true, true).await;
+
+    for conv in ["conv-h05-s1", "conv-h05-s2", "conv-h05-s3b"] {
+        fx.fake_api.set_metadata(
+            conv,
+            json!({
+                "conversationId": conv,
+                "rootConversationId": conv,
+                "projectId": "ag-proj-h05",
+                "workspacePaths": [&repo_str]
+            }),
+        );
+    }
+
+    async fn upload_machine_file(base: &str, token: &str, name: &str, bytes: &[u8]) -> Uuid {
+        let form = reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(bytes.to_vec())
+                .file_name(name.to_string())
+                .mime_str("image/png")
+                .unwrap(),
+        );
+        let resp = http()
+            .post(format!("{base}/v1/harness/client/files"))
+            .header("authorization", authz(token))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: Value = resp.json().await.unwrap();
+        Uuid::parse_str(v["id"].as_str().unwrap()).unwrap()
+    }
+
+    let mut ws = open_ws(&fx.base, &fx.alice).await;
+
+    // ------------------------------------------------------------------
+    // 场景 1：单 Harness 禁用 (antigravity=off)
+    // ------------------------------------------------------------------
+    let (c, init1) = fx
+        .post_hook(json!({
+            "project": "ChatH05", "title": "H05-S1", "content": "init s1",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-h05-s1",
+                "conversation_id": "conv-h05-s1",
+                "project_id": "ag-proj-h05",
+                "workspace_paths": [&repo_str],
+                "turn_id": "t-h05-s1-init",
+                "event_id": "ev-h05-s1-init"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{init1}");
+    let task_s1 = Uuid::parse_str(init1["task_id"].as_str().unwrap()).unwrap();
+    let j_s1_0 = fx.claim_next().await;
+    let f_s1_0 = fx.finish_turn(&j_s1_0, "S1 初始化完成").await;
+    let msg_s1_0 = f_s1_0["reply_message_id"].as_str().unwrap().to_string();
+
+    let _ = send_dm_frame(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": format!("cm-s1-{}", uniq()), "content": "S1 在途指令", "reply_to_id": &msg_s1_0 }),
+    )
+    .await;
+    let j_s1_app = fx.claim_next().await;
+    let op_s1 = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(j_s1_app["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!(
+            "/internal/agent/inputs/{}/tasks/operate",
+            j_s1_app["lease"]["input_id"].as_str().unwrap()
+        ),
+        Some(json!({ "kind": "append", "task_id": task_s1, "op_id": op_s1, "instruction": "S1 在途" })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    fx.finish_turn(&j_s1_app, "S1 已派发").await;
+    fx.wait_op_dispatched(task_s1, op_s1).await;
+
+    sidecar.stop();
+    host.stop();
+    for _ in 0..100 {
+        if !fx.st.acp_hosts.contains_key(&fx.host_id) {
+            break;
+        }
+        tokio::time::sleep(Dur::from_millis(50)).await;
+    }
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-harness",
+        "antigravity=off",
+    ])
+    .await;
+    host = fx.start_host();
+    fx.wait_host_ready().await;
+    let _ = chat_server::personal_agent::query_host_capabilities(&fx.st, alice_uid, fx.host_id)
+        .await
+        .unwrap();
+    while let Some(reconcile_job) = fx.try_claim_once().await {
+        fx.finish_turn(&reconcile_job, "重启核对").await;
+    }
+
+    let att_s1 = upload_machine_file(&fx.base, &fx.machine_token, "s1.png", b"s1-img").await;
+    let s1_hook_body = json!({
+        "project": "ChatH05", "title": "S1 停用后收口", "content": "S1_LEAK_GUARD",
+        "harness": "Antigravity", "kind": "done",
+        "attachment_id": att_s1,
+        "native": {
+            "root_conversation_id": "conv-h05-s1",
+            "conversation_id": "conv-h05-s1",
+            "project_id": "ag-proj-h05",
+            "workspace_paths": [&repo_str],
+            "turn_id": "t-h05-s1-work",
+            "event_id": "ev-h05-s1-settle"
+        }
+    });
+    let (c, s1_res) = fx.post_hook(s1_hook_body.clone()).await;
+    assert_eq!(c, 200, "{s1_res}");
+    assert_eq!(s1_res["routed"], "personal_agent");
+    assert_eq!(s1_res["notify_silent"], true);
+    assert_eq!(s1_res["reason"], "settled_after_revoke");
+    assert_eq!(s1_res["duplicate"], false);
+    assert!(fx.try_claim_once().await.is_none());
+
+    // 重放同 event_id 及同 turn_id 仍带 attachment_id：必须 200 duplicate=true，绝不 409、绝不泄入 harness_messages
+    let (c, s1_rep1) = fx.post_hook(s1_hook_body).await;
+    assert_eq!(c, 200, "{s1_rep1}");
+    assert_eq!(s1_rep1["routed"], "personal_agent");
+    assert_eq!(s1_rep1["duplicate"], true);
+
+    let (c, s1_rep2) = fx
+        .post_hook(json!({
+            "project": "ChatH05", "title": "S1 停用后重放2", "content": "S1_LEAK_GUARD_2",
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_s1,
+            "native": {
+                "root_conversation_id": "conv-h05-s1",
+                "conversation_id": "conv-h05-s1",
+                "project_id": "ag-proj-h05",
+                "workspace_paths": [&repo_str],
+                "turn_id": "t-h05-s1-work",
+                "event_id": "ev-h05-s1-settle-dup"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{s1_rep2}");
+    assert_eq!(s1_rep2["routed"], "personal_agent");
+    assert_eq!(s1_rep2["duplicate"], true);
+
+    let t_s1_view = fx.wait_op_status(task_s1, op_s1, "completed").await;
+    let s1_settle_evs: Vec<&Value> = t_s1_view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["payload"]["settled_after_revoke"] == json!(true))
+        .collect();
+    assert_eq!(s1_settle_evs.len(), 1, "{t_s1_view}");
+    assert_eq!(s1_settle_evs[0]["content"], "");
+    assert!(s1_settle_evs[0]["artifacts"].as_array().unwrap().is_empty());
+
+    // ------------------------------------------------------------------
+    // 场景 2：全量停用 Personal Agent (pa.enabled = false)
+    // ------------------------------------------------------------------
+    host.stop();
+    for _ in 0..100 {
+        if !fx.st.acp_hosts.contains_key(&fx.host_id) {
+            break;
+        }
+        tokio::time::sleep(Dur::from_millis(50)).await;
+    }
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-allow-root",
+        &repo_str,
+        "--pa-harness",
+        "antigravity=on",
+        "--pa-project",
+        &proj_json,
+        "--install-antigravity-sidecar",
+    ])
+    .await;
+    host = fx.start_host();
+    fx.wait_host_ready().await;
+    sidecar = fx.start_sidecar();
+    fx.wait_sidecar_state(true, true).await;
+    let _ = chat_server::personal_agent::query_host_capabilities(&fx.st, alice_uid, fx.host_id)
+        .await
+        .unwrap();
+
+    let (c, init2) = fx
+        .post_hook(json!({
+            "project": "ChatH05", "title": "H05-S2", "content": "init s2",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-h05-s2",
+                "conversation_id": "conv-h05-s2",
+                "project_id": "ag-proj-h05",
+                "workspace_paths": [&repo_str],
+                "turn_id": "t-h05-s2-init",
+                "event_id": "ev-h05-s2-init"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{init2}");
+    let task_s2 = Uuid::parse_str(init2["task_id"].as_str().unwrap()).unwrap();
+    let j_s2_0 = fx.claim_next().await;
+    let f_s2_0 = fx.finish_turn(&j_s2_0, "S2 初始化完成").await;
+    let msg_s2_0 = f_s2_0["reply_message_id"].as_str().unwrap().to_string();
+
+    let _ = send_dm_frame(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": format!("cm-s2-{}", uniq()), "content": "S2 在途指令", "reply_to_id": &msg_s2_0 }),
+    )
+    .await;
+    let j_s2_app = fx.claim_next().await;
+    let op_s2 = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(j_s2_app["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!(
+            "/internal/agent/inputs/{}/tasks/operate",
+            j_s2_app["lease"]["input_id"].as_str().unwrap()
+        ),
+        Some(json!({ "kind": "append", "task_id": task_s2, "op_id": op_s2, "instruction": "S2 在途" })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    fx.finish_turn(&j_s2_app, "S2 已派发").await;
+    fx.wait_op_dispatched(task_s2, op_s2).await;
+
+    // 停用整个个人 Agent
+    let (c, pa_off) = put_pa(&fx.base, &fx.alice.access, json!({ "enabled": false })).await;
+    assert_eq!(c, 200, "{pa_off}");
+
+    let att_s2 = upload_machine_file(&fx.base, &fx.machine_token, "s2.png", b"s2-img").await;
+    let s2_hook_body = json!({
+        "project": "ChatH05", "title": "S2 PA 停用收口", "content": "S2_LEAK_GUARD",
+        "harness": "Antigravity", "kind": "done",
+        "attachment_id": att_s2,
+        "native": {
+            "root_conversation_id": "conv-h05-s2",
+            "conversation_id": "conv-h05-s2",
+            "project_id": "ag-proj-h05",
+            "workspace_paths": [&repo_str],
+            "turn_id": "t-h05-s2-work",
+            "event_id": "ev-h05-s2-settle"
+        }
+    });
+    let (c, s2_res) = fx.post_hook(s2_hook_body.clone()).await;
+    assert_eq!(c, 200, "{s2_res}");
+    assert_eq!(s2_res["routed"], "personal_agent");
+    assert_eq!(s2_res["notify_silent"], true);
+    assert_eq!(s2_res["reason"], "settled_after_revoke");
+    assert_eq!(s2_res["duplicate"], false);
+    assert!(fx.try_claim_once().await.is_none());
+
+    let (c, s2_rep1) = fx.post_hook(s2_hook_body).await;
+    assert_eq!(c, 200, "{s2_rep1}");
+    assert_eq!(s2_rep1["routed"], "personal_agent");
+    assert_eq!(s2_rep1["duplicate"], true);
+
+    let (c, s2_rep2) = fx
+        .post_hook(json!({
+            "project": "ChatH05", "title": "S2 重放2", "content": "S2_LEAK_GUARD_2",
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_s2,
+            "native": {
+                "root_conversation_id": "conv-h05-s2",
+                "conversation_id": "conv-h05-s2",
+                "project_id": "ag-proj-h05",
+                "workspace_paths": [&repo_str],
+                "turn_id": "t-h05-s2-work",
+                "event_id": "ev-h05-s2-settle-dup"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{s2_rep2}");
+    assert_eq!(s2_rep2["routed"], "personal_agent");
+    assert_eq!(s2_rep2["duplicate"], true);
+
+    let t_s2_view = fx.wait_op_status(task_s2, op_s2, "completed").await;
+    let s2_settle_evs: Vec<&Value> = t_s2_view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["payload"]["settled_after_revoke"] == json!(true))
+        .collect();
+    assert_eq!(s2_settle_evs.len(), 1, "{t_s2_view}");
+    assert_eq!(s2_settle_evs[0]["content"], "");
+    assert!(s2_settle_evs[0]["artifacts"].as_array().unwrap().is_empty());
+
+    // 重开 PA 继续场景 3
+    let (c, pa_on) = put_pa(&fx.base, &fx.alice.access, json!({ "enabled": true })).await;
+    assert_eq!(c, 200, "{pa_on}");
+
+    // ------------------------------------------------------------------
+    // 场景 3a：宿主授权被收回 (DELETE /v1/acp/hosts/{host_id}/grants/{bob_id})
+    // ------------------------------------------------------------------
+    sidecar.stop();
+    host.stop();
+    for _ in 0..100 {
+        if !fx.st.acp_hosts.contains_key(&fx.host_id) {
+            break;
+        }
+        tokio::time::sleep(Dur::from_millis(50)).await;
+    }
+
+    let bob = register(&fx.base, &format!("h05_bob_{}", uniq())).await;
+    let (_, bob_model) = create_provider_and_model(
+        &fx.base,
+        &fx.alice.access,
+        "OpenAI",
+        "openai_chat",
+        "http://127.0.0.1:1/v1",
+        "sk-h05-bob",
+        "gpt-4o",
+        "llm",
+        64_000,
+    )
+    .await;
+    grant_models(&fx.base, &fx.alice.access, &bob.id, &[&bob_model]).await;
+    let (c, _) = put_pa(
+        &fx.base,
+        &bob.access,
+        json!({ "enabled": true, "primary_model_id": &bob_model }),
+    )
+    .await;
+    assert_eq!(c, 200);
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            &format!("/v1/acp/hosts/{}/grants/{}", fx.host_id, bob.id),
+            Some(json!({ "role": "operator" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (c, bm_resp) = api_req(
+        &fx.base,
+        Some(&bob.access),
+        Method::POST,
+        "/v1/harness/machines",
+        Some(json!({ "name": "BobH05Box" })),
+    )
+    .await;
+    assert_eq!(c, 201, "{bm_resp}");
+    let bob_machine_id = Uuid::parse_str(bm_resp["machine"]["id"].as_str().unwrap()).unwrap();
+    let bob_machine_tok = bm_resp["token"].as_str().unwrap().to_string();
+
+    let auth_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.host_data_dir.join("host-auth.json")).unwrap(),
+    )
+    .unwrap();
+    let host_token = auth_json["host_token"].as_str().unwrap();
+    let install_id = std::fs::read_to_string(fx.host_data_dir.join("install-id"))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&bob.access),
+            Method::PUT,
+            &format!("/v1/personal-agent/hosts/{}/binding", fx.host_id),
+            Some(json!({
+                "machine_id": bob_machine_id,
+                "host_token": host_token,
+                "install_id": install_id,
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    let bob_uid = Uuid::parse_str(&bob.id).unwrap();
+    sqlx::query(
+        "INSERT INTO agent_host_snapshots
+             (host_id, user_id, local_tools_enabled, approval_mode, default_harness,
+              harnesses_json, projects_json, capabilities_json, updated_at)
+         VALUES ($1, $2, false, 'ask', 'antigravity',
+                 '[{\"id\":\"antigravity\",\"enabled\":true}]'::jsonb,
+                 $3::jsonb, $4::jsonb, now())",
+    )
+    .bind(fx.host_id)
+    .bind(bob_uid)
+    .bind(json!([{
+        "id": "proj-h05-bob",
+        "name": "ChatH05",
+        "directories": [&repo_str],
+        "native_harness": "antigravity",
+        "native_project_id": "ag-proj-h05-bob",
+        "preferred_harness": "antigravity",
+        "source": "manual"
+    }]))
+    .bind(json!({ "allowed_roots": [&repo_str] }))
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+
+    // 为 Bob 建立受控 task_s3a 与在途 op_s3a（模拟已接单执行中）
+    let mut ws_bob = open_ws(&fx.base, &bob).await;
+    let bob_dm = put_pa(&fx.base, &bob.access, json!({})).await.1["dm_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = send_dm_frame(
+        &mut ws_bob,
+        &bob_dm,
+        json!({ "client_msg_id": format!("cm-bob-{}", uniq()), "content": "Bob 在途任务" }),
+    )
+    .await;
+    let (c, bob_claim) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({ "worker_id": "it-pa-h05", "owner_id": bob.id })),
+    )
+    .await;
+    assert_eq!(c, 200, "{bob_claim}");
+    assert_eq!(bob_claim["claimed"], true);
+    let bob_job = &bob_claim["job"];
+    let task_s3a = Uuid::new_v4();
+    let op_s3a = Uuid::new_v4();
+    let (c, bob_op_res) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(bob_job["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!(
+            "/internal/agent/inputs/{}/tasks/operate",
+            bob_job["lease"]["input_id"].as_str().unwrap()
+        ),
+        Some(json!({
+            "kind": "create",
+            "task_id": task_s3a,
+            "op_id": op_s3a,
+            "task_kind": "harness",
+            "host_id": fx.host_id,
+            "executor": "antigravity",
+            "work_dir": &repo_str,
+            "instruction": "Bob 在途",
+        })),
+    )
+    .await;
+    assert_eq!(c, 200, "{bob_op_res}");
+    assert_eq!(
+        internal_req(
+            &fx.internal,
+            Some(TEST_SERVICE_TOKEN),
+            Some(bob_job["lease"]["token"].as_str().unwrap()),
+            Method::POST,
+            &format!(
+                "/internal/agent/inputs/{}/finish",
+                bob_job["lease"]["input_id"].as_str().unwrap()
+            ),
+            Some(json!({
+                "base_history_version": bob_job["lease"]["history_version"],
+                "history_append": [],
+                "reply": { "content": "Bob 在途任务已建" }
+            })),
+        )
+        .await
+        .0,
+        200
+    );
+    sqlx::query(
+        "UPDATE agent_tasks SET native_session_id = 'conv-h05-s3a', status = 'running' WHERE id = $1",
+    )
+    .bind(task_s3a)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agent_operations
+            SET status = 'running', dispatch_state = 'accepted', receipt_status = 'dispatched', receipt_at = now()
+          WHERE id = $1",
+    )
+    .bind(op_s3a)
+    .execute(&fx.st.pool)
+    .await
+    .unwrap();
+
+    // 收回 Bob 的宿主授权
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::DELETE,
+            &format!("/v1/acp/hosts/{}/grants/{}", fx.host_id, bob.id),
+            None,
+        )
+        .await
+        .0,
+        204
+    );
+
+    let att_s3a = upload_machine_file(&fx.base, &bob_machine_tok, "s3a.png", b"s3a-img").await;
+    let s3a_hook_body = json!({
+        "project": "ChatH05", "title": "S3a 撤权收口", "content": "S3A_LEAK_GUARD",
+        "harness": "Antigravity", "kind": "done",
+        "attachment_id": att_s3a,
+        "native": {
+            "root_conversation_id": "conv-h05-s3a",
+            "conversation_id": "conv-h05-s3a",
+            "project_id": "ag-proj-h05-bob",
+            "workspace_paths": [&repo_str],
+            "turn_id": "t-h05-s3a",
+            "event_id": "ev-h05-s3a"
+        }
+    });
+    let (c, s3a_res) = api_req(
+        &fx.base,
+        Some(&bob_machine_tok),
+        Method::POST,
+        "/v1/harness/client/notify",
+        Some(s3a_hook_body.clone()),
+    )
+    .await;
+    assert_eq!(c, 200, "{s3a_res}");
+    assert_eq!(s3a_res["routed"], "personal_agent");
+    assert_eq!(s3a_res["notify_silent"], true);
+    assert_eq!(s3a_res["reason"], "settled_after_revoke");
+    assert_eq!(s3a_res["duplicate"], false);
+    let (c, bob_after_s3a) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        None,
+        Method::POST,
+        "/internal/agent/claim",
+        Some(json!({ "worker_id": "it-pa-h05", "owner_id": bob.id })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    assert_eq!(bob_after_s3a["claimed"], false);
+
+    // Bob 重放带 attachment_id
+    let (c, s3a_rep) = api_req(
+        &fx.base,
+        Some(&bob_machine_tok),
+        Method::POST,
+        "/v1/harness/client/notify",
+        Some(s3a_hook_body),
+    )
+    .await;
+    assert_eq!(c, 200, "{s3a_rep}");
+    assert_eq!(s3a_rep["routed"], "personal_agent");
+    assert_eq!(s3a_rep["duplicate"], true);
+
+    let (c, bob_task_view) = api_req(
+        &fx.base,
+        Some(&bob.access),
+        Method::GET,
+        &format!("/v1/personal-agent/tasks/{task_s3a}"),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{bob_task_view}");
+    assert_eq!(bob_task_view["operations"][0]["status"], "completed");
+    let bob_settle_evs: Vec<&Value> = bob_task_view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["payload"]["settled_after_revoke"] == json!(true))
+        .collect();
+    assert_eq!(bob_settle_evs.len(), 1);
+    assert_eq!(bob_settle_evs[0]["content"], "");
+
+    // ------------------------------------------------------------------
+    // 场景 3b：删除宿主 (DELETE /v1/acp/hosts/{host_id}) 使 harness_tokens.host_id = NULL
+    // ------------------------------------------------------------------
+    host = fx.start_host();
+    fx.wait_host_ready().await;
+    sidecar = fx.start_sidecar();
+    fx.wait_sidecar_state(true, true).await;
+
+    let (c, init3b) = fx
+        .post_hook(json!({
+            "project": "ChatH05", "title": "H05-S3b", "content": "init s3b",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-h05-s3b",
+                "conversation_id": "conv-h05-s3b",
+                "project_id": "ag-proj-h05",
+                "workspace_paths": [&repo_str],
+                "turn_id": "t-h05-s3b-init",
+                "event_id": "ev-h05-s3b-init"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{init3b}");
+    let task_s3b = Uuid::parse_str(init3b["task_id"].as_str().unwrap()).unwrap();
+    let j_s3b_0 = fx.claim_next().await;
+    let f_s3b_0 = fx.finish_turn(&j_s3b_0, "S3b 初始化完成").await;
+    let msg_s3b_0 = f_s3b_0["reply_message_id"].as_str().unwrap().to_string();
+
+    let _ = send_dm_frame(
+        &mut ws,
+        &fx.alice_dm,
+        json!({ "client_msg_id": format!("cm-s3b-{}", uniq()), "content": "S3b 在途指令", "reply_to_id": &msg_s3b_0 }),
+    )
+    .await;
+    let j_s3b_app = fx.claim_next().await;
+    let op_s3b = Uuid::new_v4();
+    let (c, _) = internal_req(
+        &fx.internal,
+        Some(TEST_SERVICE_TOKEN),
+        Some(j_s3b_app["lease"]["token"].as_str().unwrap()),
+        Method::POST,
+        &format!(
+            "/internal/agent/inputs/{}/tasks/operate",
+            j_s3b_app["lease"]["input_id"].as_str().unwrap()
+        ),
+        Some(json!({ "kind": "append", "task_id": task_s3b, "op_id": op_s3b, "instruction": "S3b 在途" })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    fx.finish_turn(&j_s3b_app, "S3b 已派发").await;
+    fx.wait_op_dispatched(task_s3b, op_s3b).await;
+
+    sidecar.stop();
+    host.stop();
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::DELETE,
+            &format!("/v1/acp/hosts/{}", fx.host_id),
+            None,
+        )
+        .await
+        .0,
+        204
+    );
+    let bound_hid: Option<Uuid> =
+        sqlx::query_scalar("SELECT host_id FROM harness_tokens WHERE id = $1")
+            .bind(fx.machine_id)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(bound_hid, None);
+
+    let att_s3b = upload_machine_file(&fx.base, &fx.machine_token, "s3b.png", b"s3b-img").await;
+    let s3b_hook_body = json!({
+        "project": "ChatH05", "title": "S3b 删宿主收口", "content": "S3B_LEAK_GUARD",
+        "harness": "Antigravity", "kind": "done",
+        "attachment_id": att_s3b,
+        "native": {
+            "root_conversation_id": "conv-h05-s3b",
+            "conversation_id": "conv-h05-s3b",
+            "project_id": "ag-proj-h05",
+            "workspace_paths": [&repo_str],
+            "turn_id": "t-h05-s3b-work",
+            "event_id": "ev-h05-s3b-settle"
+        }
+    });
+    let (c, s3b_res) = fx.post_hook(s3b_hook_body.clone()).await;
+    assert_eq!(c, 200, "{s3b_res}");
+    assert_eq!(s3b_res["routed"], "personal_agent");
+    assert_eq!(s3b_res["notify_silent"], true);
+    assert_eq!(s3b_res["reason"], "settled_after_revoke");
+    assert_eq!(s3b_res["duplicate"], false);
+    assert!(fx.try_claim_once().await.is_none());
+
+    let (c, s3b_rep1) = fx.post_hook(s3b_hook_body).await;
+    assert_eq!(c, 200, "{s3b_rep1}");
+    assert_eq!(s3b_rep1["routed"], "personal_agent");
+    assert_eq!(s3b_rep1["duplicate"], true);
+
+    let (c, s3b_rep2) = fx
+        .post_hook(json!({
+            "project": "ChatH05", "title": "S3b 重放2", "content": "S3B_LEAK_GUARD_2",
+            "harness": "Antigravity", "kind": "done",
+            "attachment_id": att_s3b,
+            "native": {
+                "root_conversation_id": "conv-h05-s3b",
+                "conversation_id": "conv-h05-s3b",
+                "project_id": "ag-proj-h05",
+                "workspace_paths": [&repo_str],
+                "turn_id": "t-h05-s3b-work",
+                "event_id": "ev-h05-s3b-settle-dup"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{s3b_rep2}");
+    assert_eq!(s3b_rep2["routed"], "personal_agent");
+    assert_eq!(s3b_rep2["duplicate"], true);
+
+    let t_s3b_view = fx.wait_op_status(task_s3b, op_s3b, "completed").await;
+    let s3b_settle_evs: Vec<&Value> = t_s3b_view["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["payload"]["settled_after_revoke"] == json!(true))
+        .collect();
+    assert_eq!(s3b_settle_evs.len(), 1, "{t_s3b_view}");
+    assert_eq!(s3b_settle_evs[0]["content"], "");
+    assert!(s3b_settle_evs[0]["artifacts"].as_array().unwrap().is_empty());
+
+    // 全程零旧 harness_messages 污染
+    let legacy_cnt: i64 = sqlx::query_scalar("SELECT count(*) FROM harness_messages")
+        .fetch_one(&fx.st.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy_cnt, 0,
+        "revoked PA hook settlement and replays must never leak into harness_messages"
+    );
+}
+
+/// Batch 05 M-05:
+/// bind_host_harness（顶替旧机 / 切换宿主）、rotate_host_token、upsert_host_grant(<Operator)、
+/// delete_host_grant、delete_host、admin_disable、pa_disable 均立即清理 agent_host_snapshots
+/// 并收敛 pending deferred_reminder_state = 'resolved'（后续 /presence/away 零补推）。
+#[tokio::test]
+async fn personal_agent_m05_cleanup_snapshots_and_pending_reminders() {
+    let fx = AntigravityE2EFixture::new("m05").await;
+    let alice_uid = Uuid::parse_str(&fx.alice.id).unwrap();
+
+    let ntfy = crate::push::fake_ntfy().await;
+    let put_cfg =
+        admin_put_settings(&fx.base, &fx.alice, json!({ "push_ntfy_base": &ntfy.base })).await;
+    assert_eq!(put_cfg.status(), 200);
+    fx.st
+        .push_coalesce_ms
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            "/v1/users/me/push",
+            Some(json!({ "enabled": true, "preview": true })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            "/v1/users/me/push/devices",
+            Some(json!({ "name": "AlicePhone" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let auth_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.host_data_dir.join("host-auth.json")).unwrap(),
+    )
+    .unwrap();
+    let host_token = auth_json["host_token"].as_str().unwrap().to_string();
+    let install_id = std::fs::read_to_string(fx.host_data_dir.join("install-id"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    async fn insert_snapshot(pool: &sqlx::PgPool, host_id: Uuid, user_id: Uuid) {
+        sqlx::query(
+            "INSERT INTO agent_host_snapshots
+                 (host_id, user_id, local_tools_enabled, approval_mode, default_harness,
+                  harnesses_json, projects_json, capabilities_json, updated_at)
+             VALUES ($1, $2, true, 'auto_read', 'antigravity', '[]'::jsonb, '[]'::jsonb, '{}'::jsonb, now())
+             ON CONFLICT (host_id, user_id) DO UPDATE SET updated_at = now()",
+        )
+        .bind(host_id)
+        .bind(user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_pending_reminder(
+        pool: &sqlx::PgPool,
+        owner_id: Uuid,
+        dm_id: Uuid,
+        host_id: Uuid,
+        machine_id: Uuid,
+        tag: &str,
+    ) -> Uuid {
+        let task_id = Uuid::new_v4();
+        let ev_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE conversation_id = $1",
+        )
+        .bind(dm_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let agent_uid: Uuid =
+            sqlx::query_scalar("SELECT agent_user_id FROM personal_agents WHERE owner_id = $1")
+                .bind(owner_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (id, conversation_id, seq, sender_id, kind, content)
+             VALUES ($1, $2, $3, $4, 'text', '待审批提醒')",
+        )
+        .bind(msg_id)
+        .bind(dm_id)
+        .bind(seq)
+        .bind(agent_uid)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_tasks
+                 (id, owner_id, dm_id, host_id, host_name, task_kind, executor, work_dir, title, status, last_event_id, reply_message_id)
+             VALUES ($1, $2, $3, $4, 'M05Host', 'harness', 'antigravity', '/tmp', $5, 'waiting', $6, $7)",
+        )
+        .bind(task_id)
+        .bind(owner_id)
+        .bind(dm_id)
+        .bind(host_id)
+        .bind(tag)
+        .bind(ev_id)
+        .bind(msg_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agent_events
+                 (id, owner_id, task_id, host_id, external_event_id, kind,
+                  summary, content, artifacts_json, payload_json, content_hash,
+                  reply_message_id, native_presented, notify_machine_id, deferred_reminder_state, occurred_at)
+             VALUES ($1, $2, $3, $4, $5, 'waiting',
+                     '等待审批', '等待审批', '[]'::jsonb, '{\"approval_required\":true}'::jsonb, $6,
+                     $7, true, $8, 'pending', now())",
+        )
+        .bind(ev_id)
+        .bind(owner_id)
+        .bind(task_id)
+        .bind(host_id)
+        .bind(format!("ev-m05-{tag}"))
+        .bind("a".repeat(64))
+        .bind(msg_id)
+        .bind(machine_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        ev_id
+    }
+
+    async fn reminder_state(pool: &sqlx::PgPool, ev_id: Uuid) -> String {
+        sqlx::query_scalar("SELECT deferred_reminder_state FROM agent_events WHERE id = $1")
+            .bind(ev_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn snapshot_exists(pool: &sqlx::PgPool, host_id: Uuid, user_id: Uuid) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agent_host_snapshots WHERE host_id = $1 AND user_id = $2)",
+        )
+        .bind(host_id)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    let alice_dm_id = Uuid::parse_str(&fx.alice_dm).unwrap();
+
+    // 1. bind_host_harness: 顶替旧机器 fx.machine_id 并让 m2 从旧宿主 h2 切到 fx.host_id
+    let (c, m2_resp) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/harness/machines",
+        Some(json!({ "name": "M05Machine2" })),
+    )
+    .await;
+    assert_eq!(c, 201, "{m2_resp}");
+    let m2_id = Uuid::parse_str(m2_resp["machine"]["id"].as_str().unwrap()).unwrap();
+    let h2_install = Uuid::new_v4();
+    let (c, h2_pair) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        "/v1/acp/hosts/pair-local",
+        Some(json!({ "install_id": h2_install, "host_name": "M05Host2" })),
+    )
+    .await;
+    assert_eq!(c, 200, "{h2_pair}");
+    let h2_id = Uuid::parse_str(h2_pair["host_id"].as_str().unwrap()).unwrap();
+    let h2_tok = h2_pair["host_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            &format!("/v1/personal-agent/hosts/{h2_id}/binding"),
+            Some(json!({ "machine_id": m2_id, "host_token": h2_tok, "install_id": h2_install })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let ev_m1_disp = insert_pending_reminder(
+        &fx.st.pool,
+        alice_uid,
+        alice_dm_id,
+        fx.host_id,
+        fx.machine_id,
+        "disp-m1",
+    )
+    .await;
+    let ev_m2_prev =
+        insert_pending_reminder(&fx.st.pool, alice_uid, alice_dm_id, h2_id, m2_id, "prev-m2")
+            .await;
+
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            "/v1/harness/presence",
+            Some(json!({ "token_id": fx.machine_id })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            &format!("/v1/personal-agent/hosts/{}/binding", fx.host_id),
+            Some(json!({ "machine_id": m2_id, "host_token": &host_token, "install_id": &install_id })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(reminder_state(&fx.st.pool, ev_m1_disp).await, "resolved");
+    assert_eq!(reminder_state(&fx.st.pool, ev_m2_prev).await, "resolved");
+
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            "/v1/harness/presence/away",
+            Some(json!({ "token_id": fx.machine_id })),
+        )
+        .await
+        .0,
+        200
+    );
+    tokio::time::sleep(Dur::from_millis(200)).await;
+    assert!(ntfy.wait_hits(1, 200).await.is_empty());
+
+    // 2. rotate_host_token: 清空 snapshot、收敛 pending reminder、/presence/away 零推送
+    insert_snapshot(&fx.st.pool, fx.host_id, alice_uid).await;
+    let ev_rot = insert_pending_reminder(
+        &fx.st.pool,
+        alice_uid,
+        alice_dm_id,
+        fx.host_id,
+        m2_id,
+        "rotate",
+    )
+    .await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            "/v1/harness/presence",
+            Some(json!({ "token_id": m2_id })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (c, rot_resp) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::POST,
+        &format!("/v1/acp/hosts/{}/rotate-token", fx.host_id),
+        None,
+    )
+    .await;
+    assert_eq!(c, 200, "{rot_resp}");
+    assert!(!snapshot_exists(&fx.st.pool, fx.host_id, alice_uid).await);
+    assert_eq!(reminder_state(&fx.st.pool, ev_rot).await, "resolved");
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            "/v1/harness/presence/away",
+            Some(json!({ "token_id": m2_id })),
+        )
+        .await
+        .0,
+        200
+    );
+    tokio::time::sleep(Dur::from_millis(200)).await;
+    assert!(ntfy.wait_hits(1, 200).await.is_empty());
+
+    // 3. upsert_host_grant (<Operator) & delete_host_grant
+    let bob = register(&fx.base, &format!("m05_bob_{}", uniq())).await;
+    let bob_uid = Uuid::parse_str(&bob.id).unwrap();
+    let (_, bob_model) = create_provider_and_model(
+        &fx.base,
+        &fx.alice.access,
+        "OpenAI",
+        "openai_chat",
+        "http://127.0.0.1:1/v1",
+        "sk-m05-bob",
+        "gpt-4o",
+        "llm",
+        64_000,
+    )
+    .await;
+    grant_models(&fx.base, &fx.alice.access, &bob.id, &[&bob_model]).await;
+    let (c, bob_pa) = put_pa(
+        &fx.base,
+        &bob.access,
+        json!({ "enabled": true, "primary_model_id": &bob_model }),
+    )
+    .await;
+    assert_eq!(c, 200, "{bob_pa}");
+    let bob_dm_id = Uuid::parse_str(bob_pa["dm_id"].as_str().unwrap()).unwrap();
+    let (c, bob_m) = api_req(
+        &fx.base,
+        Some(&bob.access),
+        Method::POST,
+        "/v1/harness/machines",
+        Some(json!({ "name": "BobM05" })),
+    )
+    .await;
+    assert_eq!(c, 201, "{bob_m}");
+    let bob_mid = Uuid::parse_str(bob_m["machine"]["id"].as_str().unwrap()).unwrap();
+
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            &format!("/v1/acp/hosts/{}/grants/{}", fx.host_id, bob.id),
+            Some(json!({ "role": "operator" })),
+        )
+        .await
+        .0,
+        200
+    );
+    insert_snapshot(&fx.st.pool, fx.host_id, bob_uid).await;
+    let ev_bob_down = insert_pending_reminder(
+        &fx.st.pool,
+        bob_uid,
+        bob_dm_id,
+        fx.host_id,
+        bob_mid,
+        "bob-down",
+    )
+    .await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            &format!("/v1/acp/hosts/{}/grants/{}", fx.host_id, bob.id),
+            Some(json!({ "role": "viewer" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert!(!snapshot_exists(&fx.st.pool, fx.host_id, bob_uid).await);
+    assert_eq!(reminder_state(&fx.st.pool, ev_bob_down).await, "resolved");
+
+    // 恢复 operator 再删除 grant
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            &format!("/v1/acp/hosts/{}/grants/{}", fx.host_id, bob.id),
+            Some(json!({ "role": "operator" })),
+        )
+        .await
+        .0,
+        200
+    );
+    insert_snapshot(&fx.st.pool, fx.host_id, bob_uid).await;
+    let ev_bob_del = insert_pending_reminder(
+        &fx.st.pool,
+        bob_uid,
+        bob_dm_id,
+        fx.host_id,
+        bob_mid,
+        "bob-del",
+    )
+    .await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::DELETE,
+            &format!("/v1/acp/hosts/{}/grants/{}", fx.host_id, bob.id),
+            None,
+        )
+        .await
+        .0,
+        204
+    );
+    assert!(!snapshot_exists(&fx.st.pool, fx.host_id, bob_uid).await);
+    assert_eq!(reminder_state(&fx.st.pool, ev_bob_del).await, "resolved");
+
+    // 4. delete_host: 清空 snapshot 与 pending reminder
+    insert_snapshot(&fx.st.pool, fx.host_id, alice_uid).await;
+    let ev_del_host = insert_pending_reminder(
+        &fx.st.pool,
+        alice_uid,
+        alice_dm_id,
+        fx.host_id,
+        m2_id,
+        "del-host",
+    )
+    .await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::DELETE,
+            &format!("/v1/acp/hosts/{}", fx.host_id),
+            None,
+        )
+        .await
+        .0,
+        204
+    );
+    assert!(!snapshot_exists(&fx.st.pool, fx.host_id, alice_uid).await);
+    assert_eq!(reminder_state(&fx.st.pool, ev_del_host).await, "resolved");
+
+    // 5. admin_disable: 清理被禁用户的绑定、snapshot 与 pending reminder
+    insert_snapshot(&fx.st.pool, h2_id, alice_uid).await;
+    let (c, _) = api_req(
+        &fx.base,
+        Some(&fx.alice.access),
+        Method::PUT,
+        &format!("/v1/acp/hosts/{h2_id}/grants/{}", bob.id),
+        Some(json!({ "role": "operator" })),
+    )
+    .await;
+    assert_eq!(c, 200);
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&bob.access),
+            Method::PUT,
+            &format!("/v1/personal-agent/hosts/{h2_id}/binding"),
+            Some(json!({ "machine_id": bob_mid, "host_token": &h2_tok, "install_id": h2_install })),
+        )
+        .await
+        .0,
+        200
+    );
+    insert_snapshot(&fx.st.pool, h2_id, bob_uid).await;
+    let ev_adm_dis = insert_pending_reminder(
+        &fx.st.pool,
+        bob_uid,
+        bob_dm_id,
+        h2_id,
+        bob_mid,
+        "adm-dis",
+    )
+    .await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            &format!("/v1/admin/users/{}/disable", bob.id),
+            None,
+        )
+        .await
+        .0,
+        204
+    );
+    let bob_bound_hid: Option<Uuid> =
+        sqlx::query_scalar("SELECT host_id FROM harness_tokens WHERE id = $1")
+            .bind(bob_mid)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(bob_bound_hid, None);
+    assert!(!snapshot_exists(&fx.st.pool, h2_id, bob_uid).await);
+    assert_eq!(reminder_state(&fx.st.pool, ev_adm_dis).await, "resolved");
+
+    // 6. PA disable: 收敛主人全部 pending reminder
+    let ev_pa_dis = insert_pending_reminder(
+        &fx.st.pool,
+        alice_uid,
+        alice_dm_id,
+        h2_id,
+        fx.machine_id,
+        "pa-dis",
+    )
+    .await;
+    let (c, _) = put_pa(&fx.base, &fx.alice.access, json!({ "enabled": false })).await;
+    assert_eq!(c, 200);
+    assert_eq!(reminder_state(&fx.st.pool, ev_pa_dis).await, "resolved");
+}
+
+/// Batch 05 M-10:
+/// POST /v1/harness/client/notify 中 native.turn_id 超过 128 字符返回 400 Bad Request（而非 DB 约束 500），
+/// 恰好 128 字符正常返回 200。
+#[tokio::test]
+async fn personal_agent_m10_turn_id_128_char_validation() {
+    let fx = AntigravityE2EFixture::new("m10").await;
+    let repo_str = fx.repo_dir.to_string_lossy().to_string();
+    let proj_json = json!({
+        "id": "proj-m10",
+        "name": "ChatM10",
+        "directories": [&repo_str],
+        "native_harness": "antigravity",
+        "native_project_id": "ag-proj-m10",
+        "preferred_harness": "antigravity",
+        "source": "manual"
+    })
+    .to_string();
+
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-allow-root",
+        &repo_str,
+        "--pa-harness",
+        "antigravity=on",
+        "--pa-project",
+        &proj_json,
+    ])
+    .await;
+    let _host = fx.start_host();
+    fx.wait_host_ready().await;
+
+    let turn_129 = "t".repeat(129);
+    let (c_bad, err_bad) = fx
+        .post_hook(json!({
+            "project": "ChatM10", "title": "129 chars", "content": "too long",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-m10",
+                "conversation_id": "conv-m10",
+                "project_id": "ag-proj-m10",
+                "workspace_paths": [&repo_str],
+                "turn_id": turn_129,
+                "event_id": "ev-m10-129"
+            }
+        }))
+        .await;
+    assert_eq!(c_bad, 400, "129-char turn_id must return 400: {err_bad}");
+
+    let turn_128 = "t".repeat(128);
+    let (c_ok, ok_body) = fx
+        .post_hook(json!({
+            "project": "ChatM10", "title": "128 chars", "content": "exact limit",
+            "harness": "Antigravity", "kind": "done",
+            "native": {
+                "root_conversation_id": "conv-m10",
+                "conversation_id": "conv-m10",
+                "project_id": "ag-proj-m10",
+                "workspace_paths": [&repo_str],
+                "turn_id": turn_128,
+                "event_id": "ev-m10-128"
+            }
+        }))
+        .await;
+    assert_eq!(c_ok, 200, "128-char turn_id must succeed: {ok_body}");
+    let ev_id = Uuid::parse_str(ok_body["event_id"].as_str().unwrap()).unwrap();
+    let stored_turn: Option<String> =
+        sqlx::query_scalar("SELECT native_turn_id FROM agent_events WHERE id = $1")
+            .bind(ev_id)
+            .fetch_one(&fx.st.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_turn.as_deref(), Some(turn_128.as_str()));
+}
+
+/// Batch 05 M-04:
+/// 个人 Agent 私聊会话静音（mute_forever 或未到期 muted_until）必须抑制离开机器后的延迟审批 ntfy 推送；
+/// 而未静音私聊在机器级 send_policy = "muted" 时，待处理审批离开补提醒仍正常推送一次。
+#[tokio::test]
+async fn personal_agent_m04_conversation_mute_suppresses_delayed_approval_push() {
+    let fx = AntigravityE2EFixture::new("m04").await;
+    let repo_str = fx.repo_dir.to_string_lossy().to_string();
+    let alice_uid = Uuid::parse_str(&fx.alice.id).unwrap();
+
+    let ntfy = crate::push::fake_ntfy().await;
+    let put_cfg =
+        admin_put_settings(&fx.base, &fx.alice, json!({ "push_ntfy_base": &ntfy.base })).await;
+    assert_eq!(put_cfg.status(), 200);
+    fx.st
+        .push_coalesce_ms
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            "/v1/users/me/push",
+            Some(json!({ "enabled": true, "preview": true })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            "/v1/users/me/push/devices",
+            Some(json!({ "name": "AlicePhone" })),
+        )
+        .await
+        .0,
+        200
+    );
+
+    let proj_json = json!({
+        "id": "proj-m04",
+        "name": "ChatM04",
+        "directories": [&repo_str],
+        "native_harness": "antigravity",
+        "native_project_id": "ag-proj-m04",
+        "preferred_harness": "antigravity",
+        "source": "manual"
+    })
+    .to_string();
+    fx.configure_host(&[
+        "--pa-account",
+        &fx.alice.id,
+        "--pa-allow-root",
+        &repo_str,
+        "--pa-harness",
+        "antigravity=on",
+        "--pa-project",
+        &proj_json,
+    ])
+    .await;
+    let _host = fx.start_host();
+    fx.wait_host_ready().await;
+    let _ = chat_server::personal_agent::query_host_capabilities(&fx.st, alice_uid, fx.host_id)
+        .await
+        .unwrap();
+
+    // 1. 永久静音私聊 -> 延迟审批补提醒不得推 ntfy
+    let r = crate::conv_prefs::put_pref(
+        &fx.base,
+        &fx.alice,
+        &fx.alice_dm,
+        json!({ "mute": { "mode": "forever" } }),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            "/v1/harness/presence",
+            Some(json!({ "token_id": fx.machine_id })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (c, h1) = fx
+        .post_hook(json!({
+            "project": "ChatM04", "title": "静音审批1", "content": "允许执行？",
+            "harness": "Antigravity", "kind": "approval",
+            "native": {
+                "root_conversation_id": "conv-m04", "project_id": "ag-proj-m04",
+                "workspace_paths": [&repo_str], "approval_id": "apr-m04-1",
+                "presented_on_native": true, "event_id": "ev-m04-1"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h1}");
+    let j1 = fx.claim_next().await;
+    fx.finish_turn(&j1, "永久静音下的审批").await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            "/v1/harness/presence/away",
+            Some(json!({ "token_id": fx.machine_id })),
+        )
+        .await
+        .0,
+        200
+    );
+    tokio::time::sleep(Dur::from_millis(250)).await;
+    assert!(
+        ntfy.wait_hits(1, 200).await.is_empty(),
+        "mute_forever DM must suppress delayed approval ntfy push"
+    );
+
+    // 2. 定时静音私聊 -> 延迟审批补提醒同样不得推 ntfy
+    let until = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let r = crate::conv_prefs::put_pref(
+        &fx.base,
+        &fx.alice,
+        &fx.alice_dm,
+        json!({ "mute": { "mode": "until", "until": until } }),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            "/v1/harness/presence",
+            Some(json!({ "token_id": fx.machine_id })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (c, h2) = fx
+        .post_hook(json!({
+            "project": "ChatM04", "title": "静音审批2", "content": "允许执行？",
+            "harness": "Antigravity", "kind": "approval",
+            "native": {
+                "root_conversation_id": "conv-m04", "project_id": "ag-proj-m04",
+                "workspace_paths": [&repo_str], "approval_id": "apr-m04-2",
+                "presented_on_native": true, "event_id": "ev-m04-2"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h2}");
+    let j2 = fx.claim_next().await;
+    fx.finish_turn(&j2, "定时静音下的审批").await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            "/v1/harness/presence/away",
+            Some(json!({ "token_id": fx.machine_id })),
+        )
+        .await
+        .0,
+        200
+    );
+    tokio::time::sleep(Dur::from_millis(250)).await;
+    assert!(
+        ntfy.wait_hits(1, 200).await.is_empty(),
+        "muted_until DM must suppress delayed approval ntfy push"
+    );
+
+    // 3. 取消私聊静音 + 将机器设为 send_policy = "muted" -> 未静音私聊上的待处理审批离开补提醒仍推送一次
+    let r = crate::conv_prefs::put_pref(
+        &fx.base,
+        &fx.alice,
+        &fx.alice_dm,
+        json!({ "mute": { "mode": "none" } }),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PATCH,
+            &format!("/v1/harness/machines/{}", fx.machine_id),
+            Some(json!({ "send_policy": "muted" })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::PUT,
+            "/v1/harness/presence",
+            Some(json!({ "token_id": fx.machine_id })),
+        )
+        .await
+        .0,
+        200
+    );
+    let (c, h3) = fx
+        .post_hook(json!({
+            "project": "ChatM04", "title": "机器静音但会话未静音", "content": "允许执行？",
+            "harness": "Antigravity", "kind": "approval",
+            "native": {
+                "root_conversation_id": "conv-m04", "project_id": "ag-proj-m04",
+                "workspace_paths": [&repo_str], "approval_id": "apr-m04-3",
+                "presented_on_native": true, "event_id": "ev-m04-3"
+            }
+        }))
+        .await;
+    assert_eq!(c, 200, "{h3}");
+    let j3 = fx.claim_next().await;
+    fx.finish_turn(&j3, "机器静音下的待审批").await;
+    assert_eq!(
+        api_req(
+            &fx.base,
+            Some(&fx.alice.access),
+            Method::POST,
+            "/v1/harness/presence/away",
+            Some(json!({ "token_id": fx.machine_id })),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        ntfy.wait_hits(1, 2000).await.len(),
+        1,
+        "unmuted DM with machine-muted policy must still push delayed approval once"
+    );
+}
+

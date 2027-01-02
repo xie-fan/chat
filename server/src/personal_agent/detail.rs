@@ -821,7 +821,9 @@ pub(crate) async fn get_message_detail_for_owner(
     };
 
     let host_authorized = check_host_authorized_in_tx(&mut tx, owner_id, task_row.host_id).await?;
-    let live_online = st.acp_hosts.contains_key(&task_row.host_id);
+    let live_online = st.acp_hosts.get(&task_row.host_id).is_some_and(|c| {
+        !c.desktop_account_scoped || c.active_account_user_id == Some(owner_id)
+    });
     let host_online = task_row.db_host_online.unwrap_or(false) && live_online;
     let host_name = task_row
         .live_host_name
@@ -868,6 +870,8 @@ pub(crate) async fn get_message_detail_for_owner(
             }
         }
     }
+    // `turn_artifacts` 为当轮可见产物（按本轮 event / operation 隔离）；
+    // `task_artifact_count` 为整项任务的可见产物总数（供详情弹窗「共 N 个产物」与徽标对比展示）。
     let task_artifact_count =
         artifacts::count_visible_task_artifacts(&mut *tx, owner_id, task_row.id).await?;
 
@@ -1242,6 +1246,8 @@ async fn compute_message_statuses_for_ids(
                         END
                     )
                 END AS ev_settled_kind,
+                -- 列表气泡徽标 `artifact_count` 保持当轮维度（对应 `turn_artifacts.len()`），
+                -- 与详情中的任务总数 `task_artifact_count` 区分。
                 (
                     SELECT count(*)
                       FROM agent_artifacts aa
@@ -1736,6 +1742,7 @@ pub async fn emit_task_updates_for_recalled_message(
     else {
         return;
     };
+    // 仅处理个人 Agent 私聊内的撤回事件；非个人 Agent 私聊（普通私聊/群聊）无任务状态视图，直接早退。
     if dm_id != conversation_id {
         return;
     }

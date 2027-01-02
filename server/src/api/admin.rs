@@ -193,8 +193,17 @@ pub(super) async fn admin_disable(
         .bind(target)
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "UPDATE agent_events
+            SET deferred_reminder_state = 'resolved'
+          WHERE owner_id = $1 AND deferred_reminder_state = 'pending'",
+    )
+    .bind(target)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     notify(&st, &[target], "me");
+    notify(&st, &[target], "personal_agent");
     if let Some(epoch) = st.kick_user(target, "disabled") {
         ws::publish_offline(&st, target, epoch).await;
     }

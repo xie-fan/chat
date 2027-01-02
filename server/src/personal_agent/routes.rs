@@ -415,6 +415,14 @@ async fn put_personal_agent(
                 .bind(uid)
                 .execute(&mut *tx)
                 .await?;
+                sqlx::query(
+                    "UPDATE agent_events
+                        SET deferred_reminder_state = 'resolved'
+                      WHERE owner_id = $1 AND deferred_reminder_state = 'pending'",
+                )
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?;
                 sqlx::query_scalar::<_, String>(
                     "SELECT result_summary->>'notice_message_id'
                        FROM agent_inputs
